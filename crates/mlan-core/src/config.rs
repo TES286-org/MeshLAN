@@ -7,6 +7,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use crate::{Mac, PeerId};
+
 /// Everything the engine needs to know about this node.
 #[derive(Debug, Clone)]
 pub struct NodeConfig {

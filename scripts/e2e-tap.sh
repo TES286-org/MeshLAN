@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Kernel-level end-to-end test on Linux: two daemons, two TAP devices,
-# one underlay on the loopback, and pings across the overlay.
+# one underlay on the loopback, and pings across the overlay. A second
+# pair runs two networks per daemon process, one over the IPv6
+# loopback and one over the IPv4 loopback.
 #
 # The script must run as root because the daemon needs CAP_NET_ADMIN
 # for the TAP device and the netlink neighbour entries. In CI, run it
@@ -131,9 +133,6 @@ MTU=$(ip link show "$IF_A" | sed -n 's/.*mtu \([0-9]*\).*/\1/p' | head -1)
 
 # The first ping triggers the lazy handshake and loses its first
 # request; allow retries.
-pings() {
-    ping -6 -c 5 -W 2 -I "$1" "fe80::2%$IF_A" 2>&1
-}
 PING=$(ping -6 -c 5 -W 2 -I "$IF_A" "fe80::2%$IF_A" || true)
 echo "$PING" | grep -q ' 0% packet loss' \
     || fail "IPv6 link-local ping lost packets: $PING"
@@ -157,5 +156,137 @@ PING=$(ping -6 -M do -s 1420 -c 1 -W 2 -I "$IF_A" "fe80::2%$IF_A" || true)
 if echo "$PING" | grep -q ' 0% packet loss'; then
     fail "a 1420-byte payload should not fit the MTU"
 fi
+
+# A second pair: two networks per daemon process, the first over the
+# IPv6 loopback underlay and the second over the IPv4 loopback. The
+# IPv6 underlay carries the larger header budget, so its overlay MTU
+# is lower.
+IF_C=mlantestc
+IF_D=mlantestd
+IF_C2=mlantestc2
+IF_D2=mlantestd2
+PORT_C=4780
+PORT_D=4781
+PORT_C2=4782
+PORT_D2=4783
+
+"$MLAN" genkey --output "$TMP/keys-c.toml" >"$TMP/peer-c.txt"
+"$MLAN" genkey --output "$TMP/keys-d.toml" >"$TMP/peer-d.txt"
+"$MLAN" genkey --output "$TMP/keys-c2.toml" >"$TMP/peer-c2.txt"
+"$MLAN" genkey --output "$TMP/keys-d2.toml" >"$TMP/peer-d2.txt"
+ID_C=$(sed -n 's/^id = "\(.*\)"$/\1/p' "$TMP/peer-c.txt")
+KEM_C=$(sed -n 's/^kem = "\(.*\)"$/\1/p' "$TMP/peer-c.txt")
+ID_D=$(sed -n 's/^id = "\(.*\)"$/\1/p' "$TMP/peer-d.txt")
+KEM_D=$(sed -n 's/^kem = "\(.*\)"$/\1/p' "$TMP/peer-d.txt")
+ID_C2=$(sed -n 's/^id = "\(.*\)"$/\1/p' "$TMP/peer-c2.txt")
+KEM_C2=$(sed -n 's/^kem = "\(.*\)"$/\1/p' "$TMP/peer-c2.txt")
+ID_D2=$(sed -n 's/^id = "\(.*\)"$/\1/p' "$TMP/peer-d2.txt")
+KEM_D2=$(sed -n 's/^kem = "\(.*\)"$/\1/p' "$TMP/peer-d2.txt")
+
+cat >"$TMP/c.toml" <<EOF
+[[network]]
+[network.interface]
+name = "$IF_C"
+addresses = ["fe80::9/64", "192.0.2.9/24"]
+
+[network.underlay]
+bind = "::1"
+port = $PORT_C
+mtu = 1500
+
+[network.keys]
+file = "keys-c.toml"
+
+[[network.peers]]
+id = "$ID_D"
+kem = "$KEM_D"
+endpoint = "[::1]:$PORT_D"
+
+[[network]]
+[network.interface]
+name = "$IF_C2"
+addresses = ["fe80::11/64", "192.0.2.11/24"]
+
+[network.underlay]
+bind = "127.0.0.1"
+port = $PORT_C2
+mtu = 1500
+
+[network.keys]
+file = "keys-c2.toml"
+
+[[network.peers]]
+id = "$ID_D2"
+kem = "$KEM_D2"
+endpoint = "127.0.0.1:$PORT_D2"
+EOF
+
+cat >"$TMP/d.toml" <<EOF
+[[network]]
+[network.interface]
+name = "$IF_D"
+addresses = ["fe80::10/64", "192.0.2.10/24"]
+
+[network.underlay]
+bind = "::1"
+port = $PORT_D
+mtu = 1500
+
+[network.keys]
+file = "keys-d.toml"
+
+[[network.peers]]
+id = "$ID_C"
+kem = "$KEM_C"
+
+[[network]]
+[network.interface]
+name = "$IF_D2"
+addresses = ["fe80::12/64", "192.0.2.12/24"]
+
+[network.underlay]
+bind = "127.0.0.1"
+port = $PORT_D2
+mtu = 1500
+
+[network.keys]
+file = "keys-d2.toml"
+
+[[network.peers]]
+id = "$ID_C2"
+kem = "$KEM_C2"
+EOF
+
+"$MLAN" run --config "$TMP/c.toml" >"$TMP/c.log" 2>&1 &
+DAEMON_PIDS+=($!)
+"$MLAN" run --config "$TMP/d.toml" >"$TMP/d.log" 2>&1 &
+DAEMON_PIDS+=($!)
+
+for iface in "$IF_C" "$IF_D" "$IF_C2" "$IF_D2"; do
+    for _ in $(seq 50); do
+        if ip link show "$iface" >/dev/null 2>&1; then
+            break
+        fi
+        sleep 0.1
+    done
+    ip link show "$iface" >/dev/null 2>&1 || fail "$iface did not appear"
+done
+wait_addr_ready "$IF_C" fe80::9
+wait_addr_ready "$IF_D" fe80::10
+wait_addr_ready "$IF_C2" fe80::11
+wait_addr_ready "$IF_D2" fe80::12
+
+# The IPv6 underlay spends 66 header bytes, the IPv4 one 46.
+MTU=$(ip link show "$IF_C" | sed -n 's/.*mtu \([0-9]*\).*/\1/p' | head -1)
+[ "$MTU" = 1434 ] || fail "expected MTU 1434 on $IF_C, found $MTU"
+MTU=$(ip link show "$IF_C2" | sed -n 's/.*mtu \([0-9]*\).*/\1/p' | head -1)
+[ "$MTU" = 1454 ] || fail "expected MTU 1454 on $IF_C2, found $MTU"
+
+PING=$(ping -6 -c 5 -W 2 -I "$IF_C" "fe80::10%$IF_C" || true)
+echo "$PING" | grep -q ' 0% packet loss' \
+    || fail "IPv6-underlay link-local ping lost packets: $PING"
+PING=$(ping -4 -c 5 -W 2 -I "$IF_C2" 192.0.2.12 || true)
+echo "$PING" | grep -q ' 0% packet loss' \
+    || fail "second-network IPv4 ping lost packets: $PING"
 
 echo "scripts/e2e-tap.sh: PASS"

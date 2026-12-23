@@ -9,11 +9,12 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
-use tracing::{info, warn};
+use tracing::{info, warn, Instrument};
 
 use mlan_core::crypto::NodeSecrets;
 use mlan_core::NodeConfig;
 
+use crate::config::Network;
 use crate::platform::{self, InterfaceIo, NeighborCommand};
 use crate::transport::SocketSet;
 
@@ -34,37 +35,85 @@ const TICK_PERIOD: Duration = Duration::from_millis(250);
 /// margin.
 const UDP_BUFFER: usize = 65535;
 
-/// Run the daemon: open the interface, bind the underlay sockets, and
-/// drive the engine until the process is stopped.
-pub async fn run(config: NodeConfig, secrets: NodeSecrets) -> anyhow::Result<()> {
-    let mtu = if config.interface.mtu > 0 {
-        config.interface.mtu
-    } else {
-        config.overlay_mtu()
-    };
-    let io = platform::open_interface(
-        &config.interface.name,
-        config.interface.mac,
-        mtu,
-        &config.interface.addresses,
-    )
-    .await?;
-    info!(
-        interface = %io.name,
-        mac = %mlan_core::frame::format_mac(&io.mac),
-        mtu,
-        "overlay interface ready"
-    );
-
-    let port = config.underlay.port;
-    let sockets = SocketSet::bind(&config.underlay.bind, port)?;
-    for socket in sockets.sockets() {
-        if let Ok(local) = socket.local_addr() {
-            info!(%local, "underlay socket bound");
-        }
+/// Run every network of the configuration.
+///
+/// Each network gets its own interface, its own socket set, and its own
+/// engine; the daemon opens all of them before any traffic flows, so a
+/// network that fails to start fails the whole start instead of
+/// leaving part of the set running. The daemon stays up while the
+/// network tasks run and ends with the first one that fails.
+pub async fn run(networks: Vec<Network>) -> anyhow::Result<()> {
+    // One network, wired and ready for its drive loop.
+    struct Instance {
+        network: Network,
+        io: InterfaceIo,
+        sockets: SocketSet,
     }
 
-    drive(config, secrets, io, sockets).await
+    let mut instances = Vec::with_capacity(networks.len());
+    for network in networks {
+        let mtu = if network.config.interface.mtu > 0 {
+            network.config.interface.mtu
+        } else {
+            network.config.overlay_mtu()
+        };
+        let io = platform::open_interface(
+            &network.config.interface.name,
+            network.config.interface.mac,
+            mtu,
+            &network.config.interface.addresses,
+        )
+        .await?;
+        info!(
+            interface = %io.name,
+            mac = %mlan_core::frame::format_mac(&io.mac),
+            mtu,
+            "overlay interface ready"
+        );
+
+        let port = network.config.underlay.port;
+        let sockets = SocketSet::bind(&network.config.underlay.bind, port)?;
+        for socket in sockets.sockets() {
+            if let Ok(local) = socket.local_addr() {
+                info!(%local, "underlay socket bound");
+            }
+        }
+        instances.push(Instance {
+            network,
+            io,
+            sockets,
+        });
+    }
+
+    // One drive task per network, each tagged with its interface so
+    // the log lines of parallel networks stay distinguishable.
+    let mut tasks = tokio::task::JoinSet::new();
+    for instance in instances {
+        let span = tracing::info_span!("network", interface = %instance.io.name);
+        tasks.spawn(async move {
+            drive(
+                instance.network.config,
+                instance.network.secrets,
+                instance.io,
+                instance.sockets,
+            )
+            .instrument(span)
+            .await
+        });
+    }
+
+    // The daemon ends with the first failed task; the others are
+    // aborted, the process exits, and the interfaces disappear with it.
+    while let Some(joined) = tasks.join_next().await {
+        let result: anyhow::Result<()> = joined
+            .map_err(|error| anyhow::anyhow!(error))
+            .and_then(|inner| inner);
+        if let Err(error) = result {
+            tasks.abort_all();
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 /// Drive the engine with the interface plumbing and sockets already in

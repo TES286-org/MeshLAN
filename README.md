@@ -91,6 +91,11 @@ Ping the peer over the overlay:
 ping -I mlan0 fe80::2%mlan0
 ```
 
+A host that joins several networks repeats the same sections under
+`[[network]]` entries with distinct interface names and ports; each
+network is an independent overlay with its own key file. See
+`docs/CONFIGURATION.md` for that shape.
+
 `docs/CONFIGURATION.md` documents every setting. The first
 handshake happens when the first frame needs the peer, so the first ping
 may lose its first echo request while the session comes up.

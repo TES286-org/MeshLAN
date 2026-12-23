@@ -26,6 +26,9 @@ versioning.
   The overlay MTU follows the largest per-family header budget of the
   addresses in use, and configurations whose peer endpoints name an
   unbound family are rejected.
+- Several networks per daemon process: a `[[network]]` array names
+  independent overlays, each with its own interface, port, peers, and
+  key material, and the daemon starts them all or none.
 
 ### Fixed
 

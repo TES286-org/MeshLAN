@@ -20,6 +20,8 @@ use mlan_core::{
 
 const MAC_A: Mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x01];
 const MAC_B: Mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x02];
+const MAC_C: Mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x03];
+const MAC_D: Mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x04];
 const ADDR_B: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 24701);
 const V4_A: Ipv4Addr = Ipv4Addr::new(192, 168, 88, 1);
 const V4_B: Ipv4Addr = Ipv4Addr::new(192, 168, 88, 2);
@@ -238,4 +240,109 @@ async fn a_dual_stack_node_reaches_an_ipv6_only_peer() {
 
     stop(&a);
     stop(&b);
+}
+
+#[tokio::test]
+async fn two_networks_run_independently_in_one_process() {
+    // The A side runs two networks as one daemon process would: two
+    // drive loops in the same runtime, as `daemon::run` spawns them.
+    // The B side does the same with two matching networks.
+    // Network one: A (24740) and B (24741).
+    let node_a = NodeSecrets::generate();
+    let node_b = NodeSecrets::generate();
+    // Network two: C (24742) and D (24743).
+    let node_c = NodeSecrets::generate();
+    let node_d = NodeSecrets::generate();
+
+    let peer_of_b = PeerConfig {
+        id: node_b.identity(),
+        kem: node_b.kem_public().to_vec(),
+        endpoint: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 24741)),
+    };
+    let peer_of_a = PeerConfig {
+        id: node_a.identity(),
+        kem: node_a.kem_public().to_vec(),
+        endpoint: None,
+    };
+    let peer_of_d = PeerConfig {
+        id: node_d.identity(),
+        kem: node_d.kem_public().to_vec(),
+        endpoint: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 24743)),
+    };
+    let peer_of_c = PeerConfig {
+        id: node_c.identity(),
+        kem: node_c.kem_public().to_vec(),
+        endpoint: None,
+    };
+
+    let v4 = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    let v4_c = Ipv4Addr::new(192, 168, 90, 1);
+    let v4_d = Ipv4Addr::new(192, 168, 90, 2);
+    let a1 = start_node(&v4, 24740, V4_A, MAC_A, node_a, peer_of_b);
+    let mut b1 = start_node(&v4, 24741, V4_B, MAC_B, node_b, peer_of_a);
+    let a2 = start_node(&v4, 24742, v4_c, MAC_C, node_c, peer_of_d);
+    let mut b2 = start_node(&v4, 24743, v4_d, MAC_D, node_d, peer_of_c);
+
+    // Frames flow on both networks.
+    let payload = b"net one";
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut delivered = None;
+    while Instant::now() < deadline {
+        a1.kernel_tx
+            .send(frame::build(MAC_B, MAC_A, ETHERTYPE_IPV4, payload))
+            .await
+            .expect("feed network one on the A side");
+        if let Ok(Some(frame)) =
+            tokio::time::timeout(Duration::from_millis(50), b1.kernel_rx.recv()).await
+        {
+            delivered = Some(frame);
+            break;
+        }
+    }
+    assert_eq!(
+        frame::parse(&delivered.expect("network one delivers"))
+            .unwrap()
+            .payload,
+        payload
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut delivered = None;
+    while Instant::now() < deadline {
+        a2.kernel_tx
+            .send(frame::build(MAC_D, MAC_C, ETHERTYPE_IPV4, b"net two"))
+            .await
+            .expect("feed network two on the A side");
+        if let Ok(Some(frame)) =
+            tokio::time::timeout(Duration::from_millis(50), b2.kernel_rx.recv()).await
+        {
+            delivered = Some(frame);
+            break;
+        }
+    }
+    assert_eq!(
+        frame::parse(&delivered.expect("network two delivers"))
+            .unwrap()
+            .payload,
+        b"net two"
+    );
+
+    // A frame for network one's B MAC fed into network two never
+    // arrives there: the networks share nothing but the process.
+    for _ in 0..3 {
+        a2.kernel_tx
+            .send(frame::build(MAC_B, MAC_C, ETHERTYPE_IPV4, b"wrong net"))
+            .await
+            .expect("feed network two with network one's destination");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        b2.kernel_rx.try_recv().is_err(),
+        "no frame crossed into network two"
+    );
+
+    stop(&a1);
+    stop(&b1);
+    stop(&a2);
+    stop(&b2);
 }

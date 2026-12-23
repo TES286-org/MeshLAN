@@ -35,9 +35,10 @@ endpoints name a family no socket of that network serves.
 
 ## The engine
 
-`mlan_core::engine::Engine` owns every byte of protocol state: the peer
-table, the sessions, the neighbour cache, the pending handshakes, and
-the timers. It is a plain struct with no locks and no I/O:
+`mlan_core::engine::Engine` owns every byte of protocol state of one
+network: the peer table, the sessions, the neighbour cache, the
+pending handshakes, and the timers. It is a plain struct with no locks
+and no I/O:
 
 ```rust
 impl Engine {
@@ -88,6 +89,19 @@ The UDP and TAP tasks never share state with the engine task; the
 bound channels in between are the only coupling. A datagram costs one
 channel hop and one engine call on the hot path, and no lock is ever
 taken.
+
+## Several networks in one process
+
+`mlan::daemon::run` starts every network of the configuration: it
+opens all the interfaces and binds all the sockets first, so a
+network that fails to start fails the whole start instead of leaving
+part of the set running. Each network then gets its own `drive` loop
+in its own tokio task, tagged with an `info_span!` carrying the
+interface name, so the log lines of parallel networks stay
+distinguishable. The daemon ends with the first network task that
+fails; the process exits, the interfaces disappear with it, and the
+operator restarts it. See `docs/CONFIGURATION.md` for the
+`[[network]]` file shape.
 
 ## Platform layer
 
