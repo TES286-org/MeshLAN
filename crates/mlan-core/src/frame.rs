@@ -88,8 +88,9 @@ pub fn compress_group(
     vnet: Option<VnetHeader>,
 ) -> Vec<u8> {
     let vnet = vnet.filter(|header| !header.is_trivial());
-    let mut out =
-        Vec::with_capacity(1 + 6 + 2 + payload.len() + vnet.map_or(0, |_| VNET_HEADER_LEN));
+    let mut out = Vec::with_capacity(
+        1 + 6 + 2 + payload.len() + vnet.map_or(0, |_| VNET_HEADER_LEN) + crate::sizes::AES_TAG,
+    );
     let marker = MARK_GROUP | if vnet.is_some() { MARK_VNET } else { 0 };
     out.push(marker);
     out.extend_from_slice(&dst);
@@ -106,7 +107,8 @@ pub fn compress_group(
 /// unmarked unicast form stays `EtherType` plus payload, so frames
 /// without metadata spend nothing on it.
 pub fn compress_vnet(ethertype: u16, payload: &[u8], vnet: VnetHeader) -> Vec<u8> {
-    let mut out = Vec::with_capacity(1 + VNET_HEADER_LEN + 2 + payload.len());
+    let mut out =
+        Vec::with_capacity(1 + VNET_HEADER_LEN + 2 + payload.len() + crate::sizes::AES_TAG);
     out.push(MARK_VNET);
     out.extend_from_slice(&vnet.serialize());
     out.extend_from_slice(&ethertype.to_be_bytes());

@@ -12,7 +12,8 @@
 use std::net::SocketAddr;
 
 use aes_gcm::aead::consts::U12;
-use aes_gcm::aead::{AeadInOut, KeyInit};
+use aes_gcm::aead::inout::InOutBuf;
+use aes_gcm::aead::{AeadInOut, KeyInit, Tag};
 use aes_gcm::{Aes256Gcm, Nonce};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hkdf::Hkdf;
@@ -263,9 +264,24 @@ impl std::fmt::Debug for SessionKeys {
     }
 }
 
-/// A 256-bit AES-GCM traffic key.
+/// A 256-bit AES-GCM traffic key, with the key schedule built once.
+///
+/// The schedule of AES-256 costs the same order as one packet's
+/// encryption, so the data path keeps it attached to the key and the
+/// handshake is the only place that builds one.
 #[derive(Clone)]
-pub struct TrafficKey(pub [u8; sizes::AES_KEY]);
+pub struct TrafficKey {
+    cipher: Aes256Gcm,
+}
+
+impl TrafficKey {
+    /// Build the key, and its cipher, from raw bytes.
+    pub fn new(key: &[u8; sizes::AES_KEY]) -> TrafficKey {
+        TrafficKey {
+            cipher: Aes256Gcm::new_from_slice(key).expect("the traffic key length"),
+        }
+    }
+}
 
 impl std::fmt::Debug for TrafficKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -290,10 +306,12 @@ pub fn derive_session_keys(
     let salt = Sha256::digest(transcript);
 
     let hk = Hkdf::<Sha256>::new(Some(&salt), &ikm);
-    let mut initiate = TrafficKey([0u8; sizes::AES_KEY]);
-    hk.expand(labels::INITIATE, &mut initiate.0).expect("hkdf");
-    let mut respond = TrafficKey([0u8; sizes::AES_KEY]);
-    hk.expand(labels::RESPOND, &mut respond.0).expect("hkdf");
+    let mut initiate = [0u8; sizes::AES_KEY];
+    hk.expand(labels::INITIATE, &mut initiate).expect("hkdf");
+    let mut respond = [0u8; sizes::AES_KEY];
+    hk.expand(labels::RESPOND, &mut respond).expect("hkdf");
+    let initiate = TrafficKey::new(&initiate);
+    let respond = TrafficKey::new(&respond);
 
     let mut confirm_key = [0u8; sizes::AES_KEY];
     hk.expand(labels::CONFIRM, &mut confirm_key).expect("hkdf");
@@ -342,21 +360,16 @@ pub(crate) fn seal_data(
     payload: &[u8],
     vnet: Option<frame::VnetHeader>,
 ) -> Vec<u8> {
-    let cipher = Aes256Gcm::new_from_slice(&key.0).expect("traffic key length");
     let compressed = match vnet.filter(|header| !header.is_trivial()) {
         None => {
-            let mut out = Vec::with_capacity(2 + payload.len());
+            let mut out = Vec::with_capacity(2 + payload.len() + sizes::AES_TAG);
             out.extend_from_slice(&ethertype.to_be_bytes());
             out.extend_from_slice(payload);
             out
         }
         Some(header) => frame::compress_vnet(ethertype, payload, header),
     };
-    let mut buffer = compressed;
-    cipher
-        .encrypt_in_place(&nonce_of(counter), b"", &mut buffer)
-        .expect("aes-gcm encryption cannot fail with a valid key and nonce");
-    buffer
+    seal(key, counter, compressed)
 }
 
 /// Encrypt one group data packet: the group form of the compressed
@@ -369,26 +382,50 @@ pub(crate) fn seal_group_data(
     payload: &[u8],
     vnet: Option<frame::VnetHeader>,
 ) -> Vec<u8> {
-    let cipher = Aes256Gcm::new_from_slice(&key.0).expect("traffic key length");
-    let mut buffer = frame::compress_group(dst, ethertype, payload, vnet);
-    cipher
-        .encrypt_in_place(&nonce_of(counter), b"", &mut buffer)
+    let compressed = frame::compress_group(dst, ethertype, payload, vnet);
+    seal(key, counter, compressed)
+}
+
+/// Seal one compressed form: the keystream applies in place and the
+/// tag lands in the tail, so the packet crosses with no copy beyond
+/// the compression itself when the builder reserved room for the tag.
+fn seal(key: &TrafficKey, counter: u64, mut buffer: Vec<u8>) -> Vec<u8> {
+    let message_len = buffer.len();
+    buffer.reserve(sizes::AES_TAG);
+    let tag = key
+        .cipher
+        .encrypt_inout_detached(
+            &nonce_of(counter),
+            b"",
+            InOutBuf::from(&mut buffer[..message_len]),
+        )
         .expect("aes-gcm encryption cannot fail with a valid key and nonce");
+    buffer.extend_from_slice(tag.as_slice());
     buffer
 }
 
-/// Decrypt one data packet under a candidate counter. Returns the
-/// decompressed packet, or `None` when the tag rejects it.
-pub(crate) fn open_data(key: &TrafficKey, counter: u64, packet: &[u8]) -> Option<Decompressed> {
-    if packet.len() < 2 + sizes::AES_TAG {
+/// Decrypt one data packet in place: the message part of `buffer`
+/// holds the plaintext when the tag of the candidate counter accepts
+/// it, and stays untouched when it does not, so the caller can try
+/// the next candidate over the same buffer. Returns the decompressed
+/// packet, or `None` when the tag rejects it.
+pub(crate) fn open_data(
+    key: &TrafficKey,
+    counter: u64,
+    buffer: &mut [u8],
+) -> Option<Decompressed> {
+    if buffer.len() < 2 + sizes::AES_TAG {
         return None;
     }
-    let cipher = Aes256Gcm::new_from_slice(&key.0).expect("traffic key length");
-    let mut buffer = packet.to_vec();
-    cipher
-        .decrypt_in_place(&nonce_of(counter), b"", &mut buffer)
+    let message_len = buffer.len() - sizes::AES_TAG;
+    let (message, tag) = buffer.split_at_mut(message_len);
+    let mut expected = [0u8; sizes::AES_TAG];
+    expected.copy_from_slice(tag);
+    let tag = Tag::<Aes256Gcm>::from(expected);
+    key.cipher
+        .decrypt_inout_detached(&nonce_of(counter), b"", InOutBuf::from(&mut *message), &tag)
         .ok()?;
-    frame::parse_decompressed(&buffer)
+    frame::parse_decompressed(message)
 }
 
 /// The MAC a node declares in a handshake, when the interface has one.
@@ -412,3 +449,4 @@ impl std::fmt::Debug for ResponderSecrets {
         f.debug_struct("ResponderSecrets").finish_non_exhaustive()
     }
 }
+
