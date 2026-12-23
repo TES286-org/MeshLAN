@@ -44,7 +44,7 @@ versioning.
   writability. The other platforms keep one call per datagram behind
   the same interface.
 - Offload metadata in data packets: a frame with a nonzero virtio net
-  header travels in a marker-prefixed form that carries the 12-byte
+  header travels in a marker-prefixed form that carries the 10-byte
   header, so a partial checksum or a GSO marking survives the
   crossing; the unmarked form stays `EtherType` plus payload. The
   protocol version rises to 2, so a handshake of one version refuses
@@ -56,6 +56,14 @@ versioning.
   receiving kernel merges back with its receive offload. A jumbo
   frame without GSO metadata on such a path is dropped instead of
   fragmented.
+- The Linux TAP device in the virtio mode: `interface.offload` brings
+  `IFF_VNET_HDR`, the little-endian header convention, and the
+  checksum and TSO offloads to the device; the reader strips the
+  10-byte header into the offload metadata and the writer prepends it
+  in one `writev` call. The start-up probe for the giant path sends a
+  segmented datagram to the socket's own address and reads back
+  whether the path merged it, and the overlay MTU is clamped to the
+  giant cap when a configuration asks for more.
 
 ### Fixed
 

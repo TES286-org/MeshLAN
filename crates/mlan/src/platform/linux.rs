@@ -4,11 +4,15 @@
 //! frame per read and one frame per write. The daemon then brings the
 //! link up, sets its MTU and hardware address, assigns the overlay
 //! addresses, and installs permanent neighbour entries, all over
-//! netlink. See `docs/ARCHITECTURE.md`.
+//! netlink. With the interface offloads on, the device carries a
+//! virtio net header in front of every frame — checksum and TSO
+//! offloads the kernel negotiates with `TUNSETOFFLOAD` — which the
+//! reader strips and the writer prepends. See
+//! `docs/ARCHITECTURE.md`.
 
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::time::Duration;
@@ -16,9 +20,9 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc;
-use tracing::debug;
+use tracing::{debug, trace};
 
-use mlan_core::frame::VnetHeader;
+use mlan_core::frame::{VnetHeader, VNET_HEADER_LEN};
 use mlan_core::{frame, IpNet, Mac};
 
 use super::capacity;
@@ -38,6 +42,7 @@ pub async fn open(
     name: &str,
     mac: Option<Mac>,
     mtu: u16,
+    offload: bool,
     addresses: &[IpNet],
 ) -> anyhow::Result<InterfaceIo> {
     if name.len() >= 15 {
@@ -47,7 +52,7 @@ pub async fn open(
         bail!("interface names must be ASCII on Linux");
     }
     let owned_name = name.to_string();
-    let device = tokio::task::spawn_blocking(move || create_tap(&owned_name))
+    let device = tokio::task::spawn_blocking(move || create_tap(&owned_name, offload))
         .await
         .context("the TAP creation task failed")??;
 
@@ -93,13 +98,18 @@ struct TapDevice {
     name: String,
     mac: Mac,
     file: File,
+    /// Whether the device runs with a virtio net header in front of
+    /// every frame.
+    vnet_hdr: bool,
 }
 
 /// Open `/dev/net/tun` and attach a TAP interface with `TUNSETIFF`.
+/// With `offload`, the device negotiates the virtio net header and the
+/// offloads that build on it.
 // The name byte casts below are sound: interface names are validated
 // ASCII before this point.
 #[allow(clippy::cast_possible_wrap, clippy::cast_sign_loss)]
-fn create_tap(name: &str) -> anyhow::Result<TapDevice> {
+fn create_tap(name: &str, offload: bool) -> anyhow::Result<TapDevice> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -111,8 +121,11 @@ fn create_tap(name: &str) -> anyhow::Result<TapDevice> {
     for (slot, byte) in request.ifr_name.iter_mut().zip(name.as_bytes()) {
         *slot = *byte as std::os::raw::c_char;
     }
-    request.ifr_ifru.ifru_flags =
-        i16::try_from(libc::IFF_TAP | libc::IFF_NO_PI).expect("the TAP flags fit a short");
+    let mut flags = libc::IFF_TAP | libc::IFF_NO_PI;
+    if offload {
+        flags |= IFF_VNET_HDR;
+    }
+    request.ifr_ifru.ifru_flags = i16::try_from(flags).expect("the TAP flags fit a short");
     let result = unsafe { libc::ioctl(file.as_raw_fd(), libc::TUNSETIFF, &mut request) };
     if result < 0 {
         return Err(anyhow!(
@@ -121,9 +134,61 @@ fn create_tap(name: &str) -> anyhow::Result<TapDevice> {
         ));
     }
 
+    if offload {
+        // The header is little-endian regardless of the host, and the
+        // offloads follow: the checksums the kernel marks partial, and
+        // the TSO super-frames the device accepts. `TUNSETOFFLOAD`
+        // carries the feature bits of include/uapi/linux/if_tun.h.
+        ioctl_int(&file, TUNSETVNETLE, 1)?;
+        ioctl_int(
+            &file,
+            TUNSETOFFLOAD,
+            TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6 | TUN_F_TSO_ECN,
+        )
+        .with_context(|| {
+            format!(
+                "enabling the offloads on {}",
+                read_back_name(&request.ifr_name)
+            )
+        })?;
+    }
+
     let name = read_back_name(&request.ifr_name);
     let mac = hardware_address(&name)?;
-    Ok(TapDevice { name, mac, file })
+    Ok(TapDevice {
+        name,
+        mac,
+        file,
+        vnet_hdr: offload,
+    })
+}
+
+/// `IFF_VNET_HDR`: the device frames carry a virtio net header.
+const IFF_VNET_HDR: libc::c_int = 0x4000;
+
+/// `TUNSETVNETLE`, `TUNSETOFFLOAD`: the header-endianness and
+/// offload-feature ioctls of `include/uapi/linux/if_tun.h`, which the
+/// libc crate does not define.
+const TUNSETVNETLE: libc::c_ulong = 0x4004_54DC;
+const TUNSETOFFLOAD: libc::c_ulong = 0x4004_54D0;
+
+/// `TUN_F_CSUM`, `TUN_F_TSO4`, `TUN_F_TSO6`, `TUN_F_TSO_ECN`: the
+/// feature bits `TUNSETOFFLOAD` accepts.
+const TUN_F_CSUM: libc::c_int = 0x01;
+const TUN_F_TSO4: libc::c_int = 0x02;
+const TUN_F_TSO6: libc::c_int = 0x04;
+const TUN_F_TSO_ECN: libc::c_int = 0x08;
+
+/// Run one `_IOW('T', n, int)` ioctl with `value`.
+fn ioctl_int(file: &File, request: libc::c_ulong, value: libc::c_int) -> anyhow::Result<()> {
+    let result = unsafe { libc::ioctl(file.as_raw_fd(), request, value) };
+    if result < 0 {
+        return Err(anyhow!(
+            "ioctl {request:#x} failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
 }
 
 /// The kernel may assign a different name when the requested one is
@@ -206,6 +271,7 @@ fn spawn_tap_tasks(
 
     let reader_file = device.file.try_clone().context("duplicating the TAP fd")?;
     let async_reader = register_fd(reader_file)?;
+    let vnet_hdr = device.vnet_hdr;
     tokio::spawn(async move {
         let reader = async_reader;
         let mut buffer = vec![0u8; 64 * 1024];
@@ -230,11 +296,20 @@ fn spawn_tap_tasks(
                     });
                 match read {
                     Ok(Ok(count)) if count > 0 => {
-                        // The plain device hands frames over with no
-                        // offload metadata; the virtio mode the
-                        // platform layer gains parses the header here.
-                        let frame = (buffer[..count].to_vec(), VnetHeader::ZERO);
-                        if frames_tx.send(frame).await.is_err() {
+                        // The virtio mode prefixes every frame with the
+                        // header; the plain device hands frames over
+                        // with no metadata.
+                        let (vnet, frame) = if vnet_hdr {
+                            if count <= VNET_HEADER_LEN {
+                                trace!("drop: TAP read shorter than a virtio header");
+                                continue;
+                            }
+                            let header = VnetHeader::parse(&buffer[..VNET_HEADER_LEN]);
+                            (header, &buffer[VNET_HEADER_LEN..count])
+                        } else {
+                            (VnetHeader::ZERO, &buffer[..count])
+                        };
+                        if frames_tx.send((frame.to_vec(), vnet)).await.is_err() {
                             return;
                         }
                         drained += 1;
@@ -256,6 +331,7 @@ fn spawn_tap_tasks(
 
     let writer_file = device.file;
     let name = device.name;
+    let vnet_hdr = device.vnet_hdr;
     tokio::spawn(async move {
         let async_writer = match register_fd(writer_file) {
             Ok(writer) => writer,
@@ -276,6 +352,14 @@ fn spawn_tap_tasks(
                 }
             }
             for (frame, vnet) in queue {
+                // The virtio mode takes the header in front of the
+                // frame bytes; the plain device takes the frame alone.
+                let header = [vnet.serialize()];
+                let (header_ref, frame_ref): (&[u8], &[u8]) = if vnet_hdr {
+                    (&header[0], &frame)
+                } else {
+                    (&[], &frame)
+                };
                 'frame: loop {
                     let mut guard = match async_writer.writable().await {
                         Ok(guard) => guard,
@@ -284,17 +368,14 @@ fn spawn_tap_tasks(
                             return;
                         }
                     };
-                    // The offload metadata rides with the frame until
-                    // the virtio mode lands; the plain device writes
-                    // the frame as-is.
-                    let _ = vnet;
-                    let written =
-                        guard
-                            .try_io(|inner| inner.get_ref().write(&frame))
-                            .map(|result| match result {
-                                Ok(count) => Ok(count),
-                                Err(error) => Err(error),
-                            });
+                    let written = guard
+                        .try_io(|inner| {
+                            write_frame_with_header(inner.get_ref(), header_ref, frame_ref)
+                        })
+                        .map(|result| match result {
+                            Ok(count) => Ok(count),
+                            Err(error) => Err(error),
+                        });
                     match written {
                         Ok(Ok(count)) if count == frame.len() => break 'frame,
                         Ok(Ok(_)) => {
@@ -341,6 +422,39 @@ const TAP_READ_BUDGET: usize = 64;
 
 /// How many queued frames one writer pass drains from the channel.
 const TAP_WRITE_BUDGET: usize = 256;
+
+/// Write one frame, with its virtio net header when the device runs in
+/// the virtio mode, in one `writev` call. Returns the frame bytes
+/// written: the header rides in the same call and never lands half.
+fn write_frame_with_header(file: &File, header: &[u8], frame: &[u8]) -> std::io::Result<usize> {
+    if header.is_empty() {
+        // SAFETY: the buffers outlive the call.
+        let written = unsafe { libc::write(file.as_raw_fd(), frame.as_ptr().cast(), frame.len()) };
+        if written < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        return Ok(usize::try_from(written).unwrap_or(0));
+    }
+    let iovecs = [
+        libc::iovec {
+            iov_base: std::ptr::from_ref(header).cast_mut().cast::<libc::c_void>(),
+            iov_len: header.len(),
+        },
+        libc::iovec {
+            iov_base: std::ptr::from_ref(frame).cast_mut().cast::<libc::c_void>(),
+            iov_len: frame.len(),
+        },
+    ];
+    // SAFETY: the iovecs borrow the buffers, which outlive the call.
+    let written = unsafe { libc::writev(file.as_raw_fd(), iovecs.as_ptr(), 2) };
+    if written < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // The virtio header is 10 bytes of the count; the frame that
+    // follows it is what the caller accounts for.
+    let count = usize::try_from(written).unwrap_or(0);
+    Ok(count.saturating_sub(VNET_HEADER_LEN))
+}
 
 /// Read the interface MAC until the channel closes, reporting each
 /// change to the daemon.

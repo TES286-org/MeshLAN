@@ -119,10 +119,10 @@ endpoint = "198.51.100.7:4700"
   the interface carries frames up to that size, TCP traffic rides TSO
   super-frames, and every node of the network must set the same
   mode. The value is bounded by the largest IP datagram minus the
-  offload header budget — 65490 over IPv4, 65470 over IPv6 — and the
+  offload header budget — 65492 over IPv4, 65472 over IPv6 — and the
   daemon clamps anything larger.
 - `offload` — whether the interface runs with the virtio net header
-  and its offloads: checksum offload and TSO. Offload costs 13 bytes
+  and its offloads: checksum offload and TSO. Offload costs 11 bytes
   of the derived overlay MTU, which the marked form of a data packet
   spends on the marker and the virtio net header, and buys the kernel
   the checksum and segmentation work. Off without it, the kernel
@@ -149,7 +149,7 @@ endpoint = "198.51.100.7:4700"
 - `mtu` — the MTU of the underlay path toward the peers. The daemon
   derives the overlay MTU from it when `interface.mtu` is `0`, using
   the largest per-family header budget of the addresses in use: 46
-  bytes for IPv4, 66 for IPv6, or 59 and 79 with the interface
+  bytes for IPv4, 66 for IPv6, or 57 and 77 with the interface
   offloads on, per `docs/PROTOCOL.md`. Set it below 1500 when the
   underlay sits behind a tunnel. A giant network segments its
   oversized packets at this MTU with UDP GSO. Underlay addresses with

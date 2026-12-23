@@ -50,16 +50,55 @@ pub async fn run(networks: Vec<Network>) -> anyhow::Result<()> {
     }
 
     let mut instances = Vec::with_capacity(networks.len());
-    for network in networks {
-        let mtu = if network.config.interface.mtu > 0 {
+    for mut network in networks {
+        // The sockets bind before the interface: the giant probe over
+        // them decides whether the network's oversized frames can
+        // travel as merged datagrams, which the interface MTU and the
+        // engine configuration record.
+        let derived = network.config.overlay_mtu();
+        let mut mtu = if network.config.interface.mtu > 0 {
             network.config.interface.mtu
         } else {
-            network.config.overlay_mtu()
+            derived
         };
+        let giant_cap = network.config.giant_overlay_mtu();
+        if mtu > giant_cap {
+            warn!(
+                requested = mtu,
+                cap = giant_cap,
+                "clamping the overlay MTU to the giant cap"
+            );
+            mtu = giant_cap;
+        }
+        let wants_giant = mtu > derived;
+
+        let port = network.config.underlay.port;
+        let sockets = SocketSet::bind(
+            &network.config.underlay.bind,
+            port,
+            network.config.underlay.mtu,
+        )?;
+        if wants_giant {
+            let merged = sockets.giant_supported();
+            if merged {
+                network.config.underlay.giant = true;
+            } else {
+                warn!(
+                    "the underlay merges no segmented datagrams;                      jumbo frames beyond the path budget will be dropped"
+                );
+            }
+        }
+        for socket in sockets.sockets() {
+            if let Ok(local) = socket.local_addr() {
+                info!(%local, "underlay socket bound");
+            }
+        }
+
         let io = platform::open_interface(
             &network.config.interface.name,
             network.config.interface.mac,
             mtu,
+            network.config.interface.offload,
             &network.config.interface.addresses,
         )
         .await?;
@@ -67,16 +106,10 @@ pub async fn run(networks: Vec<Network>) -> anyhow::Result<()> {
             interface = %io.name,
             mac = %mlan_core::frame::format_mac(&io.mac),
             mtu,
+            giant = network.config.underlay.giant,
+            offload = network.config.interface.offload,
             "overlay interface ready"
         );
-
-        let port = network.config.underlay.port;
-        let sockets = SocketSet::bind(&network.config.underlay.bind, port)?;
-        for socket in sockets.sockets() {
-            if let Ok(local) = socket.local_addr() {
-                info!(%local, "underlay socket bound");
-            }
-        }
         instances.push(Instance {
             network,
             io,

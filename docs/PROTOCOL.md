@@ -225,8 +225,8 @@ name, the `EtherType`, and the payload:
 
 ```text
 group form   = 0x01 || dst (6) || ether_type || payload
-offload form = 0x02 || vnet (12) || ether_type || payload
-both         = 0x03 || dst (6) || vnet (12) || ether_type || payload
+offload form = 0x02 || vnet (10) || ether_type || payload
+both         = 0x03 || dst (6) || vnet (10) || ether_type || payload
 ```
 
 The first byte of the unmarked form is the `EtherType`'s high byte,
@@ -236,12 +236,12 @@ unmarked one. A marker with bits beyond the two defined is rejected.
 
 The group form carries the destination because the receiver cannot
 reconstruct it; it spends 7 bytes more than the unmarked form. The
-offload form carries the virtio net header — the 12-byte struct of
+offload form carries the virtio net header — the 10-byte struct of
 `include/uapi/linux/virtio_net.h`, in the little-endian layout the
 `TUNSETVNETLE` convention defines — because the frame's checksum and
 GSO metadata must reach the receiving kernel or it would treat a
 partial checksum as a final one and drop the frame. The offload form
-spends 13 bytes more than the unmarked form.
+spends 11 bytes more than the unmarked form.
 
 ### Offload metadata
 
@@ -328,7 +328,7 @@ at start-up and records the result in the configuration the engine
 sees; a network whose nodes disagree about the giant capability
 drops its oversized frames on the nodes without it. The overlay MTU a
 giant network may set is bounded by the largest IP datagram minus the
-offload header budget: 65490 for an IPv4 underlay, 65470 for IPv6.
+offload header budget: 65492 for an IPv4 underlay, 65472 for IPv6.
 
 A GSO super-frame on a node without the giant path travels split: the
 engine cuts the super-frame into sub-frames the path budget carries,

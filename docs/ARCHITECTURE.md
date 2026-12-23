@@ -33,6 +33,18 @@ node reaches IPv4 peers over IPv4 and IPv6 peers over IPv6 from the
 same port. The daemon refuses to start a configuration whose peer
 endpoints name a family no socket of that network serves.
 
+On Linux, binding also probes the giant path: the socket sends a
+datagram of two segments and a tail to its own address with
+`UDP_SEGMENT` and reads what comes back — one datagram the size of
+the whole means the path merges the segments (`UDP_GRO`), one segment
+means it does not. A send of a datagram larger than the wire budget
+segments it with `UDP_SEGMENT` regardless, so the wire datagrams stay
+within the path MTU; the merge decides whether the receiver sees one
+datagram or several. `mlan::daemon` records the probe result in the
+engine configuration before any traffic flows, and the startup order
+follows it: sockets bind before the interface opens, because the MTU
+and the giant flag the interface and the engine take depend on it.
+
 ## The engine
 
 `mlan_core::engine::Engine` owns every byte of protocol state of one
@@ -133,6 +145,18 @@ as sessions come up. A dedicated thread reads the device address
 every half second and reports each change to the engine.
 `platform::mock` builds the same plumbing with channels only, which
 the integration tests use.
+
+With `interface.offload`, the device runs in the virtio-net-header
+mode: `IFF_VNET_HDR` on the flags, `TUNSETVNETLE` for the little
+endian header, and `TUNSETOFFLOAD` for the checksum and TSO features
+the kernel may then use. Every read carries the 10-byte header in
+front of the frame — the reader strips it into the offload metadata
+the engine carries in the data packets — and every write takes it
+back through one `writev` call. A GSO frame the kernel hands over
+travels as the marked form or the sub-frames of a split, both in
+`docs/PROTOCOL.md`; the receiving side writes each frame with the
+metadata it arrived with, and the kernel's receive offload merges
+the segments back.
 
 The Windows and macOS builds compile the same daemon around the
 engine, but their `open_interface` refuses to start with an error that

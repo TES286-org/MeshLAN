@@ -73,12 +73,12 @@ pub const MAX_IP_DATAGRAM: u16 = 65535;
 
 /// The header budget of one underlay address for the offload form: the
 /// IP header its family spends, UDP, the `EtherType`, the AES-GCM tag,
-/// and the 13 bytes a frame with offload metadata adds to the
+/// and the 11 bytes a frame with offload metadata adds to the
 /// compressed form: the marker and the virtio net header.
-pub const OFFLOAD_OVERLAY_HEADER_BUDGET_V4: u16 = OVERLAY_HEADER_BUDGET_V4 + 13;
+pub const OFFLOAD_OVERLAY_HEADER_BUDGET_V4: u16 = OVERLAY_HEADER_BUDGET_V4 + 11;
 
 /// The IPv6 form of the offload header budget.
-pub const OFFLOAD_OVERLAY_HEADER_BUDGET_V6: u16 = OVERLAY_HEADER_BUDGET_V6 + 13;
+pub const OFFLOAD_OVERLAY_HEADER_BUDGET_V6: u16 = OVERLAY_HEADER_BUDGET_V6 + 11;
 
 /// The largest overlay MTU the giant path serves toward one underlay
 /// family: the largest IP datagram minus the offload header budget,

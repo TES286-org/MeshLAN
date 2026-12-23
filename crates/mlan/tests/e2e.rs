@@ -81,7 +81,7 @@ fn start_node(
 ) -> Node {
     let config = node_config(binds.to_vec(), port, address, peer);
     let (io, kernel) = mock_interface(mac);
-    let sockets = SocketSet::bind(binds, port).expect("bind the underlay sockets");
+    let sockets = SocketSet::bind(binds, port, 1500).expect("bind the underlay sockets");
     let handle = tokio::spawn(daemon::drive(config, secrets, io, sockets));
     Node {
         kernel_tx: kernel.frames_tx,

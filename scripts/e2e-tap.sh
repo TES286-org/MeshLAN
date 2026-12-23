@@ -367,4 +367,125 @@ PING=$(ping -4 -c 5 -W 2 -I "$IF_C2" 192.0.2.12 || true)
 echo "$PING" | grep -q ' 0% packet loss' \
     || fail "second-network IPv4 ping lost packets: $PING"
 
+# A third pair runs the offload mode with a giant overlay MTU: the
+# virtio net header rides with every frame, TSO super-frames cross
+# split or merged as the underlay allows, and a TCP transfer of two
+# megabytes across the overlay must arrive intact.
+IF_E=mlanteste
+IF_F=mlantestf
+PORT_E=4790
+PORT_F=4791
+
+command -v python3 >/dev/null 2>&1 \
+    || fail "python3 is required for the giant-mode transfer"
+
+"$MLAN" genkey --output "$TMP/keys-e.toml" >"$TMP/peer-e.txt"
+"$MLAN" genkey --output "$TMP/keys-f.toml" >"$TMP/peer-f.txt"
+ID_E=$(sed -n 's/^id = "\(.*\)"$/\1/p' "$TMP/peer-e.txt")
+KEM_E=$(sed -n 's/^kem = "\(.*\)"$/\1/p' "$TMP/peer-e.txt")
+ID_F=$(sed -n 's/^id = "\(.*\)"$/\1/p' "$TMP/peer-f.txt")
+KEM_F=$(sed -n 's/^kem = "\(.*\)"$/\1/p' "$TMP/peer-f.txt")
+
+cat >"$TMP/e.toml" <<EOF
+[interface]
+name = "$IF_E"
+addresses = ["fe80::13/64", "192.0.2.13/24"]
+offload = true
+mtu = 65492
+
+[underlay]
+bind = "127.0.0.1"
+port = $PORT_E
+mtu = 1500
+
+[keys]
+file = "keys-e.toml"
+
+[[peers]]
+id = "$ID_F"
+kem = "$KEM_F"
+endpoint = "127.0.0.1:$PORT_F"
+EOF
+
+cat >"$TMP/f.toml" <<EOF
+[interface]
+name = "$IF_F"
+addresses = ["fe80::14/64", "192.0.2.14/24"]
+offload = true
+mtu = 65492
+
+[underlay]
+bind = "127.0.0.1"
+port = $PORT_F
+mtu = 1500
+
+[keys]
+file = "keys-f.toml"
+
+[[peers]]
+id = "$ID_E"
+kem = "$KEM_E"
+EOF
+
+"$MLAN" run --verbose --config "$TMP/e.toml" >"$TMP/e.log" 2>&1 &
+DAEMON_PIDS+=($!)
+"$MLAN" run --verbose --config "$TMP/f.toml" >"$TMP/f.log" 2>&1 &
+DAEMON_PIDS+=($!)
+
+for iface in "$IF_E" "$IF_F"; do
+    for _ in $(seq 50); do
+        if ip link show "$iface" >/dev/null 2>&1; then
+            break
+        fi
+        sleep 0.1
+    done
+    ip link show "$iface" >/dev/null 2>&1 || fail "$iface did not appear"
+done
+wait_addr_ready "$IF_E" fe80::13
+wait_addr_ready "$IF_F" fe80::14
+
+MTU=$(ip link show "$IF_E" | sed -n 's/.*mtu \([0-9]*\).*/\1/p' | head -1)
+[ "$MTU" = 65492 ] || fail "expected MTU 65492 on $IF_E, found $MTU"
+
+# The transfer: a Python TCP server on F receives the bytes a client
+# on E pushes; the count must match.
+TRANSFER=$(
+    python3 /dev/stdin <<'PYGIANT' || true
+import socket
+import threading
+
+size = 2 * 1024 * 1024
+result = {}
+
+def serve():
+    with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as server:
+        server.bind(("fe80::14", 9100))
+        server.listen(1)
+        server.settimeout(30)
+        conn, _ = server.accept()
+        conn.settimeout(30)
+        total = 0
+        while True:
+            chunk = conn.recv(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+        result["total"] = total
+
+thread = threading.Thread(target=serve)
+thread.start()
+with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as client:
+    client.settimeout(30)
+    client.connect(("fe80::14", 9100))
+    payload = bytes(65536)
+    sent = 0
+    while sent < size:
+        sent += client.send(payload)
+thread.join(60)
+print(result.get("total", 0))
+PYGIANT
+)
+echo "$TRANSFER" | grep -q "^$((2 * 1024 * 1024))$" \
+    || fail "the giant TCP transfer lost bytes: $TRANSFER"
+
 echo "scripts/e2e-tap.sh: PASS"

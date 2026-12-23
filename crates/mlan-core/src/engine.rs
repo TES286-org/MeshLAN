@@ -33,7 +33,7 @@ const DISCOVERY_LIMIT: Duration = Duration::from_secs(2);
 /// frame with metadata — the marker and the virtio net header, beyond
 /// the frame's Ethernet header.
 fn unicast_packet_len(frame_len: usize, vnet: &frame::VnetHeader) -> usize {
-    frame_len + 4 + usize::from(!vnet.is_trivial()) * 13
+    frame_len + 4 + usize::from(!vnet.is_trivial()) * 11
 }
 
 /// Tokens the responder remembers, to suppress duplicate and replayed
@@ -354,7 +354,7 @@ impl Engine {
     }
 
     /// The largest sub-frame one GSO split builds toward `to`: the
-    /// path budget minus the 17 bytes the marked packet adds over its
+    /// path budget minus the 15 bytes the marked packet adds over its
     /// frame.
     fn gso_sub_frame_len(&self, to: SocketAddr) -> usize {
         let headers = match to.ip() {
@@ -363,7 +363,7 @@ impl Engine {
         };
         usize::from(self.config.underlay.mtu)
             .saturating_sub(headers)
-            .saturating_sub(17)
+            .saturating_sub(15)
     }
 
     /// Handle a new MAC address on the local interface.

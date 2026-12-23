@@ -179,8 +179,10 @@ pub struct VnetHeader {
     pub csum_offset: u16,
 }
 
-/// Bytes in a virtio net header.
-pub const VNET_HEADER_LEN: usize = 12;
+/// Bytes in a virtio net header: the v1 struct without the
+/// mergeable-receive buffers field, which only the variant with
+/// merged receive buffers carries.
+pub const VNET_HEADER_LEN: usize = 10;
 
 /// `VIRTIO_NET_HDR_F_NEEDS_CSUM`.
 pub const VNET_F_NEEDS_CSUM: u8 = 1;

@@ -30,25 +30,41 @@ pub struct SocketSet {
     v4: Option<Arc<FamilySocket>>,
     /// The IPv6 socket, when the network binds an IPv6 address.
     v6: Option<Arc<FamilySocket>>,
+    /// Whether every bound socket proved the underlay path merges the
+    /// segments of a UDP-GSO datagram back into one.
+    giant: bool,
 }
 
 impl SocketSet {
-    /// Bind one socket per address of `binds`, all on `port`.
+    /// Bind one socket per address of `binds`, all on `port`, with
+    /// the underlay MTU the segmentation sizes follow.
     ///
     /// The call fails when an address is already in use; a network
     /// that cannot reach its peers over the bound families should not
-    /// start.
-    pub fn bind(binds: &[IpAddr], port: u16) -> anyhow::Result<SocketSet> {
+    /// start. On Linux the sockets take the receive offload and probe
+    /// whether the underlay merges the segments of one UDP-GSO
+    /// datagram, which decides the giant path; elsewhere the merge is
+    /// never claimed.
+    pub fn bind(binds: &[IpAddr], port: u16, underlay_mtu: u16) -> anyhow::Result<SocketSet> {
         let mut v4 = None;
         let mut v6 = None;
+        let mut giant = true;
         for addr in binds {
-            let socket = FamilySocket::bind(SocketAddr::new(*addr, port), addr.is_ipv6())?;
+            let socket =
+                FamilySocket::bind(SocketAddr::new(*addr, port), addr.is_ipv6(), underlay_mtu)?;
+            giant &= socket.merges_gso_segments;
             match addr {
                 IpAddr::V4(_) => v4 = Some(Arc::new(socket)),
                 IpAddr::V6(_) => v6 = Some(Arc::new(socket)),
             }
         }
-        Ok(SocketSet { v4, v6 })
+        Ok(SocketSet { v4, v6, giant })
+    }
+
+    /// Whether the underlay proved it merges the segments of one
+    /// UDP-GSO datagram back into one.
+    pub fn giant_supported(&self) -> bool {
+        self.giant
     }
 
     /// The sockets of both families, to spawn receive tasks on.
@@ -133,6 +149,12 @@ impl Default for ReceiveBatch {
 /// One bound UDP socket of one family.
 pub struct FamilySocket {
     io: SocketIo,
+    /// The largest datagram payload this socket sends as one datagram
+    /// on the path; larger ones segment with UDP GSO.
+    wire_budget: usize,
+    /// Whether the probe at bind time proved the path merges the
+    /// segments of a UDP-GSO datagram back into one.
+    merges_gso_segments: bool,
 }
 
 impl std::fmt::Debug for FamilySocket {
@@ -152,8 +174,9 @@ enum SocketIo {
 }
 
 impl FamilySocket {
-    /// Bind one UDP socket, IPv6-only when the family asks for it.
-    fn bind(address: SocketAddr, only_v6: bool) -> anyhow::Result<FamilySocket> {
+    /// Bind one UDP socket, IPv6-only when the family asks for it,
+    /// with the wire budget of its family and the giant probe.
+    fn bind(address: SocketAddr, only_v6: bool, underlay_mtu: u16) -> anyhow::Result<FamilySocket> {
         let domain = match address.ip() {
             IpAddr::V4(_) => Domain::IPV4,
             IpAddr::V6(_) => Domain::IPV6,
@@ -166,6 +189,27 @@ impl FamilySocket {
             socket.set_only_v6(true)?;
         }
         socket.bind(&address.into())?;
+
+        let headers = match address.ip() {
+            IpAddr::V4(_) => 20 + 8,
+            IpAddr::V6(_) => 40 + 8,
+        };
+        let wire_budget = usize::from(underlay_mtu)
+            .checked_sub(headers)
+            .filter(|budget| *budget >= 8)
+            .ok_or_else(|| {
+                anyhow::anyhow!("the underlay MTU of {underlay_mtu} leaves no wire budget")
+            })?;
+        let merges = {
+            #[cfg(target_os = "linux")]
+            {
+                linux_io::probe_gso_merge(&socket, address, wire_budget)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                false
+            }
+        };
         let io = {
             #[cfg(target_os = "linux")]
             {
@@ -187,11 +231,17 @@ impl FamilySocket {
                 )
             }
         };
-        Ok(FamilySocket { io })
+        Ok(FamilySocket {
+            io,
+            wire_budget,
+            merges_gso_segments: merges,
+        })
     }
 
     /// Send a group of datagrams of one family in as few calls as the
-    /// platform provides.
+    /// platform provides. A datagram larger than the wire budget
+    /// segments with UDP GSO on Linux: the kernel splits it into
+    /// path-sized datagrams the receiving offload merges back.
     async fn send_many(&self, packets: &[(SocketAddr, &Vec<u8>)]) -> io::Result<()> {
         if packets.is_empty() {
             return Ok(());
@@ -199,6 +249,7 @@ impl FamilySocket {
         #[cfg(target_os = "linux")]
         match &self.io {
             SocketIo::Linux(fd) => {
+                let budget = self.wire_budget;
                 let mut sent = 0;
                 while sent < packets.len() {
                     let take = (packets.len() - sent).min(DATAGRAM_BATCH);
@@ -208,7 +259,7 @@ impl FamilySocket {
                         match guard.try_io(|inner| {
                             // SAFETY: the batch lives for the duration of the
                             // call and the kernel reads its lists in place.
-                            unsafe { sendmmsg_batch(inner.get_ref().as_raw_fd(), slice) }
+                            unsafe { sendmmsg_batch(inner.get_ref().as_raw_fd(), slice, budget) }
                         }) {
                             Ok(result) => match result {
                                 Ok(count) => break count,
@@ -293,7 +344,9 @@ impl FamilySocket {
 #[cfg(target_os = "linux")]
 mod linux_io {
     use super::{IpAddr, SocketAddr, DATAGRAM_BATCH};
+    use socket2::Socket;
     use std::io;
+    use std::os::fd::AsRawFd;
     /// Read one socket address out of the address slot `recvmmsg` filled.
     /// Returns `None` for a family the underlay never carries.
     fn sockaddr_as_socket_addr(storage: &libc::sockaddr_storage) -> Option<SocketAddr> {
@@ -494,10 +547,12 @@ mod linux_io {
     pub(super) unsafe fn sendmmsg_batch(
         fd: std::os::fd::RawFd,
         packets: &[(SocketAddr, &Vec<u8>)],
+        wire_budget: usize,
     ) -> io::Result<usize> {
         let mut headers = Vec::with_capacity(packets.len());
         let mut iovecs = Vec::with_capacity(packets.len());
         let mut names = Vec::with_capacity(packets.len());
+        let mut controls: Vec<Option<SegmentControl>> = Vec::with_capacity(packets.len());
         for (to, bytes) in packets {
             let (storage, namelen) = socket_addr_as_sockaddr(*to);
             names.push(storage);
@@ -505,8 +560,19 @@ mod linux_io {
                 iov_base: bytes.as_ptr().cast_mut().cast::<libc::c_void>(),
                 iov_len: bytes.len(),
             });
+            // A datagram within the budget travels whole; a larger one
+            // names the segmentation size in its control message, and
+            // the kernel splits it into budget-sized datagrams.
+            controls.push(if bytes.len() > wire_budget {
+                Some(SegmentControl::new(
+                    u16::try_from(wire_budget).unwrap_or(u16::MAX),
+                ))
+            } else {
+                None
+            });
             let name_slot = names.len() - 1;
             let iov_slot = iovecs.len() - 1;
+            let control_slot = controls.len() - 1;
             headers.push(libc::mmsghdr {
                 msg_hdr: libc::msghdr {
                     msg_name: std::ptr::from_mut(&mut names[name_slot]).cast::<libc::c_void>(),
@@ -519,6 +585,13 @@ mod linux_io {
                 },
                 msg_len: 0,
             });
+            if let Some(control) = controls[control_slot].as_mut() {
+                let control_ptr = std::ptr::from_mut(control).cast::<libc::c_void>();
+                let control_len = control.space as usize;
+                let header_slot = headers.len() - 1;
+                headers[header_slot].msg_hdr.msg_control = control_ptr;
+                headers[header_slot].msg_hdr.msg_controllen = control_len;
+            }
         }
         let vlen = u32::try_from(headers.len()).expect("the group fits a c_uint");
         let sent = libc::sendmmsg(fd, headers.as_mut_ptr(), vlen, libc::MSG_DONTWAIT);
@@ -526,6 +599,144 @@ mod linux_io {
             return Err(io::Error::last_os_error());
         }
         Ok(usize::try_from(sent).expect("a sent count fits a usize"))
+    }
+
+    /// One `UDP_SEGMENT` control message: a `cmsghdr`, the segment
+    /// size it carries, and the padding to the space the message
+    /// needs, aligned the way a `cmsghdr` requires.
+    #[repr(C, align(8))]
+    struct SegmentControl {
+        header: libc::cmsghdr,
+        value: libc::c_ushort,
+        /// The bytes the control message occupies in the header.
+        space: u32,
+        pad: [u8; 24],
+    }
+
+    impl SegmentControl {
+        /// Build the control message for one segment size.
+        fn new(value: libc::c_ushort) -> SegmentControl {
+            let value_len =
+                u32::try_from(std::mem::size_of::<libc::c_ushort>()).expect("fits a c_uint");
+            let mut control = SegmentControl {
+                header: unsafe { std::mem::zeroed() },
+                value,
+                space: 0,
+                pad: [0; 24],
+            };
+            control.header.cmsg_level = libc::IPPROTO_UDP;
+            control.header.cmsg_type = UDP_SEGMENT;
+            // SAFETY: a constant computation.
+            control.header.cmsg_len = unsafe { libc::CMSG_LEN(value_len) } as usize;
+            // SAFETY: a constant computation.
+            control.space = unsafe { libc::CMSG_SPACE(value_len) };
+            control
+        }
+    }
+
+    /// `UDP_SEGMENT` and `UDP_GRO`, from include/uapi/linux/udp.h,
+    /// which the libc crate does not define for this target.
+    const UDP_SEGMENT: libc::c_int = 103;
+    const UDP_GRO: libc::c_int = 104;
+
+    /// Probe whether the path merges the segments of one UDP-GSO
+    /// datagram: send a datagram of two segments and a tail to this
+    /// socket's own address and read what arrives back.
+    ///
+    /// A path with the merge delivers one datagram the size of the
+    /// whole; without it, the first read returns one segment. The
+    /// probe drains everything it sent before returning, so the
+    /// receive loop never sees it.
+    pub(super) fn probe_gso_merge(
+        socket: &Socket,
+        address: SocketAddr,
+        wire_budget: usize,
+    ) -> bool {
+        let gso = match u16::try_from(wire_budget) {
+            Ok(gso) if wire_budget >= 16 => gso,
+            _ => return false,
+        };
+        // Enable the receive offload; without it the merge never
+        // happens, so a failure of the option settles the probe.
+        let gro: libc::c_int = 1;
+        // SAFETY: the value outlives the call.
+        let result = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_UDP,
+                UDP_GRO,
+                std::ptr::from_ref(&gro).cast::<libc::c_void>(),
+                u32::try_from(std::mem::size_of::<libc::c_int>())
+                    .expect("the c_int size fits a socklen_t"),
+            )
+        };
+        if result < 0 {
+            return false;
+        }
+        let payload_len = 2 * wire_budget + 48;
+        let payload = vec![0x5au8; payload_len];
+        if unsafe { send_one_gso(socket, address, &payload, gso) }.is_err() {
+            return false;
+        }
+        let merged = poll_one_datagram(socket, payload_len);
+        let mut scratch = vec![std::mem::MaybeUninit::<u8>::uninit(); payload_len];
+        // The socket stays non-blocking: drain until empty.
+        while socket.recv(&mut scratch).is_ok() {}
+        merged
+    }
+
+    /// Send one UDP-GSO datagram: the whole payload with the segment
+    /// size in its control message.
+    unsafe fn send_one_gso(
+        socket: &Socket,
+        address: SocketAddr,
+        payload: &[u8],
+        gso: libc::c_ushort,
+    ) -> io::Result<()> {
+        let addr = socket2::SockAddr::from(address);
+        let control = SegmentControl::new(gso);
+        let iov = libc::iovec {
+            iov_base: payload.as_ptr().cast_mut().cast::<libc::c_void>(),
+            iov_len: payload.len(),
+        };
+        let mut message: libc::msghdr = std::mem::zeroed();
+        message.msg_name = addr.as_ptr() as *mut libc::c_void;
+        message.msg_namelen = addr.len();
+        message.msg_iov = std::ptr::from_ref(&iov).cast_mut().cast::<libc::iovec>();
+        message.msg_iovlen = 1;
+        message.msg_control = std::ptr::from_ref(&control)
+            .cast_mut()
+            .cast::<libc::c_void>();
+        message.msg_controllen = control.space as usize;
+        let sent = libc::sendmsg(
+            socket.as_raw_fd(),
+            std::ptr::from_ref(&message),
+            libc::MSG_DONTWAIT,
+        );
+        if sent < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Read one datagram with a bounded wait and report whether it
+    /// carries `len` bytes.
+    fn poll_one_datagram(socket: &Socket, len: usize) -> bool {
+        let mut fds = [libc::pollfd {
+            fd: socket.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+        // SAFETY: the pollfd array outlives the call.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 1, 100) };
+        if ready <= 0 {
+            return false;
+        }
+        let mut buffer = vec![std::mem::MaybeUninit::<u8>::uninit(); len + 16];
+        match socket.recv(&mut buffer) {
+            Ok(count) => count == len,
+            Err(_) => false,
+        }
     }
 }
 
@@ -584,8 +795,8 @@ mod tests {
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             IpAddr::V6(Ipv6Addr::LOCALHOST),
         ];
-        let sender = SocketSet::bind(&binds, 24901).expect("bind the sender set");
-        let receiver = SocketSet::bind(&binds, 24900).expect("bind the receiver set");
+        let sender = SocketSet::bind(&binds, 24901, 1500).expect("bind the sender set");
+        let receiver = SocketSet::bind(&binds, 24900, 1500).expect("bind the receiver set");
         let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 24900);
         let v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 24900);
         let from_v4 = round_trip(&sender, &receiver, v4).await;
@@ -600,8 +811,8 @@ mod tests {
     #[tokio::test]
     async fn a_batch_larger_than_one_call_crosses() {
         let binds = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
-        let sender = SocketSet::bind(&binds, 24910).expect("bind the sender set");
-        let receiver = SocketSet::bind(&binds, 24911).expect("bind the receiver set");
+        let sender = SocketSet::bind(&binds, 24910, 1500).expect("bind the sender set");
+        let receiver = SocketSet::bind(&binds, 24911, 1500).expect("bind the receiver set");
         let to = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 24911);
         // More datagrams than one batched call carries, so the sender
         // chunks the group and the receiver drains every burst.
@@ -629,8 +840,8 @@ mod tests {
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             IpAddr::V6(Ipv6Addr::LOCALHOST),
         ];
-        let sender = SocketSet::bind(&binds, 24920).expect("bind the sender set");
-        let receiver = SocketSet::bind(&binds, 24921).expect("bind the receiver set");
+        let sender = SocketSet::bind(&binds, 24920, 1500).expect("bind the sender set");
+        let receiver = SocketSet::bind(&binds, 24921, 1500).expect("bind the receiver set");
         let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 24921);
         let v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 24921);
         let mut packets = Vec::new();
@@ -658,16 +869,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_oversized_datagram_segments_on_the_wire() {
+        let binds = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
+        let sender = SocketSet::bind(&binds, 24940, 1500).expect("bind the sender set");
+        let receiver = SocketSet::bind(&binds, 24941, 1500).expect("bind the receiver set");
+        let to = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 24941);
+        // Two full segments and a tail beyond the 1472-byte wire
+        // budget of a 1500-byte path.
+        let payload = vec![0xa7u8; 2 * 1472 + 48];
+        sender
+            .send_batch(&[(to, payload.clone())])
+            .await
+            .expect("the oversized batch sends");
+        let socket = receiver.sockets().next().expect("the v4 socket");
+        let mut total = 0;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while total < payload.len() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the segments stopped arriving at {total} bytes"
+            );
+            let mut batch = ReceiveBatch::new();
+            let burst = tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                socket.receive_burst(&mut batch),
+            )
+            .await
+            .expect("receive before the timeout")
+            .expect("receive succeeds");
+            for (_, bytes) in burst {
+                assert!(
+                    bytes.len() <= 1472 + 48,
+                    "no datagram may exceed the segments plus the tail"
+                );
+                total += bytes.len();
+            }
+        }
+        assert_eq!(total, payload.len(), "the payload arrives whole");
+    }
+
+    #[tokio::test]
     async fn an_empty_batch_is_a_no_op() {
         let binds = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
-        let sender = SocketSet::bind(&binds, 24930).expect("bind the sender set");
+        let sender = SocketSet::bind(&binds, 24930, 1500).expect("bind the sender set");
         sender.send_batch(&[]).await.expect("the empty batch sends");
     }
 
     #[tokio::test]
     async fn a_family_no_socket_serves_is_an_error() {
         let binds = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
-        let sender = SocketSet::bind(&binds, 24931).expect("bind the sender set");
+        let sender = SocketSet::bind(&binds, 24931, 1500).expect("bind the sender set");
         let v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 24930);
         let error = sender.send_batch(&[(v6, vec![0; 8])]).await;
         assert!(error.is_err());

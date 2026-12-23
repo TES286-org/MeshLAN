@@ -111,9 +111,10 @@ pub async fn open_interface(
     name: &str,
     mac: Option<Mac>,
     mtu: u16,
+    offload: bool,
     addresses: &[IpNet],
 ) -> anyhow::Result<InterfaceIo> {
-    crate::platform::linux::open(name, mac, mtu, addresses).await
+    crate::platform::linux::open(name, mac, mtu, offload, addresses).await
 }
 
 /// Open the overlay interface on platforms without a layer-2 device
@@ -123,6 +124,7 @@ pub async fn open_interface(
     _name: &str,
     _mac: Option<Mac>,
     _mtu: u16,
+    _offload: bool,
     _addresses: &[IpNet],
 ) -> anyhow::Result<InterfaceIo> {
     anyhow::bail!(
