@@ -30,6 +30,24 @@ plans.
   does not. A jumbo frame without GSO metadata on a path without the
   merge is dropped, never fragmented.
 - Lazy session establishment with rate-limited discovery triggers.
+- The per-datagram peer dispatch from an endpoint map whose entries
+  the roaming paths keep current, with the walk as the fallback.
+- Batched engine events: the datagrams of one receive burst and the
+  frames of one interface drain arrive as one event each, the
+  outgoing datagram group survives across events, and the underlay
+  send retries a group the output queue refuses before it drops it.
+- The traffic key holds the AES-256 key schedule built at handshake
+  time; the seal encrypts in place with the tag in the reserved tail,
+  and the open decrypts one copy of the packet in place across the
+  candidate counters.
+- The TAP reader's buffer covers the largest frame the kernel hands
+  over — a TSO super-frame plus its virtio net header — and the
+  daemon caps the device's GSO size at the largest frame one giant
+  data packet carries, turning TSO off when the kernel refuses the
+  cap.
+- A correct GSO split for the paths without the merge: every
+  sub-frame stands alone with its own IP length and transport
+  checksum, following RFC 793 and RFC 8200 section 8.1.
 - Periodic re-handshake, crossed-initiation tie-break, duplicate
   initiation suppression.
 - One UDP port for the whole overlay; endpoint learning only from
@@ -48,18 +66,25 @@ plans.
   and virtual interfaces.
 - A local overlay benchmark against the kernel tunnels, WireGuard, and
   the copy baseline (`scripts/bench.sh`), criterion micro benchmarks
-  of the seal and open paths, and the daily workflow that runs both.
+  of the seal and open paths, a criterion benchmark of the daemon path
+  over loopback UDP sockets and mock interfaces, and the daily
+  workflow that runs the first two.
 
 ## Platform support
 
 | Platform | Runtime support | Notes |
 | --- | --- | --- |
-| Linux | yes | TAP device, netlink setup, neighbour entries |
-| Windows | compiles, refuses to start | interface layer returns `Unsupported` |
-| macOS | compiles, refuses to start | interface layer returns `Unsupported` |
+| Linux | full | TAP device, offloads, netlink setup, neighbour entries |
+| Windows | runs, layer-3 | Wintun adapter, Ethernet synthesis, IPv4 addresses |
+| macOS | runs, layer-3 | utun device, Ethernet synthesis, IPv4 and IPv6 addresses |
 
-The pure protocol crate and its tests run on all three platforms; the
-daemon needs the platform layer.
+The pure protocol crate and its tests run on all three platforms. The
+macOS and Windows layers adapt a layer-3 device to the engine's
+frames: the Ethernet header is synthesized on the way in from the
+neighbour facts and stripped on the way out, and the interface MAC is
+synthetic. Both carry no offloads, and Windows assigns IPv4 addresses
+only; see `docs/CONFIGURATION.md` for the Wintun library the Windows
+layer loads.
 
 ## Not carried over the overlay
 

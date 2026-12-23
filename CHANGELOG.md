@@ -6,6 +6,29 @@ versioning.
 
 ## Unreleased
 
+### Fixed
+
+- The GSO split of a super-frame on a path without the merge built
+  sub-frames no receiver accepted: each carried the IP length and the
+  partial transport checksum of the whole super-frame. The split now
+  rewrites the IP length, the IPv4 header checksum, and the full TCP
+  checksum per sub-frame, following RFC 793 and RFC 8200 section 8.1,
+  and only TCP GSO splits.
+- The TAP reader's buffer truncated the largest TSO super-frame the
+  kernel hands over in place. The buffer now covers the super-frame
+  plus its virtio net header.
+- The micro-benchmark workflow failed before any measurement ran:
+  `cargo bench --workspace` also runs the unit-test binaries, whose
+  libtest harness rejects criterion's `--quick`. The workflow now
+  selects the bench target alone.
+- The userspace-WireGuard step of the benchmark workflow cloned a
+  dead import path and skipped the test; it now clones the repository
+  mirror and builds the binary.
+- A saturated underlay could lose a whole send group to `ENOBUFS` and
+  a gap past the counter window silenced the session until the next
+  rekey. The send retries a refused group a bounded number of times,
+  and the sockets carry deeper buffers.
+
 ### Added
 
 - Protocol specification: handshake, headerless data packets, roaming,

@@ -6,14 +6,11 @@ not scheduled; `docs/STATUS.md` records what is implemented.
 
 ## Platform layers
 
-- **Windows interface layer.** Wrap a layer-3 device, synthesize the
-  Ethernet header, and declare the synthesized MAC in handshakes. The
-  pure engine needs no change: a frame is an EtherType plus payload
-  either way.
-- **macOS interface layer.** Same approach over a `utun` device.
-- **Static neighbour entries on layer-3 platforms.** Decide whether the
-  layer-3 platforms need proxy answers at all, since the operating
-  system has no ARP for the device.
+- **IPv6 addresses on the Windows layer.** The Wintun layer assigns
+  IPv4 addresses only; IPv6 needs the IP Helper entry API.
+- **A Wintun smoke test with the library present.** The layer loads
+  `wintun.dll` and runs its session; a CI job that places the library
+  would prove the adapter beyond the compile check.
 
 ## Protocol hardening
 
@@ -31,3 +28,8 @@ not scheduled; `docs/STATUS.md` records what is implemented.
 
 - **Path MTU adaptation.** Derive the overlay MTU from the observed
   path MTU rather than the configured assumption.
+- **Receive-window resynchronization.** A loss burst wider than the
+  forward window leaves the session's receive side silent until the
+  next rekey; a resynchronization probe on total candidate failure
+  would close the gap. WireGuard shares the behaviour, and the
+  periodic rekey bounds the outage.

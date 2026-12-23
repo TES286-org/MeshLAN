@@ -35,8 +35,11 @@ file per host, and one firewall rule for the whole overlay.
 
 ## Status
 
-MeshLAN is under initial development. See `docs/STATUS.md` for what works
-and `docs/ROADMAP.md` for what comes next.
+MeshLAN is under initial development. Linux carries the full overlay;
+macOS and Windows run the daemon over their layer-3 tunnel devices,
+with the Ethernet frame synthesized around every packet. See
+`docs/STATUS.md` for what works and `docs/ROADMAP.md` for what comes
+next.
 
 ## Build
 

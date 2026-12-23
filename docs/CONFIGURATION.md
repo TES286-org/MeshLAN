@@ -108,10 +108,16 @@ endpoint = "198.51.100.7:4700"
 
 ### `[interface]`
 
-- `name` — the TAP device name. The daemon creates it on start and it
-  disappears when the daemon stops.
+- `name` — the interface name. Linux creates the TAP device with it;
+  the daemon creates it on start and it disappears when the daemon
+  stops. Windows passes it to the Wintun adapter. macOS ignores it:
+  the kernel numbers its `utun` devices on its own, and the daemon
+  logs the name it received.
 - `mac` — the overlay MAC address in colon-separated hex. Empty means
-  the kernel picks one; a value is useful when a peer pins neighbour
+  the kernel picks one on Linux and the layer-3 platforms derive one
+  from the interface name and the first declared address — stable for
+  an unchanged configuration, locally administered, and declared in
+  the handshakes; a value is useful when a peer pins neighbour
   entries or when the name implies the role.
 - `mtu` — the overlay interface MTU. `0` computes it from the
   underlay MTU and the families in use, as `docs/PROTOCOL.md`
@@ -129,7 +135,9 @@ endpoint = "198.51.100.7:4700"
   computes checksums in software and every frame travels in the
   unmarked form. The setting must match across a network, because a
   node without the virtio mode cannot write a frame that carries
-  offload metadata.
+  offload metadata. A Linux-only setting: the layer-3 devices of
+  macOS and Windows have no offloads, and the daemon refuses the
+  setting on them.
 - `addresses` — the overlay addresses, with prefix length, that the
   daemon assigns to the interface and declares to peers in every
   handshake.
@@ -180,3 +188,13 @@ endpoint = "198.51.100.7:4700"
 
 Every peer in the list must be reachable at least one way: either this
 node knows its `endpoint`, or the peer knows this node's.
+
+## The Wintun library on Windows
+
+The Windows layer drives the Wintun adapter through the `wintun.dll`
+library of the WireGuard project. The daemon loads it from the
+`MLAN_WINTUN_DLL` path, from a `wintun.dll` beside its own
+executable, or from the process's library search path; a daemon that
+finds none refuses to start with an error that names the search. The
+layer assigns IPv4 addresses to the adapter; a declared IPv6 address
+is skipped with a warning.

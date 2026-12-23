@@ -56,7 +56,12 @@ and no I/O:
 impl Engine {
     pub fn new(config: NodeConfig, secrets: NodeSecrets, our_mac: Mac) -> Result<Engine, Error>;
     pub fn on_udp_packet(&mut self, now: Instant, from: SocketAddr, bytes: &[u8]);
-    pub fn on_tap_frame(&mut self, now: Instant, frame_bytes: &[u8]);
+    pub fn on_tap_frame(
+        &mut self,
+        now: Instant,
+        frame_bytes: &[u8],
+        vnet: mlan_core::frame::VnetHeader,
+    );
     pub fn on_tick(&mut self, now: Instant);
     pub fn take_actions(&mut self) -> Vec<Action>;
 }
@@ -72,7 +77,7 @@ with `take_actions`:
 ```rust
 pub enum Action {
     SendPacket { to: SocketAddr, bytes: Vec<u8> },
-    WriteFrame { frame: Vec<u8> },
+    WriteFrame { frame: Vec<u8>, vnet: mlan_core::frame::VnetHeader },
     InstallNeighbor { ip: IpAddr, mac: Mac },
 }
 ```
@@ -91,7 +96,8 @@ around the engine:
 - **UDP tasks** — one per bound socket of the network's socket set.
   Each task owns one receive batch and fills it per readiness: one
   `recvmmsg` call on Linux, one `recv_from` elsewhere. The datagrams
-  of a burst reach the engine task as one item per datagram.
+  of a burst reach the engine task as one event, so a burst costs one
+  channel hop and one clock reading.
 - **TAP task** — owns the interface file descriptor. One readiness
   wait drains every frame the kernel queued, up to a budget that keeps
   one burst from monopolising the task between channel sends.
@@ -109,6 +115,23 @@ channel hop and one engine call on the hot path, and no lock is ever
 taken. The TAP writer drains the frames the engine queued in one pass
 per writability, so a received burst costs one channel wait instead of
 one per frame.
+
+## The layer-3 platforms
+
+The macOS and Windows interface layers drive devices that carry IP
+packets, not Ethernet frames: the `utun` kernel-control socket of
+macOS prefixes every packet with its address family, and the Wintun
+adapter of Windows hands bare packets to its session. The shared
+`mlan::platform::l3` module adapts both to the engine's frames: it
+synthesizes the Ethernet header around every packet the kernel sends,
+taking the destination MAC of a unicast packet from the neighbour
+facts the engine installs — which these platforms keep in a shared
+index instead of a kernel table — and stripping the header from every
+frame the engine reconstructs. The interface MAC is synthetic, stable
+for an unchanged configuration, and declared in the handshakes; the
+interface never changes it, so no MAC watch exists. Neither platform
+carries offloads; `mlan::platform::windows` documents the Wintun
+library it loads.
 
 ## Several networks in one process
 

@@ -332,14 +332,24 @@ offload header budget: 65478 for an IPv4 underlay, 65458 for IPv6.
 
 A GSO super-frame on a node without the giant path travels split: the
 engine cuts the super-frame into sub-frames the path budget carries,
-each with the header prefix GSO segmentation replicates and the GSO
-metadata of its own payload length, and seals each as its own packet.
-The receiving kernel writes each sub-frame as one GSO segment and its
-receive offload merges them back into the super-frame. A frame beyond
-the path budget without GSO metadata — a jumbo datagram of a
-non-TCP flow on a path without the merge — is dropped: carrying it
-would need IP fragmentation on the underlay, which hides a
-misconfigured MTU behind a performance cliff.
+and each sub-frame stands on the wire as a complete frame — the
+header prefix GSO segmentation replicates, with the IP length, the
+IPv4 header checksum, and the TCP checksum rewritten for the
+sub-frame's own body per RFC 793 and RFC 8200 section 8.1, and no
+GSO metadata left. Only TCP GSO splits, because the cut points of a
+byte-stream protocol are free; a super-frame of any other GSO type,
+or whose headers do not parse, is dropped. A frame beyond the path
+budget without GSO metadata — a jumbo datagram of a non-TCP flow on
+a path without the merge — is dropped as well: carrying it would
+need IP fragmentation on the underlay, which hides a misconfigured
+MTU behind a performance cliff.
+
+A loss burst wider than the forward counter window leaves the
+session's receive side silent — every later packet's counter lies
+beyond the candidates — until the periodic rekey replaces the
+session and resets the counters. The underlay send retries a group
+the output queue refuses before it drops it, which keeps a saturated
+path from manufacturing such bursts.
 
 ## Roaming
 
