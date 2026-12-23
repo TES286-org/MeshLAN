@@ -2,7 +2,8 @@
 //!
 //! A TAP device created with the `TUNSETIFF` ioctl gives one Ethernet
 //! frame per read and one frame per write. The daemon then brings the
-//! link up, sets its MTU and hardware address, assigns the overlay
+//! link up, sets its MTU and hardware address, caps the size of the
+//! GSO super-frames the kernel may build, assigns the overlay
 //! addresses, and installs permanent neighbour entries, all over
 //! netlink. With the interface offloads on, the device carries a
 //! virtio net header in front of every frame — checksum and TSO
@@ -18,9 +19,10 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context};
+use netlink_packet_route::link::LinkAttribute;
 use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc;
-use tracing::{debug, trace};
+use tracing::{debug, trace, warn};
 
 use mlan_core::frame::{VnetHeader, VNET_HEADER_LEN};
 use mlan_core::{frame, IpNet, Mac};
@@ -43,6 +45,7 @@ pub async fn open(
     mac: Option<Mac>,
     mtu: u16,
     offload: bool,
+    gso_cap: Option<u32>,
     addresses: &[IpNet],
 ) -> anyhow::Result<InterfaceIo> {
     if name.len() >= 15 {
@@ -72,6 +75,23 @@ pub async fn open(
         set = set.address(mac.to_vec());
     }
     set.execute().await.context("link configuration failed")?;
+
+    // The kernel builds TSO super-frames up to the device's GSO
+    // maximum, which the daemon cannot carry when it exceeds what one
+    // giant data packet fits. A cap the kernel refuses — an older one
+    // ignores the attribute — reads back above the request, and the
+    // daemon then disables TSO so every frame the kernel hands over
+    // stays within the interface MTU.
+    if let Some(cap) = gso_cap {
+        let capped = set_gso_max_size(&handle, ifindex, cap).await;
+        if capped.is_err() {
+            warn!(
+                requested = cap,
+                "the kernel refused the GSO size cap; disabling TSO"
+            );
+            disable_tso(&device.file)?;
+        }
+    }
 
     for net in addresses {
         handle
@@ -245,6 +265,66 @@ async fn link_index(handle: &rtnetlink::Handle, name: &str) -> anyhow::Result<u3
     }
 }
 
+/// Cap the GSO super-frame size of the link at `cap`, and verify the
+/// cap took hold by reading the size back.
+///
+/// `IFLA_GSO_MAX_SIZE` of `RTM_SETLINK` sets the limit; the readback
+/// covers the kernels that silently ignore the attribute, where the
+/// reported size stays above the request. Returns `Err` when the
+/// kernel did not apply the cap.
+async fn set_gso_max_size(
+    handle: &rtnetlink::Handle,
+    ifindex: u32,
+    cap: u32,
+) -> anyhow::Result<()> {
+    use futures::TryStreamExt;
+    let mut request = handle.link().set(ifindex);
+    request
+        .message_mut()
+        .attributes
+        .push(LinkAttribute::GsoMaxSize(cap));
+    request
+        .execute()
+        .await
+        .context("the GSO size cap was rejected")?;
+
+    let mut stream = handle.link().get().match_index(ifindex).execute();
+    let message = stream
+        .try_next()
+        .await
+        .context("reading the GSO size back")?
+        .ok_or_else(|| anyhow!("the link {ifindex} disappeared"))?;
+    let reported = message
+        .attributes
+        .iter()
+        .find_map(|attribute| match attribute {
+            LinkAttribute::GsoMaxSize(size) => Some(*size),
+            _ => None,
+        });
+    if reported.is_some_and(|size| size <= cap) {
+        debug!(cap, "the kernel capped the GSO super-frame size");
+        Ok(())
+    } else {
+        bail!("the kernel reports the GSO size above the cap: {reported:?}")
+    }
+}
+
+/// Turn TSO off on the device, leaving the checksum offload on, so
+/// the kernel hands no super-frame larger than the interface MTU
+/// over. Used when the GSO size cap fails.
+fn disable_tso(file: &File) -> anyhow::Result<()> {
+    let features = TUN_F_CSUM;
+    // SAFETY: the features are a value the kernel reads directly.
+    let result = unsafe { libc::ioctl(file.as_raw_fd(), TUNSETOFFLOAD, features) };
+    if result < 0 {
+        return Err(anyhow!(
+            "TUNSETOFFLOAD failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
 /// Wire the TAP device file into the daemon's channel plumbing and
 /// keep a netlink worker for neighbour entries.
 fn spawn_tap_tasks(
@@ -276,7 +356,7 @@ fn spawn_tap_tasks(
     let vnet_hdr = device.vnet_hdr;
     tokio::spawn(async move {
         let reader = async_reader;
-        let mut buffer = vec![0u8; 64 * 1024];
+        let mut buffer = vec![0u8; TAP_READ_BUFFER];
         loop {
             let mut guard = match reader.readable().await {
                 Ok(guard) => guard,
@@ -416,6 +496,12 @@ fn spawn_tap_tasks(
 
 /// How often the MAC watch thread reads the interface address.
 const MAC_WATCH_PERIOD: Duration = Duration::from_millis(500);
+
+/// The largest read the TAP device can hand the daemon: a GSO
+/// super-frame is bounded by the device GSO maximum —
+/// `GSO_MAX_SIZE`, 65536 in `include/linux/netdevice.h` — and the
+/// virtio mode prefixes the virtio net header to it.
+const TAP_READ_BUFFER: usize = 64 * 1024 + VNET_HEADER_LEN;
 
 /// How many frames one readiness wait drains from the TAP device
 /// before the reader re-awaits, so one burst cannot monopolise the

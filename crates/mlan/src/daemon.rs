@@ -94,11 +94,19 @@ pub async fn run(networks: Vec<Network>) -> anyhow::Result<()> {
             }
         }
 
+        // With the giant path on, cap the super-frames the kernel may
+        // build to the largest frame one giant data packet carries, so
+        // a super-frame never needs the split. A kernel that refuses
+        // the cap leaves the split to carry the rest.
+        let gso_cap = (network.config.interface.offload && network.config.underlay.giant)
+            .then(|| u32::from(network.config.giant_overlay_mtu()));
+
         let io = platform::open_interface(
             &network.config.interface.name,
             network.config.interface.mac,
             mtu,
             network.config.interface.offload,
+            gso_cap,
             &network.config.interface.addresses,
         )
         .await?;

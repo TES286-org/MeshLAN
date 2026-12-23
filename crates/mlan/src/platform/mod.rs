@@ -105,16 +105,20 @@ pub fn mock() -> (InterfaceIo, MockKernel) {
 /// Open the overlay interface on this platform.
 ///
 /// The daemon calls this once at startup; the returned channels stay
-/// alive as long as the returned [`InterfaceIo`] does.
+/// alive as long as the returned [`InterfaceIo`] does. `gso_cap` asks
+/// the platform to keep the offloaded super-frames the local kernel
+/// builds within the largest frame one giant data packet carries; a
+/// platform without the control ignores it and relies on splitting.
 #[cfg(target_os = "linux")]
 pub async fn open_interface(
     name: &str,
     mac: Option<Mac>,
     mtu: u16,
     offload: bool,
+    gso_cap: Option<u32>,
     addresses: &[IpNet],
 ) -> anyhow::Result<InterfaceIo> {
-    crate::platform::linux::open(name, mac, mtu, offload, addresses).await
+    crate::platform::linux::open(name, mac, mtu, offload, gso_cap, addresses).await
 }
 
 /// Open the overlay interface on platforms without a layer-2 device
@@ -125,6 +129,7 @@ pub async fn open_interface(
     _mac: Option<Mac>,
     _mtu: u16,
     _offload: bool,
+    _gso_cap: Option<u32>,
     _addresses: &[IpNet],
 ) -> anyhow::Result<InterfaceIo> {
     anyhow::bail!(
