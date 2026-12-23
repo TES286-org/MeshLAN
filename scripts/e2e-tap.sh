@@ -60,7 +60,7 @@ trap cleanup EXIT
 # so the logs carry the per-packet drop reasons.
 fail() {
     echo "scripts/e2e-tap.sh: FAIL: $*" >&2
-    for log in "$TMP"/*.log; do
+    for log in "$TMP"/*.log "$TMP"/*.txt; do
         [ -f "$log" ] || continue
         echo "---- $log ----" >&2
         cat "$log" >&2
@@ -168,7 +168,20 @@ MTU=$(ip link show "$IF_A" | sed -n 's/.*mtu \([0-9]*\).*/\1/p' | head -1)
 PING=$(ping -6 -c 5 -W 2 -I "$IF_A" "fe80::2%$IF_A" || true)
 echo "$PING" | grep -q ' 0% packet loss' \
     || fail "IPv6 link-local ping lost packets: $PING"
+
+# The IPv4 probes need the peer kernel to answer; record the ICMP
+# counters around them, and capture the frames that cross the peer
+# interface when tcpdump is available, so a failure localizes its
+# break point.
+ICMP_BEFORE=$(awk '/^Icmp:/' /proc/net/snmp)
+if command -v tcpdump >/dev/null 2>&1; then
+    tcpdump -l -nn -e -i "$IF_B" icmp or arp >"$TMP/v4-capture.txt" 2>&1 &
+    DAEMON_PIDS+=($!)
+fi
 PING=$(ping -4 -c 5 -W 2 -I "$IF_A" 192.0.2.2 || true)
+ICMP_AFTER=$(awk '/^Icmp:/' /proc/net/snmp)
+printf 'ICMP counters before the IPv4 ping:\n%s\n\nICMP counters after the IPv4 ping:\n%s\n' \
+    "$ICMP_BEFORE" "$ICMP_AFTER" >"$TMP/icmp-counters.txt"
 echo "$PING" | grep -q ' 0% packet loss' \
     || fail "IPv4 ping lost packets: $PING"
 
