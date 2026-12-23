@@ -10,8 +10,8 @@
 //!
 //! - [`frame`] parses and builds Ethernet frames and their compressed
 //!   form.
-//! - [`resolution`] answers ARP and NDP questions from the neighbour
-//!   cache.
+//! - [`arp`] and [`ndp`] answer ARP and NDP questions from the
+//!   neighbour cache.
 //! - [`wire`] encodes and decodes the two handshake messages.
 //! - [`crypto`] holds the key material, the key derivation, and the
 //!   AES-GCM data protection.

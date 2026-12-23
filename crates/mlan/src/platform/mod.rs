@@ -3,8 +3,10 @@
 //! Every platform turns its virtual Ethernet device into the same
 //! channel plumbing: a receiver that yields frames the local kernel
 //! sent, a sender that writes frames back onto the device, and a
-//! sender that installs permanent neighbour entries. See
-//! `docs/ARCHITECTURE.md`.
+//! sender that installs permanent neighbour entries. Linux has its
+//! TAP device; macOS and Windows expose no layer-2 device, so their
+//! layers adapt the packet device through `platform::packet_device`.
+//! See `docs/ARCHITECTURE.md`.
 
 use std::net::IpAddr;
 use std::time::Duration;
@@ -64,7 +66,7 @@ mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
 
-pub mod l3;
+pub mod packet_device;
 
 /// The other end of a mock interface: what a test plays the local
 /// kernel with.

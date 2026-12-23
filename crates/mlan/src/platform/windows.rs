@@ -6,10 +6,10 @@
 //! `wintun.dll` library, which the daemon loads from the directory of
 //! its own executable, from the `MLAN_WINTUN_DLL` path, or from the
 //! process's library search path; the platform synthesizes the
-//! Ethernet frame around every packet through [`super::l3`]. The
-//! interface MAC is synthetic and never changes, so the MAC watch of
-//! the Linux layer has no counterpart here. See
-//! `docs/ARCHITECTURE.md`.
+//! Ethernet frame around every packet through
+//! [`super::packet_device`]. The interface MAC is synthetic and never
+//! changes, so the MAC watch of the Linux layer has no counterpart
+//! here. See `docs/ARCHITECTURE.md`.
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -23,7 +23,7 @@ use mlan_core::frame::VnetHeader;
 use mlan_core::{IpNet, Mac};
 
 use super::capacity;
-use super::l3::{self, NeighborIndex};
+use super::packet_device::{self, NeighborIndex};
 use super::{InterfaceIo, NeighborCommand};
 
 /// Create the Wintun adapter and run the interface plumbing. Every
@@ -72,7 +72,7 @@ pub fn open(
     let name = adapter
         .get_name()
         .context("reading the Wintun adapter name")?;
-    let mac = mac.unwrap_or_else(|| l3::synthetic_mac(&name, addresses));
+    let mac = mac.unwrap_or_else(|| packet_device::synthetic_mac(&name, addresses));
     let index = NeighborIndex::new();
     let io = spawn_wintun_tasks(session, name, mac, index.clone())?;
 
@@ -137,7 +137,8 @@ fn spawn_wintun_tasks(
             match reader_session.receive_blocking() {
                 Ok(packet) => {
                     let packet = packet.bytes();
-                    let Some((frame, _)) = l3::synthesize_frame(&reader_index, packet, reader_mac)
+                    let Some((frame, _)) =
+                        packet_device::synthesize_frame(&reader_index, packet, reader_mac)
                     else {
                         continue;
                     };
@@ -157,7 +158,7 @@ fn spawn_wintun_tasks(
     tokio::spawn(async move {
         let _reader = reader;
         while let Some((frame, _vnet)) = writer_rx.recv().await {
-            let Some(packet) = l3::strip_frame(&frame) else {
+            let Some(packet) = packet_device::strip_frame(&frame) else {
                 debug!("drop: a frame the layer-3 device cannot carry");
                 continue;
             };
@@ -220,8 +221,8 @@ mod tests {
             addr: IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1)),
             prefix: 24,
         }];
-        let mac = l3::synthetic_mac("mlan0", &addresses);
+        let mac = packet_device::synthetic_mac("mlan0", &addresses);
         assert_eq!(mac[0] & 0x03, 0x02);
-        assert_eq!(mac, l3::synthetic_mac("mlan0", &addresses));
+        assert_eq!(mac, packet_device::synthetic_mac("mlan0", &addresses));
     }
 }

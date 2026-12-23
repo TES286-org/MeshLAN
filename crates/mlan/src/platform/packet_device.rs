@@ -1,17 +1,29 @@
-//! Layer-3 interface adaptation, shared by the platforms whose tunnel
-//! device carries IP packets rather than Ethernet frames.
+//! The shared adaptation of the platforms whose tunnel device carries
+//! IP packets rather than Ethernet frames.
 //!
-//! The engine speaks Ethernet frames. A layer-3 device — the macOS
-//! `utun`, the Windows Wintun adapter — hands IP packets over, so the
-//! platform synthesizes the Ethernet header on the way in and strips
-//! it on the way out. The destination MAC of a unicast packet comes
-//! from the neighbour facts the engine installed: the
-//! [`Action::InstallNeighbor`] commands reach the platform, which
-//! keeps them in the shared index this module provides. A destination
-//! the index does not know travels with the zero MAC, which no peer
-//! owns, so the engine drops the frame and starts discovery — the
-//! documented lazy-establishment behaviour. See
-//! `docs/ARCHITECTURE.md`.
+//! The overlay stays layer 2 everywhere: the handshakes declare MACs
+//! and addresses, the data packets carry Ethernet payloads, and the
+//! engine never handles a bare IP packet. macOS and Windows expose no
+//! layer-2 device for the daemon to open — the macOS kernel offers
+//! the `utun` control, whose packets carry IP datagrams behind a
+//! four-byte address-family header, and the standard Windows
+//! adapter, Wintun, is a layer-3 TUN driver — so their platform
+//! layers bridge the gap at the local edge, and this module holds the
+//! shared half of that bridge.
+//!
+//! The way in, [`synthesize_frame`]: the platform wraps every packet
+//! the local kernel sends into the device with an Ethernet header. A
+//! unicast destination takes the MAC of the peer that declared its
+//! address — the [`mlan_core::Action::InstallNeighbor`] commands
+//! reach the platform, which keeps them in the [`NeighborIndex`] this
+//! module provides — and a destination nothing declared takes the
+//! zero MAC, which no peer owns: the engine drops the frame and
+//! starts discovery, the documented lazy-establishment behaviour. The
+//! way out, [`strip_frame`]: the platform removes the header from a
+//! frame the engine reconstructed before the write onto the device.
+//! The interface MAC is [`synthetic_mac`]: locally administered,
+//! stable for an unchanged configuration, and declared in the
+//! handshakes. See `docs/ARCHITECTURE.md`.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};

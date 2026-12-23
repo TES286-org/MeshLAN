@@ -116,19 +116,27 @@ taken. The TAP writer drains the frames the engine queued in one pass
 per writability, so a received burst costs one channel wait instead of
 one per frame.
 
-## The layer-3 platforms
+## The packet-device platforms: macOS and Windows
 
-The macOS and Windows interface layers drive devices that carry IP
-packets, not Ethernet frames: the `utun` kernel-control socket of
-macOS prefixes every packet with its address family, and the Wintun
-adapter of Windows hands bare packets to its session. The shared
-`mlan::platform::l3` module adapts both to the engine's frames: it
-synthesizes the Ethernet header around every packet the kernel sends,
-taking the destination MAC of a unicast packet from the neighbour
-facts the engine installs — which these platforms keep in a shared
-index instead of a kernel table — and stripping the header from every
-frame the engine reconstructs. The interface MAC is synthetic, stable
-for an unchanged configuration, and declared in the handshakes; the
+The overlay protocol stays layer 2 between peers everywhere. The
+macOS and Windows interface layers, however, drive devices that
+carry IP packets, not Ethernet frames. The `utun` kernel-control
+socket of macOS prefixes every IP datagram with a four-byte
+address-family header, and the kernel exposes no TAP device. The
+Wintun adapter of Windows — the layer-3 tunnel device of the
+WireGuard project — hands bare IP packets to its session. Neither
+system offers the daemon a frame device, so the platform layers
+bridge the gap at the local edge: the wire, the sessions, and every
+peer still see pure Ethernet frames.
+
+The shared `mlan::platform::packet_device` module holds the bridge.
+It synthesizes the Ethernet header around every packet the kernel
+sends into the device, taking the destination MAC of a unicast packet
+from the neighbour facts the engine installs — which these platforms
+keep in a shared index instead of a kernel table — and it strips the
+header from every frame the engine reconstructed before the write
+onto the device. The interface MAC is synthetic, stable for an
+unchanged configuration, and declared in the handshakes; the
 interface never changes it, so no MAC watch exists. Neither platform
 carries offloads; `mlan::platform::windows` documents the Wintun
 library it loads.
@@ -182,9 +190,11 @@ metadata it arrived with, and the kernel's receive offload merges
 the segments back.
 
 The Windows and macOS builds compile the same daemon around the
-engine, but their `open_interface` refuses to start with an error that
-points at `docs/STATUS.md`. `docs/ROADMAP.md` records the plan for
-both.
+engine over their packet devices; `platform::packet_device` carries
+the shared adaptation, and the section above records what the
+adaptation changes for an operator. `platform::open_interface`
+refuses a configuration that asks for offloads on either platform,
+because their devices carry no offload metadata.
 
 ## Key material
 

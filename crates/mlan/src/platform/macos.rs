@@ -4,10 +4,10 @@
 //! takes one per write, each prefixed with a four-byte address family
 //! — the layer-3 shape. The daemon opens the control socket, brings
 //! the interface up over its control ioctls, and synthesizes the
-//! Ethernet frame around every packet through [`super::l3`]. The
-//! interface MAC is synthetic and never changes, so the MAC watch of
-//! the Linux layer has no counterpart here. See
-//! `docs/ARCHITECTURE.md`.
+//! Ethernet frame around every packet through
+//! [`super::packet_device`]. The interface MAC is synthetic and never
+//! changes, so the MAC watch of the Linux layer has no counterpart
+//! here. See `docs/ARCHITECTURE.md`.
 
 use std::collections::VecDeque;
 use std::io::Read;
@@ -23,7 +23,7 @@ use mlan_core::frame::VnetHeader;
 use mlan_core::{IpNet, Mac};
 
 use super::capacity;
-use super::l3::{self, NeighborIndex};
+use super::packet_device::{self, NeighborIndex};
 use super::{InterfaceIo, NeighborCommand};
 
 /// The kernel-control name of the utun driver.
@@ -83,7 +83,7 @@ pub async fn open(
     }
 
     let name = device.name.clone();
-    let mac = mac.unwrap_or_else(|| l3::synthetic_mac(&name, addresses));
+    let mac = mac.unwrap_or_else(|| packet_device::synthetic_mac(&name, addresses));
     let index = NeighborIndex::new();
     let io = spawn_utun_tasks(device, name, mac, index.clone())?;
 
@@ -387,7 +387,7 @@ fn spawn_utun_tasks(
                             continue;
                         }
                         let Some((frame, _)) =
-                            l3::synthesize_frame(&reader_index, packet, reader_mac)
+                            packet_device::synthesize_frame(&reader_index, packet, reader_mac)
                         else {
                             continue;
                         };
@@ -422,7 +422,7 @@ fn spawn_utun_tasks(
                 }
             }
             for (frame, _vnet) in queue {
-                let Some(packet) = l3::strip_frame(&frame) else {
+                let Some(packet) = packet_device::strip_frame(&frame) else {
                     debug!("drop: a frame the layer-3 device cannot carry");
                     continue;
                 };
@@ -519,8 +519,8 @@ mod tests {
             addr: std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1)),
             prefix: 24,
         }];
-        let mac = l3::synthetic_mac("utun9", &addresses);
+        let mac = packet_device::synthetic_mac("utun9", &addresses);
         assert_eq!(mac[0] & 0x03, 0x02);
-        assert_eq!(mac, l3::synthetic_mac("utun9", &addresses));
+        assert_eq!(mac, packet_device::synthetic_mac("utun9", &addresses));
     }
 }

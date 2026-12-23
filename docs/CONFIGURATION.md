@@ -114,11 +114,12 @@ endpoint = "198.51.100.7:4700"
   the kernel numbers its `utun` devices on its own, and the daemon
   logs the name it received.
 - `mac` — the overlay MAC address in colon-separated hex. Empty means
-  the kernel picks one on Linux and the layer-3 platforms derive one
-  from the interface name and the first declared address — stable for
-  an unchanged configuration, locally administered, and declared in
-  the handshakes; a value is useful when a peer pins neighbour
-  entries or when the name implies the role.
+  the kernel picks one on Linux and the packet-device platforms
+  derive one from the interface name and the first declared
+  address — stable for an unchanged configuration, locally
+  administered, and declared in the handshakes; a value is useful
+  when a peer pins neighbour entries or when the name implies the
+  role.
 - `mtu` — the overlay interface MTU. `0` computes it from the
   underlay MTU and the families in use, as `docs/PROTOCOL.md`
   describes. A value above the computed one enables the giant mode:
@@ -135,7 +136,7 @@ endpoint = "198.51.100.7:4700"
   computes checksums in software and every frame travels in the
   unmarked form. The setting must match across a network, because a
   node without the virtio mode cannot write a frame that carries
-  offload metadata. A Linux-only setting: the layer-3 devices of
+  offload metadata. A Linux-only setting: the packet devices of
   macOS and Windows have no offloads, and the daemon refuses the
   setting on them.
 - `addresses` — the overlay addresses, with prefix length, that the
