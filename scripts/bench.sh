@@ -75,16 +75,22 @@ SERVER_PIDS=""
 # `connect`; the server listens on `listen_port` inside the namespace
 # `server_ns` names. Prints the sender bandwidth in gigabits per
 # second.
+#
+# Both sides run under `timeout`: a tunnel that loses its traffic
+# stalls the client in its writes and the server in its listen, and
+# the run then reports zero instead of hanging the whole benchmark.
 run_iperf() {
     name=$1
     connect=$2
     listen_port=$3
     server_ns=$4
-    in_ns "$server_ns" iperf3 -s -1 -p "$listen_port" >/dev/null 2>&1 &
+    client_budget=$((SECONDS_PER_TEST * 12 + 30))
+    server_budget=$((SECONDS_PER_TEST + 30))
+    timeout "$server_budget" in_ns "$server_ns" iperf3 -s -1 -p "$listen_port" >/dev/null 2>&1 &
     server=$!
     SERVER_PIDS="$SERVER_PIDS $server"
     sleep 0.2
-    output=$(in_a iperf3 -c "$connect" -p "$listen_port" -t "$SECONDS_PER_TEST" \
+    output=$(timeout "$client_budget" in_a iperf3 -c "$connect" -p "$listen_port" -t "$SECONDS_PER_TEST" \
         2>&1 || true)
     wait "$server" 2>/dev/null || true
     # The sender summary line: "... sec <size> GBytes <rate> Gbits/sec
