@@ -217,6 +217,55 @@ peer declared no MAC; such a frame is dropped. The compression saves
 12 bytes per frame against a plain Ethernet-in-Ethernet tunnel, which
 pays for the 16 bytes of AES-GCM tag in most comparisons.
 
+The unicast form is `EtherType || payload`. A group frame — one whose
+destination MAC is broadcast or multicast — uses a second form,
+because the destination is the one field the receiver cannot
+reconstruct: the plaintext begins with a marker byte, then the
+destination MAC, then the `EtherType` and payload:
+
+```text
+plaintext = marker || dst (6 bytes) || ether_type || payload
+```
+
+The marker is `0x01`. The first byte of the unicast form is the
+`EtherType`'s high byte, which is at least `0x06` for every real
+EtherType, so the two forms are distinguishable by their first byte
+and a marked packet can never be mistaken for an unicast one. The
+group form spends 7 bytes more than the unicast form.
+
+### Group frames
+
+Broadcast and multicast frames other than neighbour discovery travel
+the overlay in the group form:
+
+- A node sends one group frame to every peer it holds a session with,
+  sealed under that session's send key, so each destination costs one
+  packet and one counter step.
+- Peers without a session cost one rate-limited discovery trigger and
+  no packet; the same kind of frame reaches them once their session
+  and neighbour entry exist. Upper-layer retransmissions — a DHCP
+  client's retry schedule, a mDNS query's repeat — provide the second
+  frame.
+- The receiver reconstructs the full frame with the destination MAC
+  from the packet and the source MAC from its neighbour facts.
+
+Two rules keep the flood from looping. A node only floods frames it
+reads from its own interface, never frames that arrived over the
+underlay: a frame that crosses the overlay is written to the
+receiver's interface and never re-enters it. And a frame read from
+the interface whose source MAC belongs to a remote peer is dropped:
+such a frame is one the local kernel reflected back — an operator's
+bridge forwarding an overlay frame onto the device again — and
+carrying it would return it to peers that already received it.
+
+A data packet larger than the underlay path budget toward its
+destination is dropped, never fragmented. Fragmentation would hide a
+misconfigured MTU behind a performance cliff; the overlay MTU rules
+below keep packets within the budget when the configuration matches
+the path. A group frame's budget is 7 bytes tighter than a unicast
+frame's, so a full-MTU broadcast does not fit; broadcast traffic is
+in practice small, and the overlay MTU follows the unicast form.
+
 ### Implicit nonce counters
 
 Each direction of a session keeps a 64-bit counter that starts at zero
@@ -283,9 +332,11 @@ declared at handshake time:
   neighbour solicitation (RFC 4861) locally from its cache and starts
   discovery handshakes toward peers it has no session with.
 
-Nothing is broadcast or flooded across the overlay. Multicast and
-broadcast frames that are not neighbour discovery are dropped;
-`docs/STATUS.md` records what the overlay does not carry.
+Nothing is broadcast or flooded across the overlay for discovery: the
+ARP requests and NDP solicitations the kernel emits are answered from
+the cache, and no resolution traffic crosses the overlay. Group
+frames other than neighbour discovery — a DHCP discover, an mDNS
+query — travel the overlay in the group form; see "Group frames".
 
 ### Proxy ARP
 
@@ -384,6 +435,8 @@ family it travels over:
 
 - IPv4: 20 (IP) + 8 (UDP) + 2 (`EtherType`) + 16 (tag) = 46 bytes;
 - IPv6: 40 (IP) + 8 (UDP) + 2 (`EtherType`) + 16 (tag) = 66 bytes.
+
+A group form packet adds its 7 bytes to these budgets.
 
 One overlay interface serves every peer of its network, so its MTU
 follows the family with the larger budget in use. The families in

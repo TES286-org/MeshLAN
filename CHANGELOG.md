@@ -29,6 +29,13 @@ versioning.
 - Several networks per daemon process: a `[[network]]` array names
   independent overlays, each with its own interface, port, peers, and
   key material, and the daemon starts them all or none.
+- Broadcast and multicast transport: frames other than neighbour
+  discovery travel the overlay in a group form that carries the
+  destination MAC inside the encrypted packet. Each node floods one
+  packet per session it holds, drops the frames the local kernel
+  reflects back, and never re-forwards frames that arrived over the
+  overlay. Protocols such as DHCP and mDNS now work across the
+  overlay; see `docs/PROTOCOL.md` for the form and the loop rules.
 
 ### Fixed
 

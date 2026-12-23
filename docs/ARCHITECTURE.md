@@ -51,9 +51,11 @@ impl Engine {
 ```
 
 `on_udp_packet` handles one datagram, `on_tap_frame` handles one
-Ethernet frame from the local interface, and `on_tick` advances timers
-such as the periodic re-handshake. Each method buffers its results as
-`Action` values, which the daemon drains with `take_actions`:
+Ethernet frame from the local interface — unicast frames to a peer's
+MAC and group frames, which the engine floods to every session — and
+`on_tick` advances timers such as the periodic re-handshake. Each
+method buffers its results as `Action` values, which the daemon drains
+with `take_actions`:
 
 ```rust
 pub enum Action {

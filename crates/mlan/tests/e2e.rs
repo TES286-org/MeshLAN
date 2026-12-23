@@ -350,6 +350,116 @@ async fn two_networks_run_independently_in_one_process() {
 }
 
 #[tokio::test]
+async fn broadcast_frames_cross_the_overlay() {
+    let secrets_a = NodeSecrets::generate();
+    let secrets_b = NodeSecrets::generate();
+    let peer_of_b = PeerConfig {
+        id: secrets_b.identity(),
+        kem: secrets_b.kem_public().to_vec(),
+        endpoint: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 24771)),
+    };
+    let peer_of_a = PeerConfig {
+        id: secrets_a.identity(),
+        kem: secrets_a.kem_public().to_vec(),
+        endpoint: None,
+    };
+
+    let v4 = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    let a = start_node(&v4, 24770, V4_A, MAC_A, secrets_a, peer_of_b);
+    let mut b = start_node(&v4, 24771, V4_B, MAC_B, secrets_b, peer_of_a);
+
+    // Bring the session up with unicast traffic first.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        a.kernel_tx
+            .send(frame::build(MAC_B, MAC_A, ETHERTYPE_IPV4, b"first"))
+            .await
+            .expect("feed A's interface");
+        if let Ok(Some(_)) =
+            tokio::time::timeout(Duration::from_millis(50), b.kernel_rx.recv()).await
+        {
+            break;
+        }
+    }
+
+    // A broadcast frame reaches B with its destination and source
+    // addresses intact: the group form carries the destination MAC
+    // inside the encrypted packet.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut delivered = None;
+    while Instant::now() < deadline {
+        a.kernel_tx
+            .send(frame::build(
+                [0xff; 6],
+                MAC_A,
+                ETHERTYPE_IPV4,
+                b"to everyone",
+            ))
+            .await
+            .expect("feed A's interface with a broadcast");
+        if let Ok(Some(frame)) =
+            tokio::time::timeout(Duration::from_millis(50), b.kernel_rx.recv()).await
+        {
+            delivered = Some(frame);
+            break;
+        }
+    }
+    let frame = delivered.expect("the broadcast arrives at B's interface");
+    let view = frame::parse(&frame).expect("a well-formed frame");
+    assert_eq!(view.dst, [0xff; 6]);
+    assert_eq!(view.src, MAC_A);
+    assert_eq!(view.payload, b"to everyone");
+
+    stop(&a);
+    stop(&b);
+}
+
+#[tokio::test]
+async fn the_first_broadcast_starts_the_lazy_handshake() {
+    let secrets_a = NodeSecrets::generate();
+    let secrets_b = NodeSecrets::generate();
+    let peer_of_b = PeerConfig {
+        id: secrets_b.identity(),
+        kem: secrets_b.kem_public().to_vec(),
+        endpoint: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 24781)),
+    };
+    let peer_of_a = PeerConfig {
+        id: secrets_a.identity(),
+        kem: secrets_a.kem_public().to_vec(),
+        endpoint: None,
+    };
+
+    let v4 = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    let a = start_node(&v4, 24780, V4_A, MAC_A, secrets_a, peer_of_b);
+    let mut b = start_node(&v4, 24781, V4_B, MAC_B, secrets_b, peer_of_a);
+
+    // The first broadcast is dropped while the handshake it triggered
+    // runs; the kernel's retransmission model says the caller sends
+    // again, and the second broadcast crosses.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut delivered = None;
+    while Instant::now() < deadline {
+        a.kernel_tx
+            .send(frame::build([0xff; 6], MAC_A, ETHERTYPE_IPV4, b"first"))
+            .await
+            .expect("feed A's interface with a broadcast");
+        if let Ok(Some(frame)) =
+            tokio::time::timeout(Duration::from_millis(50), b.kernel_rx.recv()).await
+        {
+            delivered = Some(frame);
+            break;
+        }
+    }
+    let frame = delivered.expect("a later broadcast arrives at B's interface");
+    let view = frame::parse(&frame).expect("a well-formed frame");
+    assert_eq!(view.dst, [0xff; 6]);
+    assert_eq!(view.src, MAC_A);
+
+    stop(&a);
+    stop(&b);
+}
+
+#[tokio::test]
 async fn a_daemon_survives_an_interface_mac_change() {
     let secrets_a = NodeSecrets::generate();
     let secrets_b = NodeSecrets::generate();

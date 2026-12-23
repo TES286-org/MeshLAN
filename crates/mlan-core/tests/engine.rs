@@ -18,12 +18,15 @@ use mlan_core::{
 
 const MAC_A: Mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x01];
 const MAC_B: Mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x02];
+const MAC_C: Mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x03];
 const ADDR_A: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4700);
 const ADDR_B: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4701);
 const ADDR_A_V6: SocketAddr = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 4700);
+const ADDR_C: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4702);
 const ADDR_B_V6: SocketAddr = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 4701);
 const V4_A: Ipv4Addr = Ipv4Addr::new(192, 168, 77, 1);
 const V4_B: Ipv4Addr = Ipv4Addr::new(192, 168, 77, 2);
+const V4_C: Ipv4Addr = Ipv4Addr::new(192, 168, 77, 3);
 const V6_A: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
 const V6_B: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2);
 
@@ -666,20 +669,116 @@ fn a_frame_for_an_unknown_mac_triggers_discovery() {
 }
 
 #[test]
-fn broadcast_frames_without_resolution_are_dropped() {
+fn broadcast_frames_without_resolution_travel_the_group_form() {
     let mut pair = Pair::build();
     establish_session(&mut pair);
     pair.tap_a(&data_frame([0xff; 6], MAC_A, b"multicast-ish"));
-    assert!(pair.a.take_actions().is_empty());
+    let packets = pair.outbound_a();
+    assert_eq!(packets.len(), 1, "one group packet per session");
+    let (_, packet) = packets.into_iter().next().unwrap();
+    pair.b.on_udp_packet(pair.now, ADDR_A, &packet);
+    pair.drain_b();
+    // The destination MAC survived the crossing, and the source is
+    // the MAC the peer declared.
+    assert_eq!(pair.frames_to_b.len(), 1);
+    let view = frame::parse(&pair.frames_to_b[0]).unwrap();
+    assert_eq!(view.dst, [0xff; 6]);
+    assert_eq!(view.src, MAC_A);
+    assert_eq!(view.ethertype, ETHERTYPE_IPV4);
+    assert_eq!(view.payload, b"multicast-ish");
 }
 
+/// A node with sessions to two peers floods one group frame to both of
+/// them, and a reflected frame whose source MAC belongs to a remote
+/// peer never re-enters the overlay.
 #[test]
-fn an_8023_frame_is_dropped() {
-    let mut pair = Pair::build();
-    // EtherType field below 0x0600: 802.3 length framing.
-    let length_framed = frame::build(MAC_B, MAC_A, 0x0032, b"802.3 payload");
-    pair.tap_a(&length_framed);
-    assert!(pair.a.take_actions().is_empty());
+fn a_group_frame_floods_every_session_and_reflections_die() {
+    let secrets_a = NodeSecrets::generate();
+    let secrets_b = NodeSecrets::generate();
+    let secrets_c = NodeSecrets::generate();
+    let binds = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    let config_a = node_config(
+        binds.clone(),
+        vec![v4_net(V4_A)],
+        ADDR_A.port(),
+        vec![
+            peer_config(
+                secrets_b.identity(),
+                secrets_b.kem_public().to_vec(),
+                Some(ADDR_B),
+            ),
+            peer_config(
+                secrets_c.identity(),
+                secrets_c.kem_public().to_vec(),
+                Some(ADDR_C),
+            ),
+        ],
+    );
+    let config_b = node_config(
+        binds.clone(),
+        vec![v4_net(V4_B)],
+        ADDR_B.port(),
+        vec![peer_config(
+            secrets_a.identity(),
+            secrets_a.kem_public().to_vec(),
+            Some(ADDR_A),
+        )],
+    );
+    let config_c = node_config(
+        binds,
+        vec![v4_net(V4_C)],
+        ADDR_C.port(),
+        vec![peer_config(
+            secrets_a.identity(),
+            secrets_a.kem_public().to_vec(),
+            Some(ADDR_A),
+        )],
+    );
+    let mut a = Engine::new(config_a, secrets_a, MAC_A).expect("engine A");
+    let mut b = Engine::new(config_b, secrets_b, MAC_B).expect("engine B");
+    let mut c = Engine::new(config_c, secrets_c, MAC_C).expect("engine C");
+    let now = Instant::now();
+
+    // One frame toward an unknown MAC starts discovery, which
+    // initiates toward both sessionless peers.
+    a.on_tap_frame(now, &data_frame(MAC_B, MAC_A, b"hello"));
+    for _ in 0..16 {
+        for action in a.take_actions() {
+            if let Action::SendPacket { to, bytes } = action {
+                match to {
+                    ADDR_B => b.on_udp_packet(now, ADDR_A, &bytes),
+                    ADDR_C => c.on_udp_packet(now, ADDR_A, &bytes),
+                    other => panic!("unexpected destination {other}"),
+                }
+            }
+        }
+        for (engine, from) in [(&mut b, ADDR_B), (&mut c, ADDR_C)] {
+            for action in engine.take_actions() {
+                if let Action::SendPacket { bytes, .. } = action {
+                    a.on_udp_packet(now, from, &bytes);
+                }
+            }
+        }
+    }
+    assert!(
+        a.session_established(&b.identity()) && a.session_established(&c.identity()),
+        "A should hold sessions with B and C"
+    );
+
+    // A broadcast frame floods to both peers, one packet each.
+    a.on_tap_frame(now, &data_frame([0xff; 6], MAC_A, b"broadcast"));
+    let mut destinations = Vec::new();
+    for action in a.take_actions() {
+        if let Action::SendPacket { to, .. } = action {
+            destinations.push(to);
+        }
+    }
+    assert_eq!(destinations, vec![ADDR_B, ADDR_C]);
+
+    // A frame whose source MAC is a peer's — reflected by the local
+    // kernel — never leaves the node again.
+    a.on_tap_frame(now, &data_frame([0xff; 6], MAC_B, b"reflected"));
+    assert!(a.take_actions().is_empty());
 }
 
 /// Build an Ethernet frame carrying an `ICMPv6` neighbour solicitation

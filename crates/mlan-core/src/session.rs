@@ -7,6 +7,8 @@
 use std::time::Instant;
 
 use crate::crypto::{self, SessionKeys, TrafficKey};
+use crate::frame::Decompressed;
+use crate::Mac;
 
 /// How many counters past the expected one the receiver accepts, to
 /// cover reordering after loss.
@@ -80,7 +82,7 @@ impl Session {
         }
     }
 
-    /// Encrypt one frame into a data packet.
+    /// Encrypt one unicast frame into a data packet.
     pub fn seal_frame(&mut self, ethertype: u16, payload: &[u8]) -> Vec<u8> {
         let packet = crypto::seal_data(
             self.role.send_key(&self.keys),
@@ -92,9 +94,24 @@ impl Session {
         packet
     }
 
-    /// Decrypt one data packet. Returns the `EtherType` and payload, or
+    /// Encrypt one group frame into a data packet. The destination
+    /// travels inside the encrypted plaintext in the group form; see
+    /// `docs/PROTOCOL.md`.
+    pub fn seal_group_frame(&mut self, dst: Mac, ethertype: u16, payload: &[u8]) -> Vec<u8> {
+        let packet = crypto::seal_group_data(
+            self.role.send_key(&self.keys),
+            self.send_counter,
+            dst,
+            ethertype,
+            payload,
+        );
+        self.send_counter += 1;
+        packet
+    }
+
+    /// Decrypt one data packet into its decompressed form. Returns
     /// `None` when every candidate in the window fails the tag.
-    pub fn open_packet(&mut self, packet: &[u8]) -> Option<(u16, Vec<u8>)> {
+    pub fn open_packet(&mut self, packet: &[u8]) -> Option<Decompressed> {
         let key = self.role.recv_key(&self.keys).clone();
         self.recv.try_open(&key, packet)
     }
@@ -129,7 +146,7 @@ struct RecvWindow {
 }
 
 impl RecvWindow {
-    fn try_open(&mut self, key: &TrafficKey, packet: &[u8]) -> Option<(u16, Vec<u8>)> {
+    fn try_open(&mut self, key: &TrafficKey, packet: &[u8]) -> Option<Decompressed> {
         let candidates: Vec<u64> = match self.highest {
             None => (0..=RECV_WINDOW_FORWARD).collect(),
             Some(base) => {
@@ -168,15 +185,43 @@ mod tests {
         crypto::seal_data(key, counter, 0x0800, &[1, 2, 3, 4])
     }
 
+    fn sealed_group(key: &TrafficKey, counter: u64, dst: Mac) -> Vec<u8> {
+        crypto::seal_group_data(key, counter, dst, 0x0800, &[1, 2, 3, 4])
+    }
+
     #[test]
     fn in_order_packets_take_the_first_candidate() {
         let key = key();
         let mut window = RecvWindow::default();
         for counter in 0..8 {
             let opened = window.try_open(&key, &sealed(&key, counter)).unwrap();
-            assert_eq!(opened.0, 0x0800);
+            assert_eq!(
+                opened,
+                Decompressed::Unicast {
+                    ethertype: 0x0800,
+                    payload: vec![1, 2, 3, 4]
+                }
+            );
         }
         assert_eq!(window.highest, Some(7));
+    }
+
+    #[test]
+    fn group_frames_round_trip_through_the_window() {
+        let key = key();
+        let dst: Mac = [0x01, 0x00, 0x5e, 0x00, 0x00, 0xfb];
+        let mut window = RecvWindow::default();
+        let opened = window
+            .try_open(&key, &sealed_group(&key, 0, dst))
+            .expect("the group packet opens");
+        assert_eq!(
+            opened,
+            Decompressed::Group {
+                dst,
+                ethertype: 0x0800,
+                payload: vec![1, 2, 3, 4]
+            }
+        );
     }
 
     #[test]

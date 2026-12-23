@@ -252,6 +252,15 @@ impl Engine {
             trace!("drop: frame addressed to this node's own MAC");
             return;
         }
+        if self.mac_to_peer.contains_key(&eth.src) {
+            // Split horizon: a frame whose source MAC belongs to a
+            // remote peer came back through the local kernel — a
+            // bridge the operator built reflects overlay frames onto
+            // the device again. Carrying it would loop the flood, so
+            // every such frame dies here.
+            trace!("drop: frame reflected back by the local kernel");
+            return;
+        }
         if frame::is_group_address(&eth.dst) {
             self.on_group_frame(now, &eth);
             return;
@@ -280,6 +289,14 @@ impl Engine {
             return;
         };
         let packet = session.seal_frame(eth.ethertype, eth.payload);
+        if !self.fits_underlay_path(to, packet.len()) {
+            debug!(
+                len = packet.len(),
+                to = %to,
+                "drop: data packet exceeds the underlay path budget"
+            );
+            return;
+        }
         debug!(
             dst = frame::format_mac(&eth.dst),
             to = %to,
@@ -373,43 +390,103 @@ impl Engine {
     }
 
     fn on_group_frame(&mut self, now: Instant, eth: &EthFrameView<'_>) {
+        // Neighbour discovery stays local: the handshake-declared
+        // facts replace ARP and NDP, so those requests are answered
+        // from the cache instead of flooding the overlay. Everything
+        // else — any broadcast or multicast frame — travels.
         match eth.ethertype {
             frame::ETHERTYPE_ARP => {
-                let Some(request) = arp::parse_request(eth) else {
-                    trace!("drop: broadcast frame that is not a parsable ARP request");
+                if let Some(request) = arp::parse_request(eth) {
+                    let target = IpAddr::V4(request.target_ip);
+                    if let Some(&mac) = self.ip_to_mac.get(&target) {
+                        info!(ip = %target, "answering ARP from the neighbour cache");
+                        self.actions.push(Action::WriteFrame {
+                            frame: arp::build_reply(&request, mac),
+                        });
+                    } else {
+                        debug!(ip = %target, "ARP for an unknown address; starting discovery");
+                        self.trigger_discovery(now, DiscoveryKey::Ip(target));
+                    }
                     return;
-                };
-                let target = IpAddr::V4(request.target_ip);
-                if let Some(&mac) = self.ip_to_mac.get(&target) {
-                    info!(ip = %target, "answering ARP from the neighbour cache");
-                    self.actions.push(Action::WriteFrame {
-                        frame: arp::build_reply(&request, mac),
-                    });
-                } else {
-                    debug!(ip = %target, "ARP for an unknown address; starting discovery");
-                    self.trigger_discovery(now, DiscoveryKey::Ip(target));
                 }
             }
             frame::ETHERTYPE_IPV6 => {
-                let Some(ns) = ndp::parse_solicitation(eth) else {
-                    trace!("drop: multicast frame that is not a neighbour solicitation");
+                if let Some(ns) = ndp::parse_solicitation(eth) {
+                    let target = IpAddr::V6(ns.target);
+                    if let Some(&mac) = self.ip_to_mac.get(&target) {
+                        info!(ip = %target, "answering NDP from the neighbour cache");
+                        self.actions.push(Action::WriteFrame {
+                            frame: ndp::build_advertisement(&ns, mac),
+                        });
+                    } else {
+                        debug!(ip = %target, "NDP for an unknown address; starting discovery");
+                        self.trigger_discovery(now, DiscoveryKey::Ip(target));
+                    }
                     return;
-                };
-                let target = IpAddr::V6(ns.target);
-                if let Some(&mac) = self.ip_to_mac.get(&target) {
-                    info!(ip = %target, "answering NDP from the neighbour cache");
-                    self.actions.push(Action::WriteFrame {
-                        frame: ndp::build_advertisement(&ns, mac),
-                    });
-                } else {
-                    debug!(ip = %target, "NDP for an unknown address; starting discovery");
-                    self.trigger_discovery(now, DiscoveryKey::Ip(target));
                 }
             }
-            _ => {
-                trace!("drop: broadcast or multicast frame the overlay does not carry");
-            }
+            _ => {}
         }
+        self.flood_group_frame(now, eth);
+    }
+
+    /// Carry one group frame to every peer the node holds a session
+    /// with, in the group form that preserves the destination MAC.
+    ///
+    /// Peers without a session cost one rate-limited discovery trigger
+    /// and no packet: the next frame of the same kind reaches them
+    /// once their session and neighbour entry exist. A packet that
+    /// would exceed the underlay path budget toward a peer is dropped
+    /// instead of fragmented; see `docs/PROTOCOL.md`.
+    fn flood_group_frame(&mut self, now: Instant, eth: &EthFrameView<'_>) {
+        let mut without_session = false;
+        for idx in 0..self.peers.len() {
+            let (packet, to) = {
+                let Some(session) = self.peers[idx].session.as_mut() else {
+                    without_session = true;
+                    continue;
+                };
+                let packet = session.seal_group_frame(eth.dst, eth.ethertype, eth.payload);
+                (packet, self.peers[idx].endpoint)
+            };
+            let Some(to) = to else {
+                continue;
+            };
+            if !self.fits_underlay_path(to, packet.len()) {
+                debug!(
+                    len = packet.len(),
+                    to = %to,
+                    "drop: group packet exceeds the underlay path budget"
+                );
+                continue;
+            }
+            debug!(
+                dst = frame::format_mac(&eth.dst),
+                to = %to,
+                "group packet sealed for the underlay"
+            );
+            self.actions.push(Action::SendPacket { to, bytes: packet });
+        }
+        if without_session {
+            debug!(
+                dst = frame::format_mac(&eth.dst),
+                "group frame with a sessionless peer; starting discovery"
+            );
+            self.trigger_discovery(now, DiscoveryKey::Mac(eth.dst));
+        }
+    }
+
+    /// Whether a sealed packet fits one underlay datagram toward `to`.
+    ///
+    /// The overlay never fragments on the underlay: a data packet
+    /// larger than the path budget is dropped so the misconfigured
+    /// MTU surfaces in the drop log instead of a fragmentation cliff.
+    fn fits_underlay_path(&self, to: SocketAddr, packet_len: usize) -> bool {
+        let headers = match to.ip() {
+            IpAddr::V4(_) => 20 + 8,
+            IpAddr::V6(_) => 40 + 8,
+        };
+        packet_len + headers <= usize::from(self.config.underlay.mtu)
     }
 
     /// Decrypt one data packet under the session of peer `idx` and
@@ -427,14 +504,24 @@ impl Engine {
         let Some(session) = self.peers[idx].session.as_mut() else {
             return false;
         };
-        let Some((ethertype, payload)) = session.open_packet(packet) else {
+        let Some(decompressed) = session.open_packet(packet) else {
             debug!(
                 peer = hex::encode(self.peers[idx].keys.id),
                 "drop: data packet failed every counter candidate"
             );
             return false;
         };
-        let frame = frame::reconstruct(ethertype, &payload, self.our_mac, peer_mac);
+        let (dst, ethertype, payload) = match decompressed {
+            frame::Decompressed::Unicast { ethertype, payload } => {
+                (self.our_mac, ethertype, payload)
+            }
+            frame::Decompressed::Group {
+                dst,
+                ethertype,
+                payload,
+            } => (dst, ethertype, payload),
+        };
+        let frame = frame::reconstruct(ethertype, &payload, dst, peer_mac);
         debug!(
             src = frame::format_mac(&peer_mac),
             "data packet delivered to the interface"

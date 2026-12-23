@@ -45,7 +45,10 @@ into the overlay.
 - **Traffic analysis resistance.** Packet sizes and timing are
   visible on the underlay; only the payload is hidden.
 - **Denial-of-service resistance beyond the cryptography.** Nothing
-  here rate-limits a flooding attacker.
+  here rate-limits a flooding attacker. Group frames widen the effect:
+  a whitelisted peer that floods broadcast or multicast traffic makes
+  every peer of the network decrypt one packet per frame, where
+  unicast traffic costs one peer. The whitelist is the boundary.
 
 ## Deliberate design consequences
 

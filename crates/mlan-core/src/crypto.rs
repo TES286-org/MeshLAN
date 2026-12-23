@@ -24,6 +24,7 @@ use rand_core::{OsRng, TryRngCore};
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey as XPublicKey, StaticSecret as XSecret};
 
+use crate::frame::{self, Decompressed};
 use crate::{sizes, Error, Mac, PeerId, Token};
 
 /// Labels used in the HKDF expansion and the confirmation MAC.
@@ -341,9 +342,27 @@ pub(crate) fn seal_data(key: &TrafficKey, counter: u64, ethertype: u16, payload:
     buffer
 }
 
+/// Encrypt one group data packet: the group form of the compressed
+/// frame, encrypted the same way. See `docs/PROTOCOL.md`.
+pub(crate) fn seal_group_data(
+    key: &TrafficKey,
+    counter: u64,
+    dst: Mac,
+    ethertype: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    let cipher = Aes256Gcm::new_from_slice(&key.0).expect("traffic key length");
+    let mut buffer = Vec::with_capacity(1 + 6 + 2 + payload.len() + sizes::AES_TAG);
+    buffer.extend_from_slice(&frame::compress_group(dst, ethertype, payload));
+    cipher
+        .encrypt_in_place(&nonce_of(counter), b"", &mut buffer)
+        .expect("aes-gcm encryption cannot fail with a valid key and nonce");
+    buffer
+}
+
 /// Decrypt one data packet under a candidate counter. Returns the
-/// `EtherType` and payload, or `None` when the tag rejects it.
-pub(crate) fn open_data(key: &TrafficKey, counter: u64, packet: &[u8]) -> Option<(u16, Vec<u8>)> {
+/// decompressed packet, or `None` when the tag rejects it.
+pub(crate) fn open_data(key: &TrafficKey, counter: u64, packet: &[u8]) -> Option<Decompressed> {
     if packet.len() < 2 + sizes::AES_TAG {
         return None;
     }
@@ -352,11 +371,7 @@ pub(crate) fn open_data(key: &TrafficKey, counter: u64, packet: &[u8]) -> Option
     cipher
         .decrypt_in_place(&nonce_of(counter), b"", &mut buffer)
         .ok()?;
-    if buffer.len() < 2 {
-        return None;
-    }
-    let ethertype = u16::from_be_bytes([buffer[0], buffer[1]]);
-    Some((ethertype, buffer.split_off(2)))
+    frame::parse_decompressed(&buffer)
 }
 
 /// The MAC a node declares in a handshake, when the interface has one.

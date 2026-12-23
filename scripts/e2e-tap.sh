@@ -36,13 +36,17 @@ PORT_B=4771
 declare -a DAEMON_PIDS=()
 
 # The host may silence ICMP echo (net.ipv4.icmp_echo_ignore_all); the
-# IPv4 liveness probes of this test need the kernel to answer.
+# IPv4 liveness probes of this test need the kernel to answer. The
+# broadcast probe also needs the kernel to answer broadcast echo, which
+# Linux silences by default (net.ipv4.icmp_echo_ignore_broadcasts).
 RESTORE_ICMP_ECHO=
 if [ "$(cat /proc/sys/net/ipv4/icmp_echo_ignore_all 2>/dev/null)" = "1" ]; then
     echo "scripts/e2e-tap.sh: ICMP echo was silenced; re-enabling it for the test" >&2
     RESTORE_ICMP_ECHO=1
     sysctl -q -w net.ipv4.icmp_echo_ignore_all=0
 fi
+RESTORE_ICMP_BROADCASTS=$(cat /proc/sys/net/ipv4/icmp_echo_ignore_broadcasts 2>/dev/null || echo 1)
+[ "$RESTORE_ICMP_BROADCASTS" = "0" ] || sysctl -q -w net.ipv4.icmp_echo_ignore_broadcasts=0
 
 # Both nodes of this test run on one host, so the overlay addresses
 # of the peers are local addresses of this network namespace; the
@@ -61,6 +65,7 @@ cleanup() {
     if [ -n "$RESTORE_ICMP_ECHO" ]; then
         sysctl -q -w net.ipv4.icmp_echo_ignore_all=1
     fi
+    sysctl -q -w net.ipv4.icmp_echo_ignore_broadcasts="$RESTORE_ICMP_BROADCASTS"
     sysctl -q -w net.ipv4.conf.all.accept_local="$RESTORE_ACCEPT_LOCAL"
     sysctl -q -w net.ipv4.conf.default.rp_filter="$RESTORE_DEFAULT_RPFILTER"
     rm -rf "$TMP"
@@ -222,6 +227,13 @@ PING=$(ping -6 -M do -s 1420 -c 1 -W 2 -I "$IF_A" "fe80::2%$IF_A" || true)
 if echo "$PING" | grep -q ' 0% packet loss'; then
     fail "a 1420-byte payload should not fit the MTU"
 fi
+
+# A limited-broadcast ping exercises the group transport: the ICMP echo
+# request carries the broadcast MAC, crosses the overlay as a group
+# packet, and B's kernel answers unicast over the proxy-ARP path.
+PING=$(ping -4 -b -c 3 -W 2 -I "$IF_A" 255.255.255.255 || true)
+echo "$PING" | grep -q ' 0% packet loss' \
+    || fail "broadcast ping lost packets: $PING"
 
 # A second pair: two networks per daemon process, the first over the
 # IPv6 loopback underlay and the second over the IPv4 loopback. The
