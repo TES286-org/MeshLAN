@@ -61,6 +61,7 @@ ip link set ub-a netns "$NS_A"
 ip link set ub-b netns "$NS_B"
 in_a() { ip netns exec "$NS_A" "$@"; }
 in_b() { ip netns exec "$NS_B" "$@"; }
+in_ns() { ip netns exec "$1" "${@:2}"; }
 in_a ip addr add 198.18.0.1/30 dev ub-a
 in_b ip addr add 198.18.0.2/30 dev ub-b
 in_a ip link set ub-a up
@@ -70,20 +71,21 @@ in_b ip link set lo up
 
 SERVER_PIDS=""
 
-# One iperf3 run across whatever `connect` names inside namespace A,
-# with the server already listening inside namespace B on `listen_port`.
-# Prints the sender bandwidth in gigabits per second.
+# One iperf3 run: the client inside namespace A connects to
+# `connect`; the server listens on `listen_port` inside the namespace
+# `server_ns` names. Prints the sender bandwidth in gigabits per
+# second.
 run_iperf() {
     name=$1
     connect=$2
     listen_port=$3
-    extra=${4:-}
-    in_b iperf3 -s -1 -p "$listen_port" >/dev/null 2>&1 &
+    server_ns=$4
+    in_ns "$server_ns" iperf3 -s -1 -p "$listen_port" >/dev/null 2>&1 &
     server=$!
     SERVER_PIDS="$SERVER_PIDS $server"
     sleep 0.2
     output=$(in_a iperf3 -c "$connect" -p "$listen_port" -t "$SECONDS_PER_TEST" \
-        ${extra:+$extra} 2>&1 || true)
+        2>&1 || true)
     wait "$server" 2>/dev/null || true
     # The sender summary line: "... sec <size> GBytes <rate> Gbits/sec
     # sender". Giga first, mega fallback.
@@ -99,7 +101,7 @@ run_iperf() {
 
 # 1. The copy baseline: TCP over the loopback of one namespace, which
 # the memory bandwidth bounds.
-run_iperf loopback 127.0.0.1 5201
+run_iperf loopback 127.0.0.1 5201 "$NS_A"
 
 # 2. The veth baseline: a plain link, no tunnel, the fastest a
 # two-node setup gets.
@@ -110,7 +112,7 @@ in_a ip addr add 198.19.0.1/30 dev pb-a
 in_b ip addr add 198.19.0.2/30 dev pb-b
 in_a ip link set pb-a up
 in_b ip link set pb-b up
-run_iperf veth 198.19.0.2 5202
+run_iperf veth 198.19.0.2 5202 "$NS_B"
 
 # 3. gretap: the kernel layer-2 tunnel.
 in_a ip link add gt0 type gretap local 198.18.0.1 remote 198.18.0.2
@@ -119,7 +121,7 @@ in_a ip addr add 198.20.0.1/30 dev gt0
 in_b ip addr add 198.20.0.2/30 dev gt0
 in_a ip link set gt0 up
 in_b ip link set gt0 up
-run_iperf gretap 198.20.0.2 5203
+run_iperf gretap 198.20.0.2 5203 "$NS_B"
 
 # 4. vxlan: the kernel layer-2 tunnel with the outer UDP header.
 in_a ip link add vx0 type vxlan id 42 local 198.18.0.1 remote 198.18.0.2 \
@@ -130,7 +132,7 @@ in_a ip addr add 198.21.0.1/30 dev vx0
 in_b ip addr add 198.21.0.2/30 dev vx0
 in_a ip link set vx0 up
 in_b ip link set vx0 up
-run_iperf vxlan 198.21.0.2 5204
+run_iperf vxlan 198.21.0.2 5204 "$NS_B"
 
 # 5. Kernel WireGuard: the layer-3 tunnel every comparison names.
 modprobe wireguard 2>/dev/null || true
@@ -140,13 +142,13 @@ PRIV_B=$(wg genkey)
 PUB_B=$(printf '%s' "$PRIV_B" | wg pubkey)
 in_a ip link add wg0 type wireguard
 in_b ip link add wg0 type wireguard
-in_a wg setconf wg0 <(printf 'ListenPort = 5300\nPrivateKey = %s\nPeer = %s\nEndpoint = 198.18.0.2:5301\nAllowedIPs = 10.90.0.2/32\nPublicKey = %s\n' "$PRIV_A" "$PUB_B" "$PUB_B")
-in_b wg setconf wg0 <(printf 'ListenPort = 5301\nPrivateKey = %s\nPeer = %s\nEndpoint = 198.18.0.1:5300\nAllowedIPs = 10.90.0.1/32\nPublicKey = %s\n' "$PRIV_B" "$PUB_A" "$PUB_A")
+in_a wg setconf wg0 <(printf '[Interface]\nListenPort = 5300\nPrivateKey = %s\n[Peer]\nPublicKey = %s\nEndpoint = 198.18.0.2:5301\nAllowedIPs = 10.90.0.2/32\n' "$PRIV_A" "$PUB_B")
+in_b wg setconf wg0 <(printf '[Interface]\nListenPort = 5301\nPrivateKey = %s\n[Peer]\nPublicKey = %s\nEndpoint = 198.18.0.1:5300\nAllowedIPs = 10.90.0.1/32\n' "$PRIV_B" "$PUB_A")
 in_a ip addr add 10.90.0.1/30 dev wg0
 in_b ip addr add 10.90.0.2/30 dev wg0
 in_a ip link set wg0 up
 in_b ip link set wg0 up
-run_iperf wireguard 10.90.0.2 5205
+run_iperf wireguard 10.90.0.2 5205 "$NS_B"
 
 # 6. Userspace WireGuard, when the binary is installed.
 if command -v wireguard-go >/dev/null 2>&1; then
@@ -154,8 +156,8 @@ if command -v wireguard-go >/dev/null 2>&1; then
     in_b ip link del wg0 2>/dev/null || true
     in_a ip link add wg1 type wireguard
     in_b ip link add wg1 type wireguard
-    in_a wg setconf wg1 <(printf 'ListenPort = 5310\nPrivateKey = %s\nPeer = %s\nEndpoint = 198.18.0.2:5311\nAllowedIPs = 10.91.0.2/32\nPublicKey = %s\n' "$PRIV_A" "$PUB_B" "$PUB_B")
-    in_b wg setconf wg1 <(printf 'ListenPort = 5311\nPrivateKey = %s\nPeer = %s\nEndpoint = 198.18.0.1:5310\nAllowedIPs = 10.91.0.1/32\nPublicKey = %s\n' "$PRIV_B" "$PUB_A" "$PUB_A")
+    in_a wg setconf wg1 <(printf '[Interface]\nListenPort = 5310\nPrivateKey = %s\n[Peer]\nPublicKey = %s\nEndpoint = 198.18.0.2:5311\nAllowedIPs = 10.91.0.2/32\n' "$PRIV_A" "$PUB_B")
+    in_b wg setconf wg1 <(printf '[Interface]\nListenPort = 5311\nPrivateKey = %s\n[Peer]\nPublicKey = %s\nEndpoint = 198.18.0.1:5310\nAllowedIPs = 10.91.0.1/32\n' "$PRIV_B" "$PUB_A")
     in_a wireguard-go wg1 >/dev/null 2>&1 &
     SERVER_PIDS="$SERVER_PIDS $!"
     in_b wireguard-go wg1 >/dev/null 2>&1 &
@@ -163,7 +165,7 @@ if command -v wireguard-go >/dev/null 2>&1; then
     sleep 1
     in_a ip addr add 10.91.0.1/30 dev wg1
     in_b ip addr add 10.91.0.2/30 dev wg1
-    run_iperf wireguard-go 10.91.0.2 5206
+    run_iperf wireguard-go 10.91.0.2 5206 "$NS_B"
 else
     printf '%-12s %s\n' wireguard-go "skipped: not installed" | tee -a "$RESULTS"
 fi
@@ -243,15 +245,15 @@ mlan_stop() {
 }
 
 mlan_pair 198.22.1.1 198.22.1.2 5400 5401 ''
-run_iperf mlan-plain 198.22.1.2 5207
+run_iperf mlan-plain 198.22.1.2 5207 "$NS_B"
 mlan_stop
 
 mlan_pair 198.22.2.1 198.22.2.2 5410 5411 'offload = true'
-run_iperf mlan-offload 198.22.2.2 5208
+run_iperf mlan-offload 198.22.2.2 5208 "$NS_B"
 mlan_stop
 
-mlan_pair 198.22.3.1 198.22.3.2 5420 5421 $'offload = true\nmtu = 65492'
-run_iperf mlan-giant 198.22.3.2 5209
+mlan_pair 198.22.3.1 198.22.3.2 5420 5421 $'offload = true\nmtu = 65478'
+run_iperf mlan-giant 198.22.3.2 5209 "$NS_B"
 mlan_stop
 
 echo

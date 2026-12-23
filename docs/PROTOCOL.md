@@ -328,7 +328,7 @@ at start-up and records the result in the configuration the engine
 sees; a network whose nodes disagree about the giant capability
 drops its oversized frames on the nodes without it. The overlay MTU a
 giant network may set is bounded by the largest IP datagram minus the
-offload header budget: 65492 for an IPv4 underlay, 65472 for IPv6.
+offload header budget: 65478 for an IPv4 underlay, 65458 for IPv6.
 
 A GSO super-frame on a node without the giant path travels split: the
 engine cuts the super-frame into sub-frames the path budget carries,

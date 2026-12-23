@@ -391,7 +391,7 @@ cat >"$TMP/e.toml" <<EOF
 name = "$IF_E"
 addresses = ["fe80::13/64", "192.0.2.13/24"]
 offload = true
-mtu = 65492
+mtu = 65478
 
 [underlay]
 bind = "127.0.0.1"
@@ -412,7 +412,7 @@ cat >"$TMP/f.toml" <<EOF
 name = "$IF_F"
 addresses = ["fe80::14/64", "192.0.2.14/24"]
 offload = true
-mtu = 65492
+mtu = 65478
 
 [underlay]
 bind = "127.0.0.1"
@@ -445,7 +445,7 @@ wait_addr_ready "$IF_E" fe80::13
 wait_addr_ready "$IF_F" fe80::14
 
 MTU=$(ip link show "$IF_E" | sed -n 's/.*mtu \([0-9]*\).*/\1/p' | head -1)
-[ "$MTU" = 65492 ] || fail "expected MTU 65492 on $IF_E, found $MTU"
+[ "$MTU" = 65478 ] || fail "expected MTU 65478 on $IF_E, found $MTU"
 
 # The transfer: a Python TCP server on F receives the bytes a client
 # on E pushes; the count must match.

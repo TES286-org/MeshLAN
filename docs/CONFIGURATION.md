@@ -119,7 +119,7 @@ endpoint = "198.51.100.7:4700"
   the interface carries frames up to that size, TCP traffic rides TSO
   super-frames, and every node of the network must set the same
   mode. The value is bounded by the largest IP datagram minus the
-  offload header budget — 65492 over IPv4, 65472 over IPv6 — and the
+  offload header budget — 65478 over IPv4, 65458 over IPv6 — and the
   daemon clamps anything larger.
 - `offload` — whether the interface runs with the virtio net header
   and its offloads: checksum offload and TSO. Offload costs 11 bytes
