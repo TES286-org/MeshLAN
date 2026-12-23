@@ -56,7 +56,10 @@ fail() {
     for iface in "$IF_A" "$IF_B" "${IF_C:-}" "${IF_D:-}" "${IF_C2:-}" "${IF_D2:-}"; do
         [ -n "$iface" ] || continue
         ip link show "$iface" 2>&1 | sed 's/^/    /' >&2
+        ip -4 addr show dev "$iface" 2>&1 | sed 's/^/    /' >&2
         ip -6 addr show dev "$iface" 2>&1 | sed 's/^/    /' >&2
+        ip route show dev "$iface" 2>&1 | sed 's/^/    /' >&2
+        ip -6 route show dev "$iface" 2>&1 | sed 's/^/    /' >&2
         ip neigh show dev "$iface" 2>&1 | sed 's/^/    /' >&2
     done
     exit 1

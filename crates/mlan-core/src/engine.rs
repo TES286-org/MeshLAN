@@ -280,6 +280,11 @@ impl Engine {
             return;
         };
         let packet = session.seal_frame(eth.ethertype, eth.payload);
+        debug!(
+            dst = frame::format_mac(&eth.dst),
+            to = %to,
+            "data packet sealed for the underlay"
+        );
         self.actions.push(Action::SendPacket { to, bytes: packet });
     }
 
@@ -430,6 +435,10 @@ impl Engine {
             return false;
         };
         let frame = frame::reconstruct(ethertype, &payload, self.our_mac, peer_mac);
+        debug!(
+            src = frame::format_mac(&peer_mac),
+            "data packet delivered to the interface"
+        );
         self.actions.push(Action::WriteFrame { frame });
         true
     }
