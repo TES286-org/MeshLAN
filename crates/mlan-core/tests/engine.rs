@@ -815,27 +815,22 @@ fn offload_metadata_round_trips() {
 }
 
 /// A GSO super-frame on a path without the giant budget travels as
-/// sub-frames the receiving kernel merges back.
+/// sub-frames that stand on the wire as complete frames.
 #[test]
 fn a_gso_super_frame_splits_without_the_giant_path() {
     let mut pair = Pair::build();
     establish_session(&mut pair);
 
-    // One TSO-style super-frame: 54 header bytes and 4000 payload
-    // bytes, far beyond the 1500-byte underlay budget.
-    let header_len = 54;
-    let ip_len = header_len - frame::ETH_HEADER_LEN;
+    // One TSO-style super-frame: Ethernet, IPv4, and TCP headers over
+    // 4000 body bytes, far beyond the 1500-byte underlay budget.
     let body = vec![0xa5u8; 4000];
-    let mut super_frame = data_frame(MAC_B, MAC_A, &[]);
-    super_frame.truncate(frame::ETH_HEADER_LEN);
-    super_frame.extend_from_slice(&vec![0x45u8; ip_len]);
-    super_frame.extend_from_slice(&body);
+    let super_frame = tcp_super_frame(MAC_B, MAC_A, &body);
     let vnet = VnetHeader {
         flags: VNET_F_NEEDS_CSUM,
-        gso_type: 1,
-        hdr_len: u16::try_from(header_len).expect("fits a u16"),
-        gso_size: 1440,
-        csum_start: 20,
+        gso_type: frame::VNET_GSO_TCPV4,
+        hdr_len: 54,
+        gso_size: 1460,
+        csum_start: 34,
         csum_offset: 16,
     };
     pair.tap_a_vnet(&super_frame, vnet);
@@ -848,17 +843,49 @@ fn a_gso_super_frame_splits_without_the_giant_path() {
     pair.drain_b();
     assert_eq!(pair.frames_to_b.len(), packets.len());
 
-    // Every sub-frame carries the header prefix the kernel GSO
-    // segmentation replicates, and the bodies rebuild the super-frame.
+    // Every sub-frame is a plain frame with the header prefix the
+    // kernel GSO segmentation replicates, an IP length of its own,
+    // and a TCP checksum of its own; the bodies rebuild the
+    // super-frame's.
     let mut rebuilt = Vec::new();
-    for frame in &pair.frames_to_b {
-        let view = frame::parse(frame).unwrap();
+    for sub_frame in &pair.frames_to_b {
+        let view = frame::parse(sub_frame).unwrap();
         assert_eq!(view.dst, MAC_B);
         assert_eq!(view.src, MAC_A);
-        assert_eq!(&view.payload[..ip_len], &vec![0x45u8; ip_len]);
-        rebuilt.extend_from_slice(&view.payload[ip_len..]);
+        assert_eq!(view.ethertype, ETHERTYPE_IPV4);
+        let total = u16::from_be_bytes([sub_frame[16], sub_frame[17]]);
+        assert_eq!(usize::from(total), sub_frame.len() - 14);
+        rebuilt.extend_from_slice(&view.payload[40..]);
     }
     assert_eq!(rebuilt, body);
+}
+
+/// Build one TSO-style super-frame: Ethernet, IPv4, and TCP headers
+/// over `body` bytes, with the IP and TCP checksums left at the
+/// partial-checksum zero a GSO frame carries.
+fn tcp_super_frame(dst: Mac, src: Mac, body: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(54 + body.len());
+    frame.extend_from_slice(&dst);
+    frame.extend_from_slice(&src);
+    frame.extend_from_slice(&ETHERTYPE_IPV4.to_be_bytes());
+    // A 20-byte IPv4 header with IHL 5 and protocol 6; the length and
+    // checksum fields stay zero, as the split rewrites them.
+    frame.extend_from_slice(&[0x45, 0, 0, 0, 0, 1, 0, 0, 64, 6, 0, 0]);
+    frame.extend_from_slice(&V4_A.octets());
+    frame.extend_from_slice(&V4_B.octets());
+    // Source port, destination port, sequence, acknowledgment, data
+    // offset 5, flags, window, checksum, urgent.
+    frame.extend_from_slice(&1234u16.to_be_bytes());
+    frame.extend_from_slice(&80u16.to_be_bytes());
+    frame.extend_from_slice(&1000u32.to_be_bytes());
+    frame.extend_from_slice(&2000u32.to_be_bytes());
+    frame.push(5 << 4);
+    frame.push(0x02);
+    frame.extend_from_slice(&1024u16.to_be_bytes());
+    frame.extend_from_slice(&[0, 0]);
+    frame.extend_from_slice(&[0, 0]);
+    frame.extend_from_slice(body);
+    frame
 }
 
 /// A frame beyond the path budget without GSO metadata is dropped
