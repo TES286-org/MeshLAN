@@ -35,10 +35,22 @@ PORT_A=4770
 PORT_B=4771
 declare -a DAEMON_PIDS=()
 
+# The host may silence ICMP echo (net.ipv4.icmp_echo_ignore_all); the
+# IPv4 liveness probes of this test need the kernel to answer.
+RESTORE_ICMP_ECHO=
+if [ "$(cat /proc/sys/net/ipv4/icmp_echo_ignore_all 2>/dev/null)" = "1" ]; then
+    echo "scripts/e2e-tap.sh: ICMP echo was silenced; re-enabling it for the test" >&2
+    RESTORE_ICMP_ECHO=1
+    sysctl -q -w net.ipv4.icmp_echo_ignore_all=0
+fi
+
 cleanup() {
     for pid in "${DAEMON_PIDS[@]:-}"; do
         kill "$pid" 2>/dev/null || true
     done
+    if [ -n "$RESTORE_ICMP_ECHO" ]; then
+        sysctl -q -w net.ipv4.icmp_echo_ignore_all=1
+    fi
     rm -rf "$TMP"
 }
 trap cleanup EXIT
@@ -62,6 +74,9 @@ fail() {
         ip -6 route show dev "$iface" 2>&1 | sed 's/^/    /' >&2
         ip neigh show dev "$iface" 2>&1 | sed 's/^/    /' >&2
     done
+    cat /proc/sys/net/ipv4/icmp_echo_ignore_all 2>&1 | sed 's/^/icmp_echo_ignore_all: /' >&2
+    iptables -S INPUT 2>&1 | sed 's/^/    /' >&2
+    nft list ruleset 2>&1 | head -40 | sed 's/^/    /' >&2
     exit 1
 }
 
