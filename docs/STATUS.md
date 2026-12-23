@@ -21,6 +21,14 @@ plans.
   packet: one packet per peer with a session, rate-limited discovery
   toward the rest, and split-horizon drops for frames the local
   kernel reflects back.
+- Offload metadata in the data packets: a frame whose virtio net
+  header is nonzero travels in a marked form that carries the
+  header, so checksum and GSO metadata reach the receiving kernel.
+- Giant frames: a data packet larger than the underlay path budget
+  travels through the UDP-GSO path when the underlay merges segments,
+  and a GSO super-frame splits into budget-sized sub-frames when it
+  does not. A jumbo frame without GSO metadata on a path without the
+  merge is dropped, never fragmented.
 - Lazy session establishment with rate-limited discovery triggers.
 - Periodic re-handshake, crossed-initiation tie-break, duplicate
   initiation suppression.

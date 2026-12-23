@@ -17,7 +17,11 @@ pub const MSG_INITIATION: u8 = 0x01;
 pub const MSG_RESPONSE: u8 = 0x02;
 
 /// The protocol version of this implementation.
-pub const PROTOCOL_VERSION: u16 = 1;
+///
+/// Version 2 added the marker-prefixed data forms: the group form
+/// and the offload form. A handshake of one version refuses the
+/// other, so no session mixes them.
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// The address list of one side of a handshake.
 ///

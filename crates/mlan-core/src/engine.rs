@@ -28,6 +28,14 @@ pub const MAX_DECLARED_ADDRESSES: usize = 12;
 /// so kernel retries do not cause handshake storms.
 const DISCOVERY_LIMIT: Duration = Duration::from_secs(2);
 
+/// Bytes the sealed unicast packet of one frame with `vnet` offload
+/// metadata spends on the wire: the `EtherType`, the tag, and — for a
+/// frame with metadata — the marker and the virtio net header, beyond
+/// the frame's Ethernet header.
+fn unicast_packet_len(frame_len: usize, vnet: &frame::VnetHeader) -> usize {
+    frame_len + 4 + usize::from(!vnet.is_trivial()) * 13
+}
+
 /// Tokens the responder remembers, to suppress duplicate and replayed
 /// initiations.
 const TOKEN_CACHE_CAPACITY: usize = 512;
@@ -46,6 +54,9 @@ pub enum Action {
     WriteFrame {
         /// The reconstructed frame.
         frame: Vec<u8>,
+        /// The frame's offload metadata, for a TAP device in the
+        /// virtio-net-header mode.
+        vnet: crate::frame::VnetHeader,
     },
     /// Install or replace a permanent kernel neighbour entry.
     InstallNeighbor {
@@ -238,8 +249,17 @@ impl Engine {
         }
     }
 
-    /// Handle one Ethernet frame from the local TAP device.
-    pub fn on_tap_frame(&mut self, now: Instant, frame_bytes: &[u8]) {
+    /// Handle one Ethernet frame from the local TAP device, with the
+    /// offload metadata the platform layer read alongside it.
+    ///
+    /// A frame whose data packet fits the underlay path — or the giant
+    /// budget when the underlay merges datagrams — travels as one
+    /// packet. A GSO super-frame on a path without the giant budget
+    /// travels as the sub-frames the splitter builds, which the
+    /// receiving kernel merges back with its receive offload. A frame
+    /// beyond both budgets and without GSO metadata is dropped: it
+    /// would need IP fragmentation on the underlay.
+    pub fn on_tap_frame(&mut self, now: Instant, frame_bytes: &[u8], vnet: frame::VnetHeader) {
         let Some(eth) = frame::parse(frame_bytes) else {
             debug!("drop: short frame from the TAP device");
             return;
@@ -262,7 +282,7 @@ impl Engine {
             return;
         }
         if frame::is_group_address(&eth.dst) {
-            self.on_group_frame(now, &eth);
+            self.on_group_frame(now, &eth, vnet);
             return;
         }
         let Some(&idx) = self.mac_to_peer.get(&eth.dst) else {
@@ -285,24 +305,65 @@ impl Engine {
             trace!("drop: session without an endpoint");
             return;
         };
-        let Some(session) = self.peers[idx].session.as_mut() else {
-            return;
-        };
-        let packet = session.seal_frame(eth.ethertype, eth.payload);
-        if !self.fits_underlay_path(to, packet.len()) {
+        let packet_len = unicast_packet_len(frame_bytes.len(), &vnet);
+        if self.fits_wire(to, packet_len) {
+            let Some(session) = self.peers[idx].session.as_mut() else {
+                return;
+            };
+            let packet = session.seal_frame(eth.ethertype, eth.payload, Some(vnet));
             debug!(
-                len = packet.len(),
+                dst = frame::format_mac(&eth.dst),
                 to = %to,
-                "drop: data packet exceeds the underlay path budget"
+                "data packet sealed for the underlay"
+            );
+            self.actions.push(Action::SendPacket { to, bytes: packet });
+            return;
+        }
+        if !vnet.is_gso() {
+            debug!(
+                len = packet_len,
+                to = %to,
+                "drop: frame beyond the underlay budget without the giant path"
             );
             return;
         }
+        // The super-frame cannot travel whole: split it into
+        // sub-frames the path budget carries, each one a GSO segment.
+        let max_frame = self.gso_sub_frame_len(to);
+        let sub_frames = frame::split_gso_frame(frame_bytes, &vnet, max_frame);
+        if sub_frames.is_empty() {
+            debug!(to = %to, "drop: GSO frame too large for one sub-frame");
+            return;
+        }
+        let Some(session) = self.peers[idx].session.as_mut() else {
+            return;
+        };
         debug!(
             dst = frame::format_mac(&eth.dst),
             to = %to,
-            "data packet sealed for the underlay"
+            count = sub_frames.len(),
+            "GSO frame split for the underlay"
         );
-        self.actions.push(Action::SendPacket { to, bytes: packet });
+        for (sub_frame, sub_vnet) in sub_frames {
+            let Some(eth) = frame::parse(&sub_frame) else {
+                continue;
+            };
+            let packet = session.seal_frame(eth.ethertype, eth.payload, Some(sub_vnet));
+            self.actions.push(Action::SendPacket { to, bytes: packet });
+        }
+    }
+
+    /// The largest sub-frame one GSO split builds toward `to`: the
+    /// path budget minus the 17 bytes the marked packet adds over its
+    /// frame.
+    fn gso_sub_frame_len(&self, to: SocketAddr) -> usize {
+        let headers = match to.ip() {
+            IpAddr::V4(_) => 20 + 8,
+            IpAddr::V6(_) => 40 + 8,
+        };
+        usize::from(self.config.underlay.mtu)
+            .saturating_sub(headers)
+            .saturating_sub(17)
     }
 
     /// Handle a new MAC address on the local interface.
@@ -389,7 +450,7 @@ impl Engine {
         self.initiate(idx, now);
     }
 
-    fn on_group_frame(&mut self, now: Instant, eth: &EthFrameView<'_>) {
+    fn on_group_frame(&mut self, now: Instant, eth: &EthFrameView<'_>, vnet: frame::VnetHeader) {
         // Neighbour discovery stays local: the handshake-declared
         // facts replace ARP and NDP, so those requests are answered
         // from the cache instead of flooding the overlay. Everything
@@ -402,6 +463,7 @@ impl Engine {
                         info!(ip = %target, "answering ARP from the neighbour cache");
                         self.actions.push(Action::WriteFrame {
                             frame: arp::build_reply(&request, mac),
+                            vnet: frame::VnetHeader::ZERO,
                         });
                     } else {
                         debug!(ip = %target, "ARP for an unknown address; starting discovery");
@@ -417,6 +479,7 @@ impl Engine {
                         info!(ip = %target, "answering NDP from the neighbour cache");
                         self.actions.push(Action::WriteFrame {
                             frame: ndp::build_advertisement(&ns, mac),
+                            vnet: frame::VnetHeader::ZERO,
                         });
                     } else {
                         debug!(ip = %target, "NDP for an unknown address; starting discovery");
@@ -427,7 +490,7 @@ impl Engine {
             }
             _ => {}
         }
-        self.flood_group_frame(now, eth);
+        self.flood_group_frame(now, eth, vnet);
     }
 
     /// Carry one group frame to every peer the node holds a session
@@ -438,7 +501,7 @@ impl Engine {
     /// once their session and neighbour entry exist. A packet that
     /// would exceed the underlay path budget toward a peer is dropped
     /// instead of fragmented; see `docs/PROTOCOL.md`.
-    fn flood_group_frame(&mut self, now: Instant, eth: &EthFrameView<'_>) {
+    fn flood_group_frame(&mut self, now: Instant, eth: &EthFrameView<'_>, vnet: frame::VnetHeader) {
         let mut without_session = false;
         for idx in 0..self.peers.len() {
             let (packet, to) = {
@@ -446,17 +509,18 @@ impl Engine {
                     without_session = true;
                     continue;
                 };
-                let packet = session.seal_group_frame(eth.dst, eth.ethertype, eth.payload);
+                let packet =
+                    session.seal_group_frame(eth.dst, eth.ethertype, eth.payload, Some(vnet));
                 (packet, self.peers[idx].endpoint)
             };
             let Some(to) = to else {
                 continue;
             };
-            if !self.fits_underlay_path(to, packet.len()) {
+            if !self.fits_wire(to, packet.len()) {
                 debug!(
                     len = packet.len(),
                     to = %to,
-                    "drop: group packet exceeds the underlay path budget"
+                    "drop: group packet exceeds the underlay budget"
                 );
                 continue;
             }
@@ -476,17 +540,26 @@ impl Engine {
         }
     }
 
-    /// Whether a sealed packet fits one underlay datagram toward `to`.
+    /// Whether a sealed packet reaches `to` as one datagram.
     ///
-    /// The overlay never fragments on the underlay: a data packet
-    /// larger than the path budget is dropped so the misconfigured
-    /// MTU surfaces in the drop log instead of a fragmentation cliff.
-    fn fits_underlay_path(&self, to: SocketAddr, packet_len: usize) -> bool {
+    /// A packet within the underlay path budget always fits. A packet
+    /// beyond it fits only through the giant path: the underlay
+    /// socket segments it with UDP GSO and the path's receive offload
+    /// merges the segments back, which the daemon's start-up probe
+    /// verified for this node's underlay.
+    fn fits_wire(&self, to: SocketAddr, packet_len: usize) -> bool {
         let headers = match to.ip() {
             IpAddr::V4(_) => 20 + 8,
             IpAddr::V6(_) => 40 + 8,
         };
-        packet_len + headers <= usize::from(self.config.underlay.mtu)
+        if packet_len + headers <= usize::from(self.config.underlay.mtu) {
+            return true;
+        }
+        if !self.config.underlay.giant {
+            return false;
+        }
+        let giant_budget = usize::from(crate::MAX_IP_DATAGRAM).saturating_sub(headers);
+        packet_len <= giant_budget
     }
 
     /// Decrypt one data packet under the session of peer `idx` and
@@ -511,22 +584,28 @@ impl Engine {
             );
             return false;
         };
-        let (dst, ethertype, payload) = match decompressed {
-            frame::Decompressed::Unicast { ethertype, payload } => {
-                (self.our_mac, ethertype, payload)
-            }
+        let (dst, ethertype, payload, vnet) = match decompressed {
+            frame::Decompressed::Unicast {
+                ethertype,
+                payload,
+                vnet,
+            } => (self.our_mac, ethertype, payload, vnet),
             frame::Decompressed::Group {
                 dst,
                 ethertype,
                 payload,
-            } => (dst, ethertype, payload),
+                vnet,
+            } => (dst, ethertype, payload, vnet),
         };
         let frame = frame::reconstruct(ethertype, &payload, dst, peer_mac);
         debug!(
             src = frame::format_mac(&peer_mac),
             "data packet delivered to the interface"
         );
-        self.actions.push(Action::WriteFrame { frame });
+        self.actions.push(Action::WriteFrame {
+            frame,
+            vnet: vnet.unwrap_or_default(),
+        });
         true
     }
 

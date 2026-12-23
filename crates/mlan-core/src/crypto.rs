@@ -329,13 +329,29 @@ fn nonce_of(counter: u64) -> Nonce<U12> {
     Nonce::from(nonce)
 }
 
-/// Encrypt one data packet: the `EtherType` and payload in place, the
-/// tag appended. Returns the packet to put on the wire.
-pub(crate) fn seal_data(key: &TrafficKey, counter: u64, ethertype: u16, payload: &[u8]) -> Vec<u8> {
+/// Encrypt one data packet: the compressed form of the frame in
+/// place, the tag appended. Returns the packet to put on the wire.
+///
+/// `vnet` is the frame's offload metadata: present in the compressed
+/// form when it is non-trivial, absent when the frame carries none.
+pub(crate) fn seal_data(
+    key: &TrafficKey,
+    counter: u64,
+    ethertype: u16,
+    payload: &[u8],
+    vnet: Option<frame::VnetHeader>,
+) -> Vec<u8> {
     let cipher = Aes256Gcm::new_from_slice(&key.0).expect("traffic key length");
-    let mut buffer = Vec::with_capacity(2 + payload.len() + sizes::AES_TAG);
-    buffer.extend_from_slice(&ethertype.to_be_bytes());
-    buffer.extend_from_slice(payload);
+    let compressed = match vnet.filter(|header| !header.is_trivial()) {
+        None => {
+            let mut out = Vec::with_capacity(2 + payload.len());
+            out.extend_from_slice(&ethertype.to_be_bytes());
+            out.extend_from_slice(payload);
+            out
+        }
+        Some(header) => frame::compress_vnet(ethertype, payload, header),
+    };
+    let mut buffer = compressed;
     cipher
         .encrypt_in_place(&nonce_of(counter), b"", &mut buffer)
         .expect("aes-gcm encryption cannot fail with a valid key and nonce");
@@ -350,10 +366,10 @@ pub(crate) fn seal_group_data(
     dst: Mac,
     ethertype: u16,
     payload: &[u8],
+    vnet: Option<frame::VnetHeader>,
 ) -> Vec<u8> {
     let cipher = Aes256Gcm::new_from_slice(&key.0).expect("traffic key length");
-    let mut buffer = Vec::with_capacity(1 + 6 + 2 + payload.len() + sizes::AES_TAG);
-    buffer.extend_from_slice(&frame::compress_group(dst, ethertype, payload));
+    let mut buffer = frame::compress_group(dst, ethertype, payload, vnet);
     cipher
         .encrypt_in_place(&nonce_of(counter), b"", &mut buffer)
         .expect("aes-gcm encryption cannot fail with a valid key and nonce");

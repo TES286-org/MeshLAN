@@ -22,8 +22,9 @@ use crate::transport::{ReceiveBatch, SocketSet};
 enum Event {
     /// One datagram from the underlay.
     Udp(SocketAddr, Vec<u8>),
-    /// One Ethernet frame from the local kernel.
-    Tap(Vec<u8>),
+    /// One Ethernet frame from the local kernel, with the offload
+    /// metadata the platform layer read alongside it.
+    Tap(Vec<u8>, mlan_core::frame::VnetHeader),
     /// The interface MAC changed under the daemon.
     Mac(Mac),
     /// The clock tick.
@@ -157,8 +158,8 @@ pub async fn drive(
     let mut frames = io.frames;
     let tap_events = events_tx.clone();
     tokio::spawn(async move {
-        while let Some(frame) = frames.recv().await {
-            if tap_events.send(Event::Tap(frame)).await.is_err() {
+        while let Some((frame, vnet)) = frames.recv().await {
+            if tap_events.send(Event::Tap(frame, vnet)).await.is_err() {
                 break;
             }
         }
@@ -198,7 +199,7 @@ pub async fn drive(
         let now = Instant::now();
         match event {
             Event::Udp(from, bytes) => engine.on_udp_packet(now, from, &bytes),
-            Event::Tap(frame) => engine.on_tap_frame(now, &frame),
+            Event::Tap(frame, vnet) => engine.on_tap_frame(now, &frame, vnet),
             Event::Mac(mac) => engine.on_mac_change(now, mac),
             Event::Tick(tick) => engine.on_tick(tick),
         }
@@ -206,8 +207,8 @@ pub async fn drive(
         for action in engine.take_actions() {
             match action {
                 mlan_core::Action::SendPacket { to, bytes } => packets.push((to, bytes)),
-                mlan_core::Action::WriteFrame { frame } => {
-                    platform::write_frame(&writer, frame).await;
+                mlan_core::Action::WriteFrame { frame, vnet } => {
+                    platform::write_frame(&writer, frame, vnet).await;
                 }
                 mlan_core::Action::InstallNeighbor { ip, mac } => {
                     platform::install_neighbor(&neighbors, NeighborCommand { ip, mac }).await;

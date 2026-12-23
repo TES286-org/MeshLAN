@@ -20,10 +20,12 @@ pub struct InterfaceIo {
     pub name: String,
     /// The device's MAC address.
     pub mac: Mac,
-    /// Frames the local kernel sends onto the overlay.
-    pub frames: mpsc::Receiver<Vec<u8>>,
-    /// Frames to write back onto the device.
-    pub writer: mpsc::Sender<Vec<u8>>,
+    /// Frames the local kernel sends onto the overlay, with the
+    /// offload metadata the device handed over alongside each.
+    pub frames: mpsc::Receiver<(Vec<u8>, mlan_core::frame::VnetHeader)>,
+    /// Frames to write back onto the device, with the offload metadata
+    /// each carries.
+    pub writer: mpsc::Sender<(Vec<u8>, mlan_core::frame::VnetHeader)>,
     /// Permanent neighbour entries to install on the device.
     pub neighbors: mpsc::Sender<NeighborCommand>,
     /// New MAC addresses the platform layer reports for the device.
@@ -62,10 +64,12 @@ mod linux;
 /// kernel with.
 #[derive(Debug)]
 pub struct MockKernel {
-    /// Feed frames as if the local kernel emitted them.
-    pub frames_tx: mpsc::Sender<Vec<u8>>,
-    /// Collect the frames the daemon writes onto the device.
-    pub written: mpsc::Receiver<Vec<u8>>,
+    /// Feed frames as if the local kernel emitted them, with their
+    /// offload metadata.
+    pub frames_tx: mpsc::Sender<(Vec<u8>, mlan_core::frame::VnetHeader)>,
+    /// Collect the frames the daemon writes onto the device, with
+    /// their offload metadata.
+    pub written: mpsc::Receiver<(Vec<u8>, mlan_core::frame::VnetHeader)>,
     /// Collect the neighbour entries the daemon installs.
     pub neighbors_rx: mpsc::Receiver<NeighborCommand>,
     /// Feed MAC changes as if the device's address changed.
@@ -127,10 +131,18 @@ pub async fn open_interface(
     )
 }
 
-/// Send one frame to the interface writer with a bound wait.
-pub async fn write_frame(writer: &mpsc::Sender<Vec<u8>>, frame: Vec<u8>) {
+/// Send one frame, with its offload metadata, to the interface writer
+/// with a bound wait.
+pub async fn write_frame(
+    writer: &mpsc::Sender<(Vec<u8>, mlan_core::frame::VnetHeader)>,
+    frame: Vec<u8>,
+    vnet: mlan_core::frame::VnetHeader,
+) {
     use tokio::time::timeout;
-    if timeout(SEND_TIMEOUT, writer.send(frame)).await.is_err() {
+    if timeout(SEND_TIMEOUT, writer.send((frame, vnet)))
+        .await
+        .is_err()
+    {
         tracing::debug!("drop: the interface writer fell behind");
     }
 }

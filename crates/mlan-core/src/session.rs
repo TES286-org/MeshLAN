@@ -7,7 +7,7 @@
 use std::time::Instant;
 
 use crate::crypto::{self, SessionKeys, TrafficKey};
-use crate::frame::Decompressed;
+use crate::frame::{self, Decompressed};
 use crate::Mac;
 
 /// How many counters past the expected one the receiver accepts, to
@@ -82,13 +82,21 @@ impl Session {
         }
     }
 
-    /// Encrypt one unicast frame into a data packet.
-    pub fn seal_frame(&mut self, ethertype: u16, payload: &[u8]) -> Vec<u8> {
+    /// Encrypt one unicast frame into a data packet. `vnet` is the
+    /// frame's offload metadata; the packet stays markerless when it
+    /// is trivial.
+    pub fn seal_frame(
+        &mut self,
+        ethertype: u16,
+        payload: &[u8],
+        vnet: Option<frame::VnetHeader>,
+    ) -> Vec<u8> {
         let packet = crypto::seal_data(
             self.role.send_key(&self.keys),
             self.send_counter,
             ethertype,
             payload,
+            vnet,
         );
         self.send_counter += 1;
         packet
@@ -97,13 +105,20 @@ impl Session {
     /// Encrypt one group frame into a data packet. The destination
     /// travels inside the encrypted plaintext in the group form; see
     /// `docs/PROTOCOL.md`.
-    pub fn seal_group_frame(&mut self, dst: Mac, ethertype: u16, payload: &[u8]) -> Vec<u8> {
+    pub fn seal_group_frame(
+        &mut self,
+        dst: Mac,
+        ethertype: u16,
+        payload: &[u8],
+        vnet: Option<frame::VnetHeader>,
+    ) -> Vec<u8> {
         let packet = crypto::seal_group_data(
             self.role.send_key(&self.keys),
             self.send_counter,
             dst,
             ethertype,
             payload,
+            vnet,
         );
         self.send_counter += 1;
         packet
@@ -182,11 +197,11 @@ mod tests {
     }
 
     fn sealed(key: &TrafficKey, counter: u64) -> Vec<u8> {
-        crypto::seal_data(key, counter, 0x0800, &[1, 2, 3, 4])
+        crypto::seal_data(key, counter, 0x0800, &[1, 2, 3, 4], None)
     }
 
     fn sealed_group(key: &TrafficKey, counter: u64, dst: Mac) -> Vec<u8> {
-        crypto::seal_group_data(key, counter, dst, 0x0800, &[1, 2, 3, 4])
+        crypto::seal_group_data(key, counter, dst, 0x0800, &[1, 2, 3, 4], None)
     }
 
     #[test]
@@ -199,11 +214,44 @@ mod tests {
                 opened,
                 Decompressed::Unicast {
                     ethertype: 0x0800,
-                    payload: vec![1, 2, 3, 4]
+                    payload: vec![1, 2, 3, 4],
+                    vnet: None
                 }
             );
         }
         assert_eq!(window.highest, Some(7));
+    }
+
+    #[test]
+    fn offload_metadata_round_trips_through_the_window() {
+        let traffic_key = TrafficKey([0x42u8; 32]);
+        let vnet = frame::VnetHeader {
+            flags: 1,
+            gso_type: 1,
+            hdr_len: 54,
+            gso_size: 1440,
+            csum_start: 20,
+            csum_offset: 16,
+        };
+        let mut session = Session::new(
+            SessionKeys {
+                initiate: traffic_key.clone(),
+                respond: traffic_key,
+            },
+            Role::Initiator,
+            [0u8; crate::sizes::TOKEN],
+            Instant::now(),
+        );
+        let packet = session.seal_frame(0x0800, &[7; 100], Some(vnet));
+        let opened = session.open_packet(&packet).expect("the packet opens");
+        assert_eq!(
+            opened,
+            Decompressed::Unicast {
+                ethertype: 0x0800,
+                payload: vec![7; 100],
+                vnet: Some(vnet)
+            }
+        );
     }
 
     #[test]
@@ -219,7 +267,8 @@ mod tests {
             Decompressed::Group {
                 dst,
                 ethertype: 0x0800,
-                payload: vec![1, 2, 3, 4]
+                payload: vec![1, 2, 3, 4],
+                vnet: None
             }
         );
     }

@@ -71,7 +71,7 @@ it are dropped.
  0                   1                   2                   3
  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
 +---------------+-----------------------------------------------+
-| type = 0x01   |              version = 1                     |
+| type = 0x01   |              version = 2                     |
 +---------------+-----------------------------------------------+
 |                                                               |
 |                 token (32 bytes, random)                      |
@@ -119,7 +119,7 @@ sender then accepts traffic but declares no neighbour facts.
  0                   1                   2                   3
  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
 +---------------+-----------------------------------------------+
-| type = 0x02   |              version = 1                      |
+| type = 0x02   |              version = 2                      |
 +---------------+-----------------------------------------------+
 |                 token (32 bytes, echoed from the initiation) |
 |                                                               |
@@ -217,21 +217,42 @@ peer declared no MAC; such a frame is dropped. The compression saves
 12 bytes per frame against a plain Ethernet-in-Ethernet tunnel, which
 pays for the 16 bytes of AES-GCM tag in most comparisons.
 
-The unicast form is `EtherType || payload`. A group frame — one whose
-destination MAC is broadcast or multicast — uses a second form,
-because the destination is the one field the receiver cannot
-reconstruct: the plaintext begins with a marker byte, then the
-destination MAC, then the `EtherType` and payload:
+The unicast form without offload metadata is `EtherType || payload`.
+Every other form begins with a marker byte that carries one bit per
+appended field — the group bit adds the destination MAC, the offload
+bit adds the virtio net header — followed by the fields its bits
+name, the `EtherType`, and the payload:
 
 ```text
-plaintext = marker || dst (6 bytes) || ether_type || payload
+group form   = 0x01 || dst (6) || ether_type || payload
+offload form = 0x02 || vnet (12) || ether_type || payload
+both         = 0x03 || dst (6) || vnet (12) || ether_type || payload
 ```
 
-The marker is `0x01`. The first byte of the unicast form is the
-`EtherType`'s high byte, which is at least `0x06` for every real
-EtherType, so the two forms are distinguishable by their first byte
-and a marked packet can never be mistaken for an unicast one. The
-group form spends 7 bytes more than the unicast form.
+The first byte of the unmarked form is the `EtherType`'s high byte,
+which is at least `0x06` for every real EtherType, so a marked packet
+is distinguishable by its first byte and can never be mistaken for an
+unmarked one. A marker with bits beyond the two defined is rejected.
+
+The group form carries the destination because the receiver cannot
+reconstruct it; it spends 7 bytes more than the unmarked form. The
+offload form carries the virtio net header — the 12-byte struct of
+`include/uapi/linux/virtio_net.h`, in the little-endian layout the
+`TUNSETVNETLE` convention defines — because the frame's checksum and
+GSO metadata must reach the receiving kernel or it would treat a
+partial checksum as a final one and drop the frame. The offload form
+spends 13 bytes more than the unmarked form.
+
+### Offload metadata
+
+A node whose interface runs with offloads — `interface.offload` in
+the configuration — reads a virtio net header alongside every frame
+from its TAP device. A frame whose header is all zero travels in the
+unmarked form; a header with the `NEEDS_CSUM` flag, or a nonzero GSO
+type, travels in the offload form so the receiving kernel can finish
+the checksum and merge the segments. The receiving side writes the
+frame with the same header; a node without the virtio mode cannot,
+so the offload setting must match across a network.
 
 ### Group frames
 
@@ -240,7 +261,9 @@ the overlay in the group form:
 
 - A node sends one group frame to every peer it holds a session with,
   sealed under that session's send key, so each destination costs one
-  packet and one counter step.
+  packet and one counter step. The group form carries the destination
+  MAC; a group frame with offload metadata carries the virtio net
+  header too.
 - Peers without a session cost one rate-limited discovery trigger and
   no packet; the same kind of frame reaches them once their session
   and neighbour entry exist. Upper-layer retransmissions — a DHCP
@@ -292,6 +315,31 @@ frame, and therefore a new counter, so the backward window only has to
 cover true packet duplication on the underlay. The counter window
 accepts replayed packets by design: anti-replay is the job of upper
 layers, which carry their own sequence numbers and checksums.
+
+## Giant frames
+
+A data packet larger than the underlay path budget travels only
+through the giant path. The underlay socket sends it with UDP GSO
+(`UDP_SEGMENT`), which the kernel splits into path-sized datagrams;
+the underlay path's receive offload (`UDP_GRO`) merges the segments
+back before the receiver's socket sees one datagram, so one decrypt
+covers the whole frame. The daemon probes the underlay for the merge
+at start-up and records the result in the configuration the engine
+sees; a network whose nodes disagree about the giant capability
+drops its oversized frames on the nodes without it. The overlay MTU a
+giant network may set is bounded by the largest IP datagram minus the
+offload header budget: 65490 for an IPv4 underlay, 65470 for IPv6.
+
+A GSO super-frame on a node without the giant path travels split: the
+engine cuts the super-frame into sub-frames the path budget carries,
+each with the header prefix GSO segmentation replicates and the GSO
+metadata of its own payload length, and seals each as its own packet.
+The receiving kernel writes each sub-frame as one GSO segment and its
+receive offload merges them back into the super-frame. A frame beyond
+the path budget without GSO metadata — a jumbo datagram of a
+non-TCP flow on a path without the merge — is dropped: carrying it
+would need IP fragmentation on the underlay, which hides a
+misconfigured MTU behind a performance cliff.
 
 ## Roaming
 

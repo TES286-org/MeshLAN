@@ -67,6 +67,30 @@ pub fn underlay_header_budget(addr: IpAddr) -> u16 {
     }
 }
 
+/// The largest one IP datagram of the underlay can be: the `Total
+/// Length` field is 16 bits.
+pub const MAX_IP_DATAGRAM: u16 = 65535;
+
+/// The header budget of one underlay address for the offload form: the
+/// IP header its family spends, UDP, the `EtherType`, the AES-GCM tag,
+/// and the 13 bytes a frame with offload metadata adds to the
+/// compressed form: the marker and the virtio net header.
+pub const OFFLOAD_OVERLAY_HEADER_BUDGET_V4: u16 = OVERLAY_HEADER_BUDGET_V4 + 13;
+
+/// The IPv6 form of the offload header budget.
+pub const OFFLOAD_OVERLAY_HEADER_BUDGET_V6: u16 = OVERLAY_HEADER_BUDGET_V6 + 13;
+
+/// The largest overlay MTU the giant path serves toward one underlay
+/// family: the largest IP datagram minus the offload header budget,
+/// which bounds the frame a marked unicast packet of the giant size
+/// reconstructs.
+pub fn giant_frame_budget(addr: IpAddr) -> u16 {
+    match addr {
+        IpAddr::V4(_) => MAX_IP_DATAGRAM - OFFLOAD_OVERLAY_HEADER_BUDGET_V4,
+        IpAddr::V6(_) => MAX_IP_DATAGRAM - OFFLOAD_OVERLAY_HEADER_BUDGET_V6,
+    }
+}
+
 /// Sizes of the fixed parts of the wire protocol, in bytes.
 pub mod sizes {
     /// Ed25519 public key (RFC 8032).

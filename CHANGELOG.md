@@ -43,6 +43,19 @@ versioning.
   frame per readiness and the TAP writer drains the queued frames per
   writability. The other platforms keep one call per datagram behind
   the same interface.
+- Offload metadata in data packets: a frame with a nonzero virtio net
+  header travels in a marker-prefixed form that carries the 12-byte
+  header, so a partial checksum or a GSO marking survives the
+  crossing; the unmarked form stays `EtherType` plus payload. The
+  protocol version rises to 2, so a handshake of one version refuses
+  the other rather than mixing forms.
+- Giant frames: a data packet beyond the underlay path budget travels
+  through the UDP-GSO path when the underlay merges segments — the
+  daemon probes the merge at start-up — and a GSO super-frame on a
+  path without the merge travels as budget-sized sub-frames the
+  receiving kernel merges back with its receive offload. A jumbo
+  frame without GSO metadata on such a path is dropped instead of
+  fragmented.
 
 ### Fixed
 

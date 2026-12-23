@@ -18,6 +18,7 @@ use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc;
 use tracing::debug;
 
+use mlan_core::frame::VnetHeader;
 use mlan_core::{frame, IpNet, Mac};
 
 use super::capacity;
@@ -185,8 +186,10 @@ fn spawn_tap_tasks(
     ifindex: u32,
     handle: rtnetlink::Handle,
 ) -> anyhow::Result<InterfaceIo> {
-    let (frames_tx, frames) = mpsc::channel::<Vec<u8>>(capacity::FRAMES);
-    let (writer, mut writer_rx) = mpsc::channel::<Vec<u8>>(capacity::WRITER);
+    let (frames_tx, frames) =
+        mpsc::channel::<(Vec<u8>, mlan_core::frame::VnetHeader)>(capacity::FRAMES);
+    let (writer, mut writer_rx) =
+        mpsc::channel::<(Vec<u8>, mlan_core::frame::VnetHeader)>(capacity::WRITER);
     let (neighbors, mut neighbors_rx) = mpsc::channel::<NeighborCommand>(capacity::NEIGHBORS);
     let (mac_tx, mac_changes) = mpsc::channel::<Mac>(capacity::MAC_CHANGES);
 
@@ -227,7 +230,11 @@ fn spawn_tap_tasks(
                     });
                 match read {
                     Ok(Ok(count)) if count > 0 => {
-                        if frames_tx.send(buffer[..count].to_vec()).await.is_err() {
+                        // The plain device hands frames over with no
+                        // offload metadata; the virtio mode the
+                        // platform layer gains parses the header here.
+                        let frame = (buffer[..count].to_vec(), VnetHeader::ZERO);
+                        if frames_tx.send(frame).await.is_err() {
                             return;
                         }
                         drained += 1;
@@ -260,15 +267,15 @@ fn spawn_tap_tasks(
         // Drain the channel: every frame already queued crosses in
         // one pass, and the writer re-awaits writability only when the
         // device actually refuses.
-        while let Some(frame) = writer_rx.recv().await {
-            let mut queue = VecDeque::from([frame]);
+        while let Some((frame, vnet)) = writer_rx.recv().await {
+            let mut queue = VecDeque::from([(frame, vnet)]);
             while queue.len() < TAP_WRITE_BUDGET {
                 match writer_rx.try_recv() {
                     Ok(frame) => queue.push_back(frame),
                     Err(_) => break,
                 }
             }
-            for frame in queue {
+            for (frame, vnet) in queue {
                 'frame: loop {
                     let mut guard = match async_writer.writable().await {
                         Ok(guard) => guard,
@@ -277,6 +284,10 @@ fn spawn_tap_tasks(
                             return;
                         }
                     };
+                    // The offload metadata rides with the frame until
+                    // the virtio mode lands; the plain device writes
+                    // the frame as-is.
+                    let _ = vnet;
                     let written =
                         guard
                             .try_io(|inner| inner.get_ref().write(&frame))
