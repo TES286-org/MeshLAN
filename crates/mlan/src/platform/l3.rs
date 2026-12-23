@@ -1,0 +1,312 @@
+//! Layer-3 interface adaptation, shared by the platforms whose tunnel
+//! device carries IP packets rather than Ethernet frames.
+//!
+//! The engine speaks Ethernet frames. A layer-3 device — the macOS
+//! `utun`, the Windows Wintun adapter — hands IP packets over, so the
+//! platform synthesizes the Ethernet header on the way in and strips
+//! it on the way out. The destination MAC of a unicast packet comes
+//! from the neighbour facts the engine installed: the
+//! [`Action::InstallNeighbor`] commands reach the platform, which
+//! keeps them in the shared index this module provides. A destination
+//! the index does not know travels with the zero MAC, which no peer
+//! owns, so the engine drops the frame and starts discovery — the
+//! documented lazy-establishment behaviour. See
+//! `docs/ARCHITECTURE.md`.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::{Arc, Mutex};
+
+use mlan_core::frame::{self, EthFrameView};
+use mlan_core::{IpNet, Mac};
+
+/// The neighbour facts of a layer-3 platform: the overlay address of
+/// every peer, mapped to the MAC the peer declared.
+///
+/// The engine's neighbour commands keep the map current; the reader
+/// consults it once per packet. A plain mutex serves both: the reader
+/// holds it for one lookup, and handshakes change it rarely.
+#[derive(Debug, Default)]
+pub struct NeighborIndex {
+    ips: Mutex<HashMap<IpAddr, Mac>>,
+}
+
+impl NeighborIndex {
+    /// An empty index.
+    pub fn new() -> Arc<NeighborIndex> {
+        Arc::new(NeighborIndex::default())
+    }
+
+    /// Record or replace one neighbour fact.
+    pub fn insert(&self, ip: IpAddr, mac: Mac) {
+        self.ips
+            .lock()
+            .expect("the neighbour index")
+            .insert(ip, mac);
+    }
+
+    /// The MAC a destination address resolves to, when the engine
+    /// declared one.
+    fn mac_of(&self, ip: IpAddr) -> Option<Mac> {
+        self.ips
+            .lock()
+            .expect("the neighbour index")
+            .get(&ip)
+            .copied()
+    }
+}
+
+/// Synthesize one Ethernet frame for an IP packet the kernel handed
+/// the device over.
+///
+/// The destination MAC of a unicast packet is the declared MAC of the
+/// peer that owns the destination address; a destination the engine
+/// declared nothing for takes the zero MAC, which the engine routes
+/// nowhere and answers with discovery. A multicast or broadcast
+/// destination takes the group MAC the address maps to, so the engine
+/// carries the packet in its group form. The source MAC is the local
+/// one the platform declared in its handshakes.
+pub fn synthesize_frame(
+    index: &NeighborIndex,
+    packet: &[u8],
+    our_mac: Mac,
+) -> Option<(Vec<u8>, frame::VnetHeader)> {
+    let destination = destination_mac(index, packet)?;
+    let ethertype = match packet.first()? >> 4 {
+        4 => frame::ETHERTYPE_IPV4,
+        _ => frame::ETHERTYPE_IPV6,
+    };
+    let frame = frame::build(destination, our_mac, ethertype, packet);
+    Some((frame, frame::VnetHeader::ZERO))
+}
+
+/// The destination MAC of one IP packet.
+fn destination_mac(index: &NeighborIndex, packet: &[u8]) -> Option<Mac> {
+    let version = packet.first()? >> 4;
+    if version == 4 {
+        let octets: [u8; 4] = packet.get(16..20)?.try_into().expect("four octets");
+        let address = Ipv4Addr::from(octets);
+        if address.is_broadcast() {
+            return Some(mlan_core::BROADCAST_MAC);
+        }
+        if address.is_multicast() {
+            return Some(ipv4_multicast_mac(address));
+        }
+    } else {
+        let octets: [u8; 16] = packet.get(24..40)?.try_into().expect("sixteen octets");
+        let address = Ipv6Addr::from(octets);
+        if address.is_multicast() {
+            return Some(ipv6_multicast_mac(address));
+        }
+    }
+    let address = ip_address(packet)?;
+    index.mac_of(address).or(Some([0, 0, 0, 0, 0, 0]))
+}
+
+/// The destination address of one IP packet.
+fn ip_address(packet: &[u8]) -> Option<IpAddr> {
+    if packet.first()? >> 4 == 4 {
+        let octets: [u8; 4] = packet.get(16..20)?.try_into().expect("four octets");
+        Some(IpAddr::V4(Ipv4Addr::from(octets)))
+    } else {
+        let octets: [u8; 16] = packet.get(24..40)?.try_into().expect("sixteen octets");
+        Some(IpAddr::V6(Ipv6Addr::from(octets)))
+    }
+}
+
+/// The multicast MAC of an IPv4 multicast address: `RFC 1112` section
+/// 6.4 — `01:00:5e` and the low 23 bits of the address.
+fn ipv4_multicast_mac(address: Ipv4Addr) -> Mac {
+    let octets = address.octets();
+    [0x01, 0x00, 0x5e, octets[1] & 0x7f, octets[2], octets[3]]
+}
+
+/// The multicast MAC of an IPv6 multicast address: `RFC 2464` section
+/// 7 — `33:33` and the low 32 bits of the address.
+fn ipv6_multicast_mac(address: Ipv6Addr) -> Mac {
+    let octets = address.octets();
+    [0x33, 0x33, octets[12], octets[13], octets[14], octets[15]]
+}
+
+/// Strip the Ethernet header from a frame the engine reconstructed,
+/// for a write onto a layer-3 device. Returns the IP packet, or `None`
+/// for a frame that carries no IP packet: neighbour-discovery replies
+/// never leave a layer-3 device, because no request can arrive over
+/// one to trigger them.
+pub fn strip_frame(frame_bytes: &[u8]) -> Option<&[u8]> {
+    let view: EthFrameView<'_> = frame::parse(frame_bytes)?;
+    match view.ethertype {
+        frame::ETHERTYPE_IPV4 | frame::ETHERTYPE_IPV6 => Some(view.payload),
+        _ => None,
+    }
+}
+
+/// The MAC a layer-3 platform declares: the configured one, or a
+/// locally administered address derived from the interface name and
+/// the first declared overlay address, stable across restarts of an
+/// unchanged configuration.
+pub fn synthetic_mac(name: &str, addresses: &[IpNet]) -> Mac {
+    let mut seed: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in name.as_bytes().iter().chain(
+        addresses
+            .first()
+            .map(|net| net.addr)
+            .map(|addr| match addr {
+                IpAddr::V4(address) => address.octets().to_vec(),
+                IpAddr::V6(address) => address.octets().to_vec(),
+            })
+            .unwrap_or_default()
+            .iter(),
+    ) {
+        seed ^= u64::from(*byte);
+        seed = seed.wrapping_mul(0x1000_0000_01b3);
+    }
+    let bytes = seed.to_be_bytes();
+    [0x02, bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn index_with(ip: IpAddr, mac: Mac) -> Arc<NeighborIndex> {
+        let index = NeighborIndex::new();
+        index.insert(ip, mac);
+        index
+    }
+
+    fn v4_packet(dst: [u8; 4]) -> Vec<u8> {
+        let mut packet = vec![0x45, 0, 0, 40, 0, 0, 0, 0, 64, 6, 0, 0];
+        packet.extend_from_slice(&[192, 0, 2, 1]);
+        packet.extend_from_slice(&dst);
+        packet
+    }
+
+    fn v6_packet(dst: [u8; 16]) -> Vec<u8> {
+        let mut packet = vec![0x60u8, 0, 0, 0, 0, 20, 0, 6];
+        packet.extend_from_slice(&[0xfe; 16]);
+        packet.extend_from_slice(&dst);
+        packet
+    }
+
+    const OUR_MAC: Mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+    const PEER_MAC: Mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
+
+    #[test]
+    fn a_known_unicast_destination_takes_the_peers_mac() {
+        let index = index_with(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)), PEER_MAC);
+        let (frame, vnet) =
+            synthesize_frame(&index, &v4_packet([192, 0, 2, 2]), OUR_MAC).expect("synthesizes");
+        let view = frame::parse(&frame).expect("the frame parses");
+        assert_eq!(view.dst, PEER_MAC);
+        assert_eq!(view.src, OUR_MAC);
+        assert_eq!(view.ethertype, frame::ETHERTYPE_IPV4);
+        assert_eq!(vnet, frame::VnetHeader::ZERO);
+    }
+
+    #[test]
+    fn an_unknown_unicast_destination_takes_the_zero_mac() {
+        let index = NeighborIndex::new();
+        let (frame, _) =
+            synthesize_frame(&index, &v4_packet([198, 51, 100, 7]), OUR_MAC).expect("synthesizes");
+        assert_eq!(
+            frame::parse(&frame).expect("parses").dst,
+            [0, 0, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn an_ipv6_packet_takes_the_v6_ethertype() {
+        let index = index_with(
+            IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2)),
+            PEER_MAC,
+        );
+        let mut dst = [0u8; 16];
+        dst[0] = 0xfe;
+        dst[1] = 0x80;
+        dst[15] = 2;
+        let (frame, _) = synthesize_frame(&index, &v6_packet(dst), OUR_MAC).expect("synthesizes");
+        let view = frame::parse(&frame).expect("parses");
+        assert_eq!(view.ethertype, frame::ETHERTYPE_IPV6);
+        assert_eq!(view.dst, PEER_MAC);
+    }
+
+    #[test]
+    fn a_v4_broadcast_takes_the_broadcast_mac() {
+        let index = NeighborIndex::new();
+        let (frame, _) = synthesize_frame(&index, &v4_packet([255, 255, 255, 255]), OUR_MAC)
+            .expect("synthesizes");
+        assert!(frame::is_broadcast(
+            &frame::parse(&frame).expect("parses").dst
+        ));
+    }
+
+    #[test]
+    fn a_v4_multicast_takes_the_rfc_1112_mac() {
+        let index = NeighborIndex::new();
+        let (frame, _) =
+            synthesize_frame(&index, &v4_packet([224, 0, 0, 251]), OUR_MAC).expect("synthesizes");
+        assert_eq!(
+            frame::parse(&frame).expect("parses").dst,
+            [0x01, 0x00, 0x5e, 0x00, 0x00, 0xfb]
+        );
+    }
+
+    #[test]
+    fn a_v6_multicast_takes_the_rfc_2464_mac() {
+        let index = NeighborIndex::new();
+        // A solicited-node address, ff02::1:ff00:2.
+        let mut dst = [0u8; 16];
+        dst[0] = 0xff;
+        dst[1] = 0x02;
+        dst[11] = 0x01;
+        dst[12] = 0xff;
+        dst[15] = 0x02;
+        let (frame, _) = synthesize_frame(&index, &v6_packet(dst), OUR_MAC).expect("synthesizes");
+        assert_eq!(
+            frame::parse(&frame).expect("parses").dst,
+            [0x33, 0x33, 0xff, 0, 0, 0x02]
+        );
+    }
+
+    #[test]
+    fn a_short_packet_does_not_synthesize() {
+        let index = NeighborIndex::new();
+        assert!(synthesize_frame(&index, &[], OUR_MAC).is_none());
+        assert!(synthesize_frame(&index, &[0x45, 0], OUR_MAC).is_none());
+    }
+
+    #[test]
+    fn strip_returns_the_ip_packet_of_a_reconstructed_frame() {
+        let frame = frame::build(
+            OUR_MAC,
+            PEER_MAC,
+            frame::ETHERTYPE_IPV4,
+            &v4_packet([192, 0, 2, 2]),
+        );
+        assert_eq!(
+            strip_frame(&frame),
+            Some(v4_packet([192, 0, 2, 2]).as_slice())
+        );
+    }
+
+    #[test]
+    fn strip_rejects_a_non_ip_frame() {
+        let frame = frame::build(OUR_MAC, PEER_MAC, frame::ETHERTYPE_ARP, b"arp");
+        assert_eq!(strip_frame(&frame), None);
+        let frame = frame::build(OUR_MAC, PEER_MAC, 0x1234, b"other");
+        assert_eq!(strip_frame(&frame), None);
+    }
+
+    #[test]
+    fn the_synthetic_mac_is_stable_and_locally_administered() {
+        let addresses = vec![IpNet {
+            addr: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+            prefix: 24,
+        }];
+        let mac = synthetic_mac("mlan0", &addresses);
+        assert_eq!(mac, synthetic_mac("mlan0", &addresses));
+        assert_eq!(mac[0] & 0x03, 0x02);
+        assert_ne!(mac, synthetic_mac("mlan1", &addresses));
+    }
+}

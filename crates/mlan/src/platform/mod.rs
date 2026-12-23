@@ -59,6 +59,12 @@ const SEND_TIMEOUT: Duration = Duration::from_millis(100);
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "windows")]
+mod windows;
+
+pub mod l3;
 
 /// The other end of a mock interface: what a test plays the local
 /// kernel with.
@@ -121,9 +127,40 @@ pub async fn open_interface(
     crate::platform::linux::open(name, mac, mtu, offload, gso_cap, addresses).await
 }
 
-/// Open the overlay interface on platforms without a layer-2 device
-/// integration yet.
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub async fn open_interface(
+    name: &str,
+    mac: Option<Mac>,
+    mtu: u16,
+    offload: bool,
+    gso_cap: Option<u32>,
+    addresses: &[IpNet],
+) -> anyhow::Result<InterfaceIo> {
+    if offload {
+        anyhow::bail!("the layer-3 interface of this platform has no offloads");
+    }
+    crate::platform::macos::open(name, mac, mtu, offload, gso_cap, addresses).await
+}
+
+/// The Windows layer opens synchronously; the `async` signature keeps
+/// the daemon's start-up sequence uniform across the platforms.
+#[cfg(target_os = "windows")]
+#[allow(clippy::unused_async)]
+pub async fn open_interface(
+    name: &str,
+    mac: Option<Mac>,
+    mtu: u16,
+    offload: bool,
+    gso_cap: Option<u32>,
+    addresses: &[IpNet],
+) -> anyhow::Result<InterfaceIo> {
+    if offload {
+        anyhow::bail!("the layer-3 interface of this platform has no offloads");
+    }
+    crate::platform::windows::open(name, mac, mtu, offload, gso_cap, addresses)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 pub async fn open_interface(
     _name: &str,
     _mac: Option<Mac>,
@@ -133,7 +170,7 @@ pub async fn open_interface(
     _addresses: &[IpNet],
 ) -> anyhow::Result<InterfaceIo> {
     anyhow::bail!(
-        "this platform has no layer-2 interface support yet; \
+        "this platform has no interface support; \
          see docs/STATUS.md and docs/ROADMAP.md"
     )
 }

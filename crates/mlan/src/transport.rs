@@ -17,7 +17,6 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use socket2::{Domain, Protocol, Socket, Type};
-use tracing::debug;
 
 /// How many datagrams one send or receive batch carries at most.
 /// Linux caps one scatter-gather list at `UIO_MAXIOV`, and the
@@ -29,12 +28,14 @@ const SOCKET_BUFFER: usize = 4 * 1024 * 1024;
 
 /// How many times one send group retries after the output queue
 /// refuses it before the group is dropped.
+#[cfg(target_os = "linux")]
 const SEND_RETRIES: usize = 8;
 
 /// Whether an underlay send error is transient: the queue refused the
 /// group and a retry can carry it. `EAGAIN` covers a full send buffer
 /// and `ENOBUFS` a full output queue — the loopback path reports the
 /// second under saturation.
+#[cfg(target_os = "linux")]
 fn is_transient(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::WouldBlock || error.raw_os_error() == Some(libc::ENOBUFS)
 }
@@ -166,7 +167,9 @@ impl Default for ReceiveBatch {
 pub struct FamilySocket {
     io: SocketIo,
     /// The largest datagram payload this socket sends as one datagram
-    /// on the path; larger ones segment with UDP GSO.
+    /// on the path; larger ones segment with UDP GSO. The send path
+    /// of the platforms without the batched calls reads it not.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     wire_budget: usize,
     /// Whether the probe at bind time proved the path merges the
     /// segments of a UDP-GSO datagram back into one.
@@ -311,7 +314,7 @@ impl FamilySocket {
                                 }
                                 Err(error) => {
                                     if is_transient(&error) {
-                                        debug!(
+                                        tracing::debug!(
                                             %error,
                                             "drop: the underlay queue stayed full"
                                         );
