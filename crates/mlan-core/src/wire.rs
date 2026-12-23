@@ -35,7 +35,9 @@ impl AddressList {
     /// Encode the list: a count byte, then each address as a family
     /// byte plus its 4 or 16 bytes.
     pub fn encode(&self, out: &mut Vec<u8>) {
-        out.push(self.0.len() as u8);
+        out.push(
+            u8::try_from(self.0.len()).expect("an address list longer than 255 cannot be encoded"),
+        );
         for addr in &self.0 {
             match addr {
                 IpAddr::V4(v4) => {
@@ -389,6 +391,12 @@ impl<'a> Cursor<'a> {
     }
 }
 
+impl std::fmt::Debug for ResponseFields<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResponseFields").finish_non_exhaustive()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -452,11 +460,5 @@ mod tests {
         let one = initiation.transcript(&[1u8; sizes::ED_PUB]);
         let two = initiation.transcript(&[2u8; sizes::ED_PUB]);
         assert_ne!(one, two);
-    }
-}
-
-impl std::fmt::Debug for ResponseFields<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ResponseFields").finish_non_exhaustive()
     }
 }

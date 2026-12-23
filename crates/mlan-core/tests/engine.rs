@@ -18,8 +18,8 @@ use mlan_core::{
 
 const MAC_A: Mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x01];
 const MAC_B: Mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x02];
-const ADDR_A: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 4700);
-const ADDR_B: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 4701);
+const ADDR_A: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4700);
+const ADDR_B: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4701);
 const V4_A: Ipv4Addr = Ipv4Addr::new(192, 168, 77, 1);
 const V4_B: Ipv4Addr = Ipv4Addr::new(192, 168, 77, 2);
 const V6_A: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
@@ -197,7 +197,7 @@ fn lazy_establishment_and_frame_exchange() {
     // The frame that started the exchange was dropped: only the
     // handshake happened, and the kernel retransmission model says the
     // caller sends again.
-    assert!(pair.frames_to_b.is_empty());
+    assert_eq!(pair.frames_to_b.len(), 0, "no frame crossed yet");
 
     // Neighbour facts crossed in both directions.
     assert_eq!(
@@ -254,7 +254,7 @@ fn tampered_and_foreign_packets_are_dropped() {
     pair.b.on_udp_packet(pair.now, ADDR_A, &corrupted);
     pair.drain_b();
     assert!(pair.b.take_actions().is_empty());
-    assert!(pair.frames_to_b.is_empty());
+    assert_eq!(pair.frames_to_b.len(), 0, "no frame crossed yet");
 
     // The intact packet still delivers.
     pair.b.on_udp_packet(pair.now, ADDR_A, &packet);
@@ -335,7 +335,7 @@ fn roaming_updates_the_endpoint_only_via_a_handshake() {
     // B moves to a new underlay address and re-handshakes from it.
     // A initiated the session, so A rekeys at the period and B at
     // twice it; wait long enough for B's timer.
-    let new_b: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 5999);
+    let new_b: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5999);
     pair.now += Duration::from_secs(61);
     pair.a.on_tick(pair.now);
     pair.b.on_tick(pair.now);
@@ -386,9 +386,7 @@ fn a_replayed_initiation_is_suppressed() {
     let initiation = pair
         .outbound_a()
         .into_iter()
-        .filter(|(_, bytes)| bytes[0] == 0x01)
-        .map(|(_, bytes)| bytes)
-        .next()
+        .find_map(|(_, bytes)| (bytes[0] == 0x01).then_some(bytes))
         .expect("rekey initiation");
 
     // Deliver it, and let the handshake finish.
@@ -428,11 +426,10 @@ fn crossed_initiations_converge_on_the_lower_token() {
         .b
         .take_actions()
         .into_iter()
-        .filter_map(|action| match action {
+        .find_map(|action| match action {
             Action::SendPacket { bytes, .. } => Some(bytes),
             _ => None,
         })
-        .next()
         .expect("B initiates");
 
     // Cross them.
@@ -543,7 +540,7 @@ fn a_frame_for_an_unknown_mac_triggers_discovery() {
     let mut pair = Pair::build();
     pair.tap_a(&data_frame([0xaa, 0, 0, 0, 0, 1], MAC_A, b"who"));
     let packets = pair.outbound_a();
-    assert!(!packets.is_empty());
+    assert_eq!(packets.len(), 1);
 }
 
 #[test]
@@ -563,7 +560,7 @@ fn an_8023_frame_is_dropped() {
     assert!(pair.a.take_actions().is_empty());
 }
 
-/// Build an Ethernet frame carrying an ICMPv6 neighbour solicitation
+/// Build an Ethernet frame carrying an `ICMPv6` neighbour solicitation
 /// for `target`, sent from `sender`.
 fn solicitation_frame(sender: &Ipv6Addr, target: &Ipv6Addr) -> Vec<u8> {
     let mut body = Vec::new();
@@ -572,7 +569,11 @@ fn solicitation_frame(sender: &Ipv6Addr, target: &Ipv6Addr) -> Vec<u8> {
     body.extend_from_slice(&target.octets());
     let mut packet = Vec::new();
     packet.extend_from_slice(&0x6000_0000u32.to_be_bytes());
-    packet.extend_from_slice(&(body.len() as u16).to_be_bytes());
+    packet.extend_from_slice(
+        &u16::try_from(body.len())
+            .expect("the solicitation body fits a u16")
+            .to_be_bytes(),
+    );
     packet.push(58);
     packet.push(255);
     packet.extend_from_slice(&sender.octets());

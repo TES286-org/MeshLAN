@@ -197,11 +197,9 @@ impl Engine {
 
     /// The neighbour facts declared by the given peer.
     pub fn neighbor_of(&self, peer: &PeerId) -> Option<(Option<Mac>, Vec<IpAddr>)> {
-        self.peer(peer).map(|p| {
-            p.neighbor
-                .as_ref()
-                .map(|n| (n.mac, n.addresses.clone()))
-                .unwrap_or((None, Vec::new()))
+        self.peer(peer).map(|p| match &p.neighbor {
+            Some(facts) => (facts.mac, facts.addresses.clone()),
+            None => (None, Vec::new()),
         })
     }
 
@@ -481,11 +479,7 @@ impl Engine {
         }
         self.install_session(idx, keys, Role::Responder, initiation.token, now);
         self.peers[idx].endpoint = Some(from);
-        self.install_neighbor_facts(
-            idx,
-            initiation.mac,
-            initiation.addresses.addresses().to_vec(),
-        );
+        self.install_neighbor_facts(idx, initiation.mac, initiation.addresses.addresses());
         self.token_cache.insert(initiation.token);
         self.peers[idx].pending = None;
         info!(
@@ -559,7 +553,7 @@ impl Engine {
         }
         self.install_session(idx, keys, Role::Initiator, response.token, now);
         self.peers[idx].endpoint = Some(from);
-        self.install_neighbor_facts(idx, response.mac, response.addresses.addresses().to_vec());
+        self.install_neighbor_facts(idx, response.mac, response.addresses.addresses());
         self.token_cache.insert(response.token);
         self.peers[idx].pending = None;
         info!(
@@ -631,7 +625,7 @@ impl Engine {
         }
     }
 
-    fn install_neighbor_facts(&mut self, idx: usize, mac: Option<Mac>, addresses: Vec<IpAddr>) {
+    fn install_neighbor_facts(&mut self, idx: usize, mac: Option<Mac>, addresses: &[IpAddr]) {
         let old = self.peers[idx].neighbor.clone();
         let same = old
             .as_ref()
@@ -649,11 +643,11 @@ impl Engine {
         }
         self.peers[idx].neighbor = Some(NeighborFacts {
             mac,
-            addresses: addresses.clone(),
+            addresses: addresses.to_vec(),
         });
         if let Some(mac) = mac {
             self.mac_to_peer.insert(mac, idx);
-            for ip in &addresses {
+            for ip in addresses {
                 self.ip_to_mac.insert(*ip, mac);
                 self.actions.push(Action::InstallNeighbor { ip: *ip, mac });
             }

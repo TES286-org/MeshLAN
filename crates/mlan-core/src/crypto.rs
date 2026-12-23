@@ -328,7 +328,7 @@ fn nonce_of(counter: u64) -> Nonce<U12> {
     Nonce::clone_from_slice(&nonce)
 }
 
-/// Encrypt one data packet: the EtherType and payload in place, the
+/// Encrypt one data packet: the `EtherType` and payload in place, the
 /// tag appended. Returns the packet to put on the wire.
 pub(crate) fn seal_data(key: &TrafficKey, counter: u64, ethertype: u16, payload: &[u8]) -> Vec<u8> {
     let cipher = Aes256Gcm::new_from_slice(&key.0).expect("traffic key length");
@@ -342,17 +342,16 @@ pub(crate) fn seal_data(key: &TrafficKey, counter: u64, ethertype: u16, payload:
 }
 
 /// Decrypt one data packet under a candidate counter. Returns the
-/// EtherType and payload, or `None` when the tag rejects it.
+/// `EtherType` and payload, or `None` when the tag rejects it.
 pub(crate) fn open_data(key: &TrafficKey, counter: u64, packet: &[u8]) -> Option<(u16, Vec<u8>)> {
     if packet.len() < 2 + sizes::AES_TAG {
         return None;
     }
     let cipher = Aes256Gcm::new_from_slice(&key.0).expect("traffic key length");
     let mut buffer = packet.to_vec();
-    let plain = cipher
+    cipher
         .decrypt_in_place(&nonce_of(counter), b"", &mut buffer)
         .ok()?;
-    let _ = plain;
     if buffer.len() < 2 {
         return None;
     }

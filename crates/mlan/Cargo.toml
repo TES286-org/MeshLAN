@@ -17,9 +17,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
 hex = "0.4"
 bytes = "1"
+futures = "0.3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rtnetlink = "0.14"
+libc = "0.2"
 
 [lints]
 workspace = true

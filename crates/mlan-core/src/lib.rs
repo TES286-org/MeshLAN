@@ -1,6 +1,6 @@
-//! MeshLAN protocol library.
+//! `MeshLAN` protocol library.
 //!
-//! This crate implements the MeshLAN wire protocol: frame compression,
+//! This crate implements the `MeshLAN` wire protocol: frame compression,
 //! the handshake, the data protection, the neighbour cache, and the
 //! engine that ties them together. It is pure: sockets, files, and
 //! platform devices live in the `mlan` daemon crate.
@@ -46,6 +46,10 @@ pub type Token = [u8; 32];
 
 /// The broadcast MAC address.
 pub const BROADCAST_MAC: Mac = [0xff; 6];
+
+/// Bytes every data packet spends on headers: IPv4 20, UDP 8, the
+/// `EtherType` 2, and the AES-GCM tag 16. See `docs/PROTOCOL.md`.
+pub const OVERLAY_HEADER_BUDGET: u16 = 20 + 8 + 2 + 16;
 
 /// Sizes of the fixed parts of the wire protocol, in bytes.
 pub mod sizes {

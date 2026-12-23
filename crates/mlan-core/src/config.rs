@@ -54,11 +54,10 @@ pub struct UnderlayConfig {
 
 impl UnderlayConfig {
     /// The largest Ethernet payload one data packet carries, given the
-    /// header budget of the protocol: IP, UDP, EtherType, and the
+    /// header budget of the protocol: IP, UDP, `EtherType`, and the
     /// AES-GCM tag.
     pub fn overlay_mtu(&self) -> u16 {
-        let header_budget = (20 + 8 + 2 + crate::sizes::AES_TAG) as u16;
-        self.mtu.saturating_sub(header_budget)
+        self.mtu.saturating_sub(crate::OVERLAY_HEADER_BUDGET)
     }
 }
 

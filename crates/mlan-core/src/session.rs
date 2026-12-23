@@ -29,7 +29,7 @@ pub enum Role {
 
 impl Role {
     /// The key this node sends with under this role.
-    fn send_key<'a>(&self, keys: &'a SessionKeys) -> &'a TrafficKey {
+    fn send_key(self, keys: &SessionKeys) -> &TrafficKey {
         match self {
             Role::Initiator => &keys.initiate,
             Role::Responder => &keys.respond,
@@ -37,7 +37,7 @@ impl Role {
     }
 
     /// The key this node receives with under this role.
-    fn recv_key<'a>(&self, keys: &'a SessionKeys) -> &'a TrafficKey {
+    fn recv_key(self, keys: &SessionKeys) -> &TrafficKey {
         match self {
             Role::Initiator => &keys.respond,
             Role::Responder => &keys.initiate,
@@ -92,7 +92,7 @@ impl Session {
         packet
     }
 
-    /// Decrypt one data packet. Returns the EtherType and payload, or
+    /// Decrypt one data packet. Returns the `EtherType` and payload, or
     /// `None` when every candidate in the window fails the tag.
     pub fn open_packet(&mut self, packet: &[u8]) -> Option<(u16, Vec<u8>)> {
         let key = self.role.recv_key(&self.keys).clone();
@@ -133,8 +133,10 @@ impl RecvWindow {
         let candidates: Vec<u64> = match self.highest {
             None => (0..=RECV_WINDOW_FORWARD).collect(),
             Some(base) => {
-                let mut order =
-                    Vec::with_capacity((RECV_WINDOW_FORWARD + RECV_WINDOW_BACKWARD) as usize);
+                let mut order = Vec::with_capacity(
+                    usize::try_from(RECV_WINDOW_FORWARD + RECV_WINDOW_BACKWARD)
+                        .expect("the counter windows fit a usize"),
+                );
                 order.extend(base + 1..=base + RECV_WINDOW_FORWARD);
                 let backward_start = base.saturating_sub(RECV_WINDOW_BACKWARD - 1);
                 order.extend((backward_start..=base).rev());

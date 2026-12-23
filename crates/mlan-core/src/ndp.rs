@@ -1,6 +1,6 @@
 //! NDP parsing and proxy answers.
 //!
-//! The kernel emits a neighbour solicitation (RFC 4861, ICMPv6 type
+//! The kernel emits a neighbour solicitation (RFC 4861, `ICMPv6` type
 //! 135) onto the TAP device when it wants the MAC for an overlay
 //! address and has no neighbour entry. The engine answers with a
 //! neighbour advertisement (type 136) built from the neighbour cache;
@@ -15,13 +15,13 @@ use crate::Mac;
 /// Bytes in an IPv6 header.
 const IPV6_HEADER_LEN: usize = 40;
 
-/// ICMPv6 neighbour solicitation, RFC 4861 section 4.3.
+/// `ICMPv6` neighbour solicitation, RFC 4861 section 4.3.
 const ICMPV6_NS: u8 = 135;
 
-/// ICMPv6 neighbour advertisement, RFC 4861 section 4.4.
+/// `ICMPv6` neighbour advertisement, RFC 4861 section 4.4.
 const ICMPV6_NA: u8 = 136;
 
-/// ICMPv6 target link-layer address option, RFC 4861 section 4.6.2.
+/// `ICMPv6` target link-layer address option, RFC 4861 section 4.6.2.
 const ND_OPTION_TARGET_LL: u8 = 2;
 
 /// A neighbour solicitation parsed out of an Ethernet frame.
@@ -40,7 +40,7 @@ pub struct NeighbourSolicitation {
 /// Parse a neighbour solicitation out of an Ethernet frame.
 ///
 /// Returns `None` when the frame is not an IPv6 neighbour solicitation
-/// the local kernel emitted: wrong EtherType, wrong next header,
+/// the local kernel emitted: wrong `EtherType`, wrong next header,
 /// truncated, or sent from the unspecified address — that last case is
 /// duplicate address detection (RFC 4862), which answering would
 /// wrongly report as a duplicate.
@@ -75,7 +75,7 @@ pub fn parse_solicitation(eth: &EthFrameView<'_>) -> Option<NeighbourSolicitatio
 /// `owner_mac`.
 ///
 /// The advertisement carries the solicited and override flags and a
-/// correct ICMPv6 checksum. The frame is written back onto the local
+/// correct `ICMPv6` checksum. The frame is written back onto the local
 /// TAP device only.
 pub fn build_advertisement(ns: &NeighbourSolicitation, owner_mac: Mac) -> Vec<u8> {
     // ICMPv6 body: type, code, checksum, reserved flags, target, and
@@ -98,7 +98,11 @@ pub fn build_advertisement(ns: &NeighbourSolicitation, owner_mac: Mac) -> Vec<u8
     // 255, source the resolved address, destination the requester.
     let mut packet = Vec::with_capacity(IPV6_HEADER_LEN + body.len());
     packet.extend_from_slice(&0x6000_0000u32.to_be_bytes()); // version and flow.
-    packet.extend_from_slice(&(body.len() as u16).to_be_bytes());
+    packet.extend_from_slice(
+        &u16::try_from(body.len())
+            .expect("the advertisement body fits a u16")
+            .to_be_bytes(),
+    );
     packet.push(58);
     packet.push(255);
     packet.extend_from_slice(&ns.target.octets());
@@ -115,18 +119,18 @@ fn ipv6(bytes: &[u8]) -> Ipv6Addr {
     Ipv6Addr::from(octets)
 }
 
-/// The ICMPv6 checksum of RFC 4413: a 16-bit one's complement sum over
+/// The `ICMPv6` checksum of RFC 4413: a 16-bit one's complement sum over
 /// the pseudo-header and the body with its checksum field zeroed.
 fn icmpv6_checksum(src: &Ipv6Addr, dst: &Ipv6Addr, body: &[u8]) -> u16 {
     let mut sum: u32 = 0;
     for chunk in src.octets().chunks(2) {
-        sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+        sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
     }
     for chunk in dst.octets().chunks(2) {
-        sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+        sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
     }
     // Upper-layer packet length, zero pad, next header 58.
-    sum += (body.len() as u16) as u32;
+    sum += u32::try_from(body.len()).expect("the ICMPv6 body fits a u32");
     sum += 58;
     for (i, chunk) in body.chunks(2).enumerate() {
         let pair = match chunk.len() {
@@ -137,14 +141,14 @@ fn icmpv6_checksum(src: &Ipv6Addr, dst: &Ipv6Addr, body: &[u8]) -> u16 {
             // The checksum field itself contributes zero.
             0
         } else {
-            u16::from_be_bytes(pair) as u32
+            u32::from(u16::from_be_bytes(pair))
         };
         sum += value;
     }
     while sum >> 16 != 0 {
         sum = (sum & 0xffff) + (sum >> 16);
     }
-    !(sum as u16)
+    u16::try_from(sum).expect("the folded one's complement sum fits a u16") ^ 0xffff
 }
 
 #[cfg(test)]
@@ -166,7 +170,11 @@ mod tests {
 
         let mut packet = Vec::new();
         packet.extend_from_slice(&0x6000_0000u32.to_be_bytes());
-        packet.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        packet.extend_from_slice(
+            &u16::try_from(body.len())
+                .expect("the solicitation body fits a u16")
+                .to_be_bytes(),
+        );
         packet.push(58);
         packet.push(255);
         packet.extend_from_slice(&sender.octets());

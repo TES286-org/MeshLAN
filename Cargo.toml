@@ -14,6 +14,13 @@ missing_debug_implementations = "warn"
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
+# Three pedantic lints produce more noise than value here: the
+# must-use candidates are query helpers, and the Errors and Panics
+# sections duplicate what the types already say.
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+too_many_lines = "allow"
 
 [profile.release]
 lto = "thin"
