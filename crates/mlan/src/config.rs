@@ -30,7 +30,7 @@ pub struct FileConfig {
     /// Key material location.
     pub keys: KeysSection,
     /// Handshake timing.
-    #[serde(default)]
+    #[serde(default = "default_session")]
     pub session: SessionSection,
     /// The peer whitelist.
     #[serde(default)]
@@ -97,7 +97,7 @@ pub struct KeysSection {
 }
 
 /// `[session]`.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionSection {
     /// The periodic re-handshake interval, in seconds.
@@ -109,6 +109,18 @@ pub struct SessionSection {
     /// Retries before a pending handshake is dropped.
     #[serde(default = "default_retry_max")]
     pub retry_max: u32,
+}
+
+/// The defaults of a missing `[session]` section: the documented
+/// values, not the zeroed `Default` of the numeric fields — a zero
+/// re-handshake interval would replace every session on every timer
+/// tick.
+fn default_session() -> SessionSection {
+    SessionSection {
+        handshake_period_secs: default_handshake_period(),
+        retry_secs: default_retry_secs(),
+        retry_max: default_retry_max(),
+    }
 }
 
 fn default_handshake_period() -> u64 {
@@ -254,6 +266,12 @@ fn build(file: FileConfig, path: &Path) -> anyhow::Result<NodeConfig> {
         || binds.iter().filter(|addr| addr.is_ipv6()).count() > 1
     {
         bail!("underlay.bind names more than one address of a family");
+    }
+    if file.session.handshake_period_secs == 0 {
+        bail!("session.handshake_period_secs must not be zero");
+    }
+    if file.session.retry_secs == 0 {
+        bail!("session.retry_secs must not be zero");
     }
 
     let mut peers = Vec::with_capacity(file.peers.len());
@@ -597,6 +615,40 @@ mod tests {
         assert!(error
             .to_string()
             .contains("names both top-level sections and a network array"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_missing_session_section_takes_the_documented_defaults() {
+        let dir = std::env::temp_dir().join(format!("mlan-sess-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (config_path, _) = write_files(&dir);
+        let loaded = load(&config_path).unwrap();
+        assert_eq!(
+            loaded.networks[0].config.session.handshake_period,
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            loaded.networks[0].config.session.retry_period,
+            Duration::from_secs(5)
+        );
+        assert_eq!(loaded.networks[0].config.session.retry_max, 4);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_zero_re_handshake_interval_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("mlan-sess-zero-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (config_path, _) = write_files(&dir);
+        let text = std::fs::read_to_string(&config_path).unwrap().replacen(
+            "[keys]",
+            "[session]\nhandshake_period_secs = 0\n\n[keys]",
+            1,
+        );
+        std::fs::write(&config_path, text).unwrap();
+        let error = load(&config_path).unwrap_err();
+        assert!(error.to_string().contains("must not be zero"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

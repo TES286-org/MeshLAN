@@ -32,6 +32,12 @@ versioning.
 
 ### Fixed
 
+- A configuration file without a `[session]` section no longer gets a
+  zero re-handshake interval: the derived `Default` of the section
+  zeroed every timer, so the engine replaced each session on every
+  timer tick, and the frames in flight died under stale keys. A
+  missing section now takes the documented defaults, and an explicit
+  zero interval or retry period is refused.
 - Data packets whose ciphertext collides with a control discriminator
   in their first byte are delivered instead of dropped: packets from
   an address with a session decrypt as data before control parsing.
