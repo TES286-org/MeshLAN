@@ -10,6 +10,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
+use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context};
 use tokio::io::unix::AsyncFd;
@@ -186,6 +187,18 @@ fn spawn_tap_tasks(
     let (frames_tx, frames) = mpsc::channel::<Vec<u8>>(capacity::FRAMES);
     let (writer, mut writer_rx) = mpsc::channel::<Vec<u8>>(capacity::WRITER);
     let (neighbors, mut neighbors_rx) = mpsc::channel::<NeighborCommand>(capacity::NEIGHBORS);
+    let (mac_tx, mac_changes) = mpsc::channel::<Mac>(capacity::MAC_CHANGES);
+
+    // The interface MAC can change under the daemon: udev's link
+    // policy rewrites the address of a freshly created TAP device,
+    // and an operator may set one at any time. A dedicated thread
+    // reads the address and reports each change; the daemon feeds it
+    // to the engine, which declares it again to its peers.
+    let watch_name = device.name.clone();
+    std::thread::Builder::new()
+        .name("mlan-mac-watch".into())
+        .spawn(move || watch_mac_address(&watch_name, mac, &mac_tx))
+        .context("spawning the MAC watch thread")?;
 
     let reader_file = device.file.try_clone().context("duplicating the TAP fd")?;
     let async_reader = register_fd(reader_file)?;
@@ -273,7 +286,30 @@ fn spawn_tap_tasks(
         frames,
         writer,
         neighbors,
+        mac_changes,
     })
+}
+
+/// How often the MAC watch thread reads the interface address.
+const MAC_WATCH_PERIOD: Duration = Duration::from_millis(500);
+
+/// Read the interface MAC until the channel closes, reporting each
+/// change to the daemon.
+fn watch_mac_address(name: &str, mut last: Mac, mac_tx: &mpsc::Sender<Mac>) {
+    loop {
+        std::thread::sleep(MAC_WATCH_PERIOD);
+        let Ok(current) = hardware_address(name) else {
+            // The device disappeared; the reader of the TAP file
+            // notices too and ends the network.
+            return;
+        };
+        if current != last {
+            last = current;
+            if mac_tx.blocking_send(current).is_err() {
+                return;
+            }
+        }
+    }
 }
 
 /// Install or replace one permanent neighbour entry over netlink.

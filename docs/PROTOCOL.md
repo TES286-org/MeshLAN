@@ -246,8 +246,9 @@ layers, which carry their own sequence numbers and checksums.
 
 ## Roaming
 
-A node may change its underlay address at any time. The rules keep
-roaming cheap and spoofing hard:
+A node may change its underlay address at any time, including the
+family it speaks over; the rules keep roaming cheap and spoofing
+hard:
 
 - The receiver of a handshake records the UDP source address of the
   initiation or response as the peer's endpoint. Handshakes are
@@ -328,6 +329,15 @@ A session lives through these events:
   the response. It retries the same token and the same ephemeral keys
   until `retry_max` retries or `retry_secs` intervals pass, then drops
   the pending handshake and waits for the next trigger.
+- **MAC redeclaration.** The MAC of a node's interface can change
+  under its daemon — udev's link policy rewrites the address of a
+  freshly created TAP device, and an operator may set one at any time.
+  The daemon watches the address and reports a change to the engine,
+  which starts a handshake with every peer that holds a session; the
+  handshake carries the new MAC, so both sides update their neighbour
+  facts. Frames in flight before the handshake lands are addressed to
+  the previous MAC and are lost; upper-layer retransmissions cover
+  them.
 - **Replacement.** The initiator installs the new session when its
   response is confirmed; the responder installs one when the
   initiation verifies. Frames in flight under the old keys at that
@@ -369,9 +379,18 @@ per IPv4 address; it fits one 1500-byte underlay datagram with up to
 12 declared IPv6 addresses. A response is 186 bytes plus its address
 list.
 
-With an IPv4 underlay of 1500 bytes, the largest data packet is
-1500 − 20 (IP) − 8 (UDP) − 2 (EtherType) − 16 (tag) = 1454 bytes of
-Ethernet payload, so the overlay interface's MTU is 1454. The daemon
-sets the interface MTU from the configured underlay MTU; a node whose
-underlay path is IPv6 or smaller must lower it, because a data packet
-larger than the underlay path MTU fragments or dies.
+The overhead a data packet spends on the underlay depends on the
+family it travels over:
+
+- IPv4: 20 (IP) + 8 (UDP) + 2 (`EtherType`) + 16 (tag) = 46 bytes;
+- IPv6: 40 (IP) + 8 (UDP) + 2 (`EtherType`) + 16 (tag) = 66 bytes.
+
+One overlay interface serves every peer of its network, so its MTU
+follows the family with the larger budget in use. The families in
+use are the bind addresses plus the configured peer endpoints:
+`NodeConfig::overlay_mtu` in `mlan-core` subtracts the largest budget
+from the underlay MTU. With a 1500-byte underlay path, an IPv4-only
+network runs at MTU 1454, and any IPv6 address in use lowers the
+interface to 1434. A node whose underlay path is smaller must lower
+`underlay.mtu`, because a data packet larger than the underlay path
+MTU fragments or dies; there is no path-MTU discovery.

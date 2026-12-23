@@ -17,7 +17,9 @@ use mlan_core::{
     InterfaceConfig, IpNet, Mac, NodeConfig, PeerConfig, SessionConfig, UnderlayConfig,
 };
 
-/// The daemon configuration as it appears in the TOML file.
+/// One network as it appears in the TOML file: the sections a
+/// `[[network]]` entry holds, or the whole file when it names a
+/// single network at the top level.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileConfig {
@@ -28,7 +30,7 @@ pub struct FileConfig {
     /// Key material location.
     pub keys: KeysSection,
     /// Handshake timing.
-    #[serde(default)]
+    #[serde(default = "default_session")]
     pub session: SessionSection,
     /// The peer whitelist.
     #[serde(default)]
@@ -56,12 +58,34 @@ pub struct InterfaceSection {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UnderlaySection {
-    /// The local address the UDP socket binds.
-    pub bind: IpAddr,
-    /// The local UDP port.
+    /// The local addresses the sockets bind: one address for a
+    /// single-family underlay, or a list with one IPv4 and one IPv6
+    /// address for a dual-stack one.
+    pub bind: BindInput,
+    /// The local UDP port, shared by every socket of this network.
     pub port: u16,
     /// The MTU of the underlay path.
     pub mtu: u16,
+}
+
+/// The `bind` setting accepts one address or a list of them.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum BindInput {
+    /// One address: a single-family underlay.
+    One(IpAddr),
+    /// A list of addresses: one IPv4 and one IPv6 entry at most.
+    Many(Vec<IpAddr>),
+}
+
+impl BindInput {
+    /// The bind addresses in order.
+    fn addresses(self) -> Vec<IpAddr> {
+        match self {
+            BindInput::One(addr) => vec![addr],
+            BindInput::Many(addrs) => addrs,
+        }
+    }
 }
 
 /// `[keys]`.
@@ -73,7 +97,7 @@ pub struct KeysSection {
 }
 
 /// `[session]`.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionSection {
     /// The periodic re-handshake interval, in seconds.
@@ -85,6 +109,18 @@ pub struct SessionSection {
     /// Retries before a pending handshake is dropped.
     #[serde(default = "default_retry_max")]
     pub retry_max: u32,
+}
+
+/// The defaults of a missing `[session]` section: the documented
+/// values, not the zeroed `Default` of the numeric fields — a zero
+/// re-handshake interval would replace every session on every timer
+/// tick.
+fn default_session() -> SessionSection {
+    SessionSection {
+        handshake_period_secs: default_handshake_period(),
+        retry_secs: default_retry_secs(),
+        retry_max: default_retry_max(),
+    }
 }
 
 fn default_handshake_period() -> u64 {
@@ -112,23 +148,85 @@ pub struct PeerSection {
     pub endpoint: Option<String>,
 }
 
-/// The parsed configuration together with the loaded key material.
+/// The parsed configuration together with the loaded key material of
+/// every network.
 #[derive(Debug)]
 pub struct Loaded {
-    /// The engine configuration.
+    /// The networks, in file order. Each one is a separate overlay with
+    /// its own interface, port, peers, and key material.
+    pub networks: Vec<Network>,
+}
+
+/// One network the daemon runs.
+#[derive(Debug)]
+pub struct Network {
+    /// The engine configuration of this network.
     pub config: NodeConfig,
-    /// The node's key material.
+    /// The key material of this network.
     pub secrets: NodeSecrets,
 }
 
-/// Load and validate the daemon configuration and its key file.
+/// Load and validate the daemon configuration and the key files of
+/// its networks.
+///
+/// The file names one network at the top level or a `network` array of
+/// them; both shapes carry the same sections.
 pub fn load(path: &Path) -> anyhow::Result<Loaded> {
     let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    let file: FileConfig = toml::from_str(&text).context("parsing the configuration")?;
-    let key_path = resolve(path, &file.keys.file);
-    let config = build(file, path)?;
-    let secrets = load_keys(&key_path)?;
-    Ok(Loaded { config, secrets })
+    let value: toml::Value = toml::from_str(&text).context("parsing the configuration")?;
+    let files: Vec<FileConfig> = match value.get("network") {
+        Some(list) => {
+            // A file that mixes the top-level sections with a network
+            // array would silently drop the top-level ones; refuse it.
+            if value.get("interface").is_some()
+                || value.get("underlay").is_some()
+                || value.get("keys").is_some()
+            {
+                bail!("the file names both top-level sections and a network array");
+            }
+            list.clone()
+                .try_into()
+                .context("parsing the network entries")?
+        }
+        None => vec![value
+            .try_into()
+            .context("parsing the single network at the top level")?],
+    };
+    let mut networks = Vec::with_capacity(files.len());
+    for file in files {
+        let key_path = resolve(path, &file.keys.file);
+        let config = build(file, path)?;
+        let secrets = load_keys(&key_path)?;
+        networks.push(Network { config, secrets });
+    }
+    validate(&networks)?;
+    Ok(Loaded { networks })
+}
+
+/// Check the network set as a whole: interface names and bound
+/// sockets must not collide.
+fn validate(networks: &[Network]) -> anyhow::Result<()> {
+    if networks.is_empty() {
+        bail!("the configuration defines no network");
+    }
+    let mut names = std::collections::HashSet::new();
+    let mut sockets = std::collections::HashSet::new();
+    for network in networks {
+        if !names.insert(network.config.interface.name.clone()) {
+            bail!(
+                "two networks share the interface name {}",
+                network.config.interface.name
+            );
+        }
+        let port = network.config.underlay.port;
+        for bind in &network.config.underlay.bind {
+            let socket = SocketAddr::new(*bind, port);
+            if !sockets.insert(socket) {
+                bail!("two networks bind the same address: {socket}");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Resolve the key file path against the configuration file's
@@ -160,6 +258,22 @@ fn build(file: FileConfig, path: &Path) -> anyhow::Result<NodeConfig> {
         .collect::<Result<Vec<_>, _>>()
         .with_context(|| format!("interface.addresses in {}", path.display()))?;
 
+    let binds = file.underlay.bind.addresses();
+    if binds.is_empty() {
+        bail!("underlay.bind names no address");
+    }
+    if binds.iter().filter(|addr| addr.is_ipv4()).count() > 1
+        || binds.iter().filter(|addr| addr.is_ipv6()).count() > 1
+    {
+        bail!("underlay.bind names more than one address of a family");
+    }
+    if file.session.handshake_period_secs == 0 {
+        bail!("session.handshake_period_secs must not be zero");
+    }
+    if file.session.retry_secs == 0 {
+        bail!("session.retry_secs must not be zero");
+    }
+
     let mut peers = Vec::with_capacity(file.peers.len());
     for peer in &file.peers {
         let id = hex::decode(&peer.id)
@@ -186,6 +300,15 @@ fn build(file: FileConfig, path: &Path) -> anyhow::Result<NodeConfig> {
                 anyhow::anyhow!("peer endpoint {text} is not ip:port: {error}")
             })?),
         };
+        if let Some(endpoint) = &endpoint {
+            let served = binds.iter().any(|bind| same_family(*bind, endpoint.ip()));
+            if !served {
+                bail!(
+                    "peer endpoint {endpoint} needs a bind address of its family \
+                     in underlay.bind"
+                );
+            }
+        }
         peers.push(PeerConfig {
             id: identity,
             kem,
@@ -201,7 +324,7 @@ fn build(file: FileConfig, path: &Path) -> anyhow::Result<NodeConfig> {
             addresses,
         },
         underlay: UnderlayConfig {
-            bind: file.underlay.bind,
+            bind: binds,
             port: file.underlay.port,
             mtu: file.underlay.mtu,
         },
@@ -212,6 +335,11 @@ fn build(file: FileConfig, path: &Path) -> anyhow::Result<NodeConfig> {
         },
         peers,
     })
+}
+
+/// Whether two underlay addresses belong to the same family.
+fn same_family(one: IpAddr, two: IpAddr) -> bool {
+    one.is_ipv4() == two.is_ipv4()
 }
 
 /// Parse one `address/prefix` entry.
@@ -254,6 +382,7 @@ fn load_keys(path: &Path) -> anyhow::Result<NodeSecrets> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fmt::Write as _;
 
     fn write_files(dir: &std::path::Path) -> (PathBuf, PathBuf) {
         let secrets = NodeSecrets::generate();
@@ -289,15 +418,17 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (config_path, _) = write_files(&dir);
         let loaded = load(&config_path).unwrap();
-        assert_eq!(loaded.config.interface.name, "mlan0");
-        assert_eq!(loaded.config.underlay.port, 4700);
-        assert_eq!(loaded.config.peers.len(), 1);
+        assert_eq!(loaded.networks.len(), 1);
+        let config = &loaded.networks[0].config;
+        assert_eq!(config.interface.name, "mlan0");
+        assert_eq!(config.underlay.port, 4700);
+        assert_eq!(config.peers.len(), 1);
         assert_eq!(
-            loaded.config.peers[0].endpoint,
+            config.peers[0].endpoint,
             Some("127.0.0.1:4701".parse().unwrap())
         );
         assert_eq!(
-            loaded.config.interface.addresses,
+            config.interface.addresses,
             vec![IpNet {
                 addr: "fe80::1".parse().unwrap(),
                 prefix: 64
@@ -311,5 +442,213 @@ mod tests {
         let text = "[interface]\nname = \"x\"\n[underlay]\nbind = \"0.0.0.0\"\nport = 1\nmtu = 1500\nunknown = 3\n[keys]\nfile = \"k.toml\"\n";
         let result: Result<FileConfig, _> = toml::from_str(text);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_bind_list_parses_as_a_dual_stack_underlay() {
+        let dir = std::env::temp_dir().join(format!("mlan-bind-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (config_path, _) = write_files(&dir);
+        let text = std::fs::read_to_string(&config_path)
+            .unwrap()
+            .replace("bind = \"0.0.0.0\"", "bind = [\"0.0.0.0\", \"::\"]");
+        std::fs::write(&config_path, text).unwrap();
+        let loaded = load(&config_path).unwrap();
+        let config = &loaded.networks[0].config;
+        assert_eq!(
+            config.underlay.bind,
+            vec![
+                "0.0.0.0".parse::<IpAddr>().unwrap(),
+                "::".parse::<IpAddr>().unwrap()
+            ]
+        );
+        assert_eq!(config.overlay_mtu(), 1500 - 66);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn two_binds_of_one_family_are_rejected() {
+        let dir = std::env::temp_dir().join(format!("mlan-bind-dup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (config_path, _) = write_files(&dir);
+        let text = std::fs::read_to_string(&config_path)
+            .unwrap()
+            .replace("bind = \"0.0.0.0\"", "bind = [\"0.0.0.0\", \"127.0.0.1\"]");
+        std::fs::write(&config_path, text).unwrap();
+        assert!(load(&config_path).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_endpoint_of_an_unbound_family_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("mlan-bind-fam-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (config_path, _) = write_files(&dir);
+        let text = std::fs::read_to_string(&config_path)
+            .unwrap()
+            .replace("endpoint = \"127.0.0.1:4701\"", "endpoint = \"[::1]:4701\"");
+        std::fs::write(&config_path, text).unwrap();
+        let error = load(&config_path).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("needs a bind address of its family"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Write a two-network file with distinct names, ports, and key
+    /// files, and return its path.
+    fn write_two_networks(dir: &std::path::Path) -> PathBuf {
+        let mut text = String::new();
+        for index in 1..=2 {
+            let secrets = NodeSecrets::generate();
+            std::fs::write(
+                dir.join(format!("keys-{index}.toml")),
+                format!(
+                    "ed25519 = \"{}\"\nmlkem = \"{}\"\n",
+                    hex::encode(secrets.signing_seed()),
+                    hex::encode(secrets.kem_seed())
+                ),
+            )
+            .unwrap();
+            write!(
+                text,
+                "[[network]]\n[network.interface]\nname = \"mlan{index}\"\n\
+                 addresses = [\"fe80::{index}/64\"]\n\
+                 [network.underlay]\nbind = \"127.0.0.1\"\nport = {port}\nmtu = 1500\n\
+                 [network.keys]\nfile = \"keys-{index}.toml\"\n\
+                 [[network.peers]]\nid = \"{id}\"\nkem = \"{kem}\"\n\
+                 endpoint = \"127.0.0.1:{peer_port}\"\n",
+                port = 4700 + index,
+                peer_port = 4710 + index,
+                id = hex::encode(secrets.identity()),
+                kem = hex::encode(secrets.kem_public()),
+            )
+            .unwrap();
+        }
+        let config_path = dir.join("mlan.toml");
+        std::fs::write(&config_path, text).unwrap();
+        config_path
+    }
+
+    #[test]
+    fn a_network_array_parses_two_networks() {
+        let dir = std::env::temp_dir().join(format!("mlan-multi-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = write_two_networks(&dir);
+        let loaded = load(&config_path).unwrap();
+        assert_eq!(loaded.networks.len(), 2);
+        assert_eq!(loaded.networks[0].config.interface.name, "mlan1");
+        assert_eq!(loaded.networks[1].config.interface.name, "mlan2");
+        assert_eq!(loaded.networks[0].config.underlay.port, 4701);
+        assert_eq!(loaded.networks[1].config.underlay.port, 4702);
+        assert_ne!(
+            loaded.networks[0].secrets.identity(),
+            loaded.networks[1].secrets.identity()
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn two_networks_sharing_an_interface_name_are_rejected() {
+        let dir = std::env::temp_dir().join(format!("mlan-multi-name-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = write_two_networks(&dir);
+        let text = std::fs::read_to_string(&config_path)
+            .unwrap()
+            .replace("name = \"mlan2\"", "name = \"mlan1\"");
+        std::fs::write(&config_path, text).unwrap();
+        let error = load(&config_path).unwrap_err();
+        assert!(error.to_string().contains("share the interface name"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn two_networks_sharing_a_bind_are_rejected() {
+        let dir = std::env::temp_dir().join(format!("mlan-multi-bind-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = write_two_networks(&dir);
+        let text = std::fs::read_to_string(&config_path)
+            .unwrap()
+            .replace("port = 4702", "port = 4701");
+        std::fs::write(&config_path, text).unwrap();
+        let error = load(&config_path).unwrap_err();
+        assert!(error.to_string().contains("bind the same address"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_empty_network_array_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("mlan-multi-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("mlan.toml");
+        std::fs::write(&config_path, "network = []\n").unwrap();
+        let error = load(&config_path).unwrap_err();
+        assert!(error.to_string().contains("defines no network"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_network_entry_rejects_an_unknown_field() {
+        let dir = std::env::temp_dir().join(format!("mlan-multi-unk-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = write_two_networks(&dir);
+        let text = std::fs::read_to_string(&config_path)
+            .unwrap()
+            .replace("[network.underlay]", "[network.underlay]\nunknown = 3");
+        std::fs::write(&config_path, text).unwrap();
+        assert!(load(&config_path).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn mixing_top_level_sections_with_a_network_array_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("mlan-mixed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = write_two_networks(&dir);
+        let text = std::fs::read_to_string(&config_path).unwrap().replacen(
+            "[[network]]",
+            "[interface]\nname = \"mlan0\"\n\n[[network]]",
+            1,
+        );
+        std::fs::write(&config_path, text).unwrap();
+        let error = load(&config_path).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("names both top-level sections and a network array"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_missing_session_section_takes_the_documented_defaults() {
+        let dir = std::env::temp_dir().join(format!("mlan-sess-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (config_path, _) = write_files(&dir);
+        let loaded = load(&config_path).unwrap();
+        assert_eq!(
+            loaded.networks[0].config.session.handshake_period,
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            loaded.networks[0].config.session.retry_period,
+            Duration::from_secs(5)
+        );
+        assert_eq!(loaded.networks[0].config.session.retry_max, 4);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_zero_re_handshake_interval_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("mlan-sess-zero-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (config_path, _) = write_files(&dir);
+        let text = std::fs::read_to_string(&config_path).unwrap().replacen(
+            "[keys]",
+            "[session]\nhandshake_period_secs = 0\n\n[keys]",
+            1,
+        );
+        std::fs::write(&config_path, text).unwrap();
+        let error = load(&config_path).unwrap_err();
+        assert!(error.to_string().contains("must not be zero"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

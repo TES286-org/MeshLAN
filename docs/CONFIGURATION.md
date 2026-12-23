@@ -4,22 +4,70 @@ This document is the reference for the MeshLAN configuration file and
 command line. It is for an operator setting up a node. The protocol
 behaviour behind these settings is specified in `docs/PROTOCOL.md`.
 
+## One network or several
+
+A file that holds one network uses the top-level sections below. A
+host that joins several networks — each with its own interface, port,
+peers, and key material — repeats them under `[[network]]` entries
+instead:
+
+```toml
+[[network]]
+[network.interface]
+name = "mlan0"
+addresses = ["fe80::1/64"]
+
+[network.underlay]
+bind = "0.0.0.0"
+port = 4700
+
+[network.keys]
+file = "keys-a.toml"
+
+[[network.peers]]
+id = "peer of the first network"
+kem = "ml-kem encapsulation key of the peer"
+endpoint = "198.51.100.7:4700"
+
+[[network]]
+[network.interface]
+name = "mlan1"
+addresses = ["fe80::9/64"]
+
+[network.underlay]
+bind = ["0.0.0.0", "::"]
+port = 4701
+
+[network.keys]
+file = "keys-b.toml"
+
+[[network.peers]]
+id = "peer of the second network"
+kem = "ml-kem encapsulation key of the peer"
+```
+
+The networks are independent overlays: no frame, peer, or key crosses
+between them. Interface names and bound address/port pairs must be
+distinct across networks, and the configuration is refused otherwise.
+Everything the sections mean is the same in both shapes.
+
 ## Command line
 
 The `mlan` binary has two subcommands:
 
 - `mlan run --config <path>` — run the daemon with a configuration
-  file. `--verbose` raises the log level from `info` to `debug`,
-  which includes per-packet drop reasons.
+  file, one network per network entry it defines. `--verbose` raises
+  the log level from `info` to `debug`, which includes per-packet drop
+  reasons.
 - `mlan genkey --output <path>` — generate a fresh key file for this
   node and print the public halves to standard output. Print the peer
   stanza that the other nodes need.
 
 ## Key file
 
-`mlan genkey` writes a TOML file with the node's private key material.
-The file is the only place private material lives; keep it readable by
-its owner only:
+`mlan genkey` writes a TOML file with the node's private key material
+for one network. The file is the only place private material lives;
+keep it readable by its owner only:
 
 ```toml
 ed25519 = "32-byte Ed25519 seed in hex"
@@ -66,20 +114,31 @@ endpoint = "198.51.100.7:4700"
   the kernel picks one; a value is useful when a peer pins neighbour
   entries or when the name implies the role.
 - `mtu` — the overlay interface MTU. `0` computes it from the
-  underlay MTU as `underlay_mtu − 46`, the header budget in
-  `docs/PROTOCOL.md`.
+  underlay MTU and the families in use, as `docs/PROTOCOL.md`
+  describes.
 - `addresses` — the overlay addresses, with prefix length, that the
   daemon assigns to the interface and declares to peers in every
   handshake.
 
 ### `[underlay]`
 
-- `bind` — the local address the single UDP socket binds.
-- `port` — the local UDP port. Every peer of this node reaches it on
-  this port; one port serves the whole overlay.
+- `bind` — the local addresses the network's sockets bind. One
+  address names a single-family underlay: `"0.0.0.0"` for IPv4,
+  `"::"` for IPv6. A list of one IPv4 and one IPv6 address binds a
+  dual-stack underlay that reaches peers of both families from the
+  same port. At most one address of each family is allowed. Each
+  peer `endpoint` must name a family that appears here, and the
+  daemon refuses the configuration otherwise.
+- `port` — the local UDP port. Every peer of this network reaches it
+  on this port; the port is shared by the IPv4 and IPv6 sockets of a
+  dual-stack bind.
 - `mtu` — the MTU of the underlay path toward the peers. The daemon
-  derives the overlay MTU from it when `interface.mtu` is `0`. Set it
-  below 1500 when the underlay is IPv6 or sits behind a tunnel.
+  derives the overlay MTU from it when `interface.mtu` is `0`, using
+  the largest per-family header budget of the addresses in use: 46
+  bytes for IPv4, 66 for IPv6, per `docs/PROTOCOL.md`. Set it below
+  1500 when the underlay sits behind a tunnel. Underlay addresses
+  with a zone (for example `fe80::1%eth0`) are not supported; bind a
+  usable global or unique-local address instead.
 
 ### `[keys]`
 

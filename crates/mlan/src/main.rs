@@ -47,7 +47,7 @@ fn main() -> anyhow::Result<()> {
                 .enable_all()
                 .build()
                 .context("building the async runtime")?;
-            runtime.block_on(daemon::run(loaded.config, loaded.secrets))
+            runtime.block_on(daemon::run(loaded.networks))
         }
         Command::GenKey { output } => {
             let parts = keys::generate(&output)?;

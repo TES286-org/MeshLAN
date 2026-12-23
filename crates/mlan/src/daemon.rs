@@ -1,21 +1,22 @@
 //! Daemon assembly: the tokio tasks that feed the engine.
 //!
-//! One UDP socket carries the whole overlay; one TAP device carries
-//! the local kernel; one timer drives the handshake schedule. The
-//! engine sits behind a channel multiplexer and never takes a lock.
-//! See `docs/ARCHITECTURE.md`.
+//! One UDP socket per underlay family carries the whole overlay; one
+//! TAP device carries the local kernel; one timer drives the handshake
+//! schedule. The engine sits behind a channel multiplexer and never
+//! takes a lock. See `docs/ARCHITECTURE.md`.
 
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
-use tracing::{info, warn};
+use tracing::{info, warn, Instrument};
 
 use mlan_core::crypto::NodeSecrets;
-use mlan_core::NodeConfig;
+use mlan_core::{Mac, NodeConfig};
 
+use crate::config::Network;
 use crate::platform::{self, InterfaceIo, NeighborCommand};
+use crate::transport::SocketSet;
 
 /// The events the engine loop consumes.
 enum Event {
@@ -23,6 +24,8 @@ enum Event {
     Udp(SocketAddr, Vec<u8>),
     /// One Ethernet frame from the local kernel.
     Tap(Vec<u8>),
+    /// The interface MAC changed under the daemon.
+    Mac(Mac),
     /// The clock tick.
     Tick(Instant),
 }
@@ -34,72 +37,125 @@ const TICK_PERIOD: Duration = Duration::from_millis(250);
 /// margin.
 const UDP_BUFFER: usize = 65535;
 
-/// Run the daemon: open the interface, bind the socket, and drive the
-/// engine until the process is stopped.
-pub async fn run(config: NodeConfig, secrets: NodeSecrets) -> anyhow::Result<()> {
-    let mtu = if config.interface.mtu > 0 {
-        config.interface.mtu
-    } else {
-        config.underlay.overlay_mtu()
-    };
-    let io = platform::open_interface(
-        &config.interface.name,
-        config.interface.mac,
-        mtu,
-        &config.interface.addresses,
-    )
-    .await?;
-    info!(
-        interface = %io.name,
-        mac = %mlan_core::frame::format_mac(&io.mac),
-        mtu,
-        "overlay interface ready"
-    );
+/// Run every network of the configuration.
+///
+/// Each network gets its own interface, its own socket set, and its own
+/// engine; the daemon opens all of them before any traffic flows, so a
+/// network that fails to start fails the whole start instead of
+/// leaving part of the set running. The daemon stays up while the
+/// network tasks run and ends with the first one that fails.
+pub async fn run(networks: Vec<Network>) -> anyhow::Result<()> {
+    // One network, wired and ready for its drive loop.
+    struct Instance {
+        network: Network,
+        io: InterfaceIo,
+        sockets: SocketSet,
+    }
 
-    let bind = SocketAddr::new(config.underlay.bind, config.underlay.port);
-    let socket = UdpSocket::bind(bind).await?;
-    info!(%bind, "underlay socket bound");
+    let mut instances = Vec::with_capacity(networks.len());
+    for network in networks {
+        let mtu = if network.config.interface.mtu > 0 {
+            network.config.interface.mtu
+        } else {
+            network.config.overlay_mtu()
+        };
+        let io = platform::open_interface(
+            &network.config.interface.name,
+            network.config.interface.mac,
+            mtu,
+            &network.config.interface.addresses,
+        )
+        .await?;
+        info!(
+            interface = %io.name,
+            mac = %mlan_core::frame::format_mac(&io.mac),
+            mtu,
+            "overlay interface ready"
+        );
 
-    drive(config, secrets, io, socket).await
+        let port = network.config.underlay.port;
+        let sockets = SocketSet::bind(&network.config.underlay.bind, port)?;
+        for socket in sockets.sockets() {
+            if let Ok(local) = socket.local_addr() {
+                info!(%local, "underlay socket bound");
+            }
+        }
+        instances.push(Instance {
+            network,
+            io,
+            sockets,
+        });
+    }
+
+    // One drive task per network, each tagged with its interface so
+    // the log lines of parallel networks stay distinguishable.
+    let mut tasks = tokio::task::JoinSet::new();
+    for instance in instances {
+        let span = tracing::info_span!("network", interface = %instance.io.name);
+        tasks.spawn(async move {
+            drive(
+                instance.network.config,
+                instance.network.secrets,
+                instance.io,
+                instance.sockets,
+            )
+            .instrument(span)
+            .await
+        });
+    }
+
+    // The daemon ends with the first failed task; the others are
+    // aborted, the process exits, and the interfaces disappear with it.
+    while let Some(joined) = tasks.join_next().await {
+        let result: anyhow::Result<()> = joined
+            .map_err(|error| anyhow::anyhow!(error))
+            .and_then(|inner| inner);
+        if let Err(error) = result {
+            tasks.abort_all();
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
-/// Drive the engine with the interface plumbing and socket already in
+/// Drive the engine with the interface plumbing and sockets already in
 /// place. The integration test calls this with a mock interface.
 pub async fn drive(
     config: NodeConfig,
     secrets: NodeSecrets,
     io: InterfaceIo,
-    socket: UdpSocket,
+    sockets: SocketSet,
 ) -> anyhow::Result<()> {
     let mac = io.mac;
     let mut engine = mlan_core::Engine::new(config, secrets, mac)?;
 
     let (events_tx, mut events_rx) = mpsc::channel::<Event>(1024);
 
-    // Underlay receive task.
-    let socket = std::sync::Arc::new(socket);
-    let recv_socket = socket.clone();
-    let udp_events = events_tx.clone();
-    tokio::spawn(async move {
-        let mut buffer = vec![0u8; UDP_BUFFER];
-        loop {
-            match recv_socket.recv_from(&mut buffer).await {
-                Ok((count, from)) => {
-                    if udp_events
-                        .send(Event::Udp(from, buffer[..count].to_vec()))
-                        .await
-                        .is_err()
-                    {
+    // Underlay receive task, one per bound socket.
+    for socket in sockets.sockets() {
+        let socket = std::sync::Arc::clone(socket);
+        let udp_events = events_tx.clone();
+        tokio::spawn(async move {
+            let mut buffer = vec![0u8; UDP_BUFFER];
+            loop {
+                match socket.recv_from(&mut buffer).await {
+                    Ok((count, from)) => {
+                        if udp_events
+                            .send(Event::Udp(from, buffer[..count].to_vec()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        warn!(%error, "underlay receive failed");
                         break;
                     }
                 }
-                Err(error) => {
-                    warn!(%error, "underlay receive failed");
-                    break;
-                }
             }
-        }
-    });
+        });
+    }
 
     // Interface frame forwarder.
     let mut frames = io.frames;
@@ -107,6 +163,17 @@ pub async fn drive(
     tokio::spawn(async move {
         while let Some(frame) = frames.recv().await {
             if tap_events.send(Event::Tap(frame)).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    // Interface MAC change forwarder.
+    let mut mac_changes = io.mac_changes;
+    let mac_events = events_tx.clone();
+    tokio::spawn(async move {
+        while let Some(mac) = mac_changes.recv().await {
+            if mac_events.send(Event::Mac(mac)).await.is_err() {
                 break;
             }
         }
@@ -135,12 +202,13 @@ pub async fn drive(
         match event {
             Event::Udp(from, bytes) => engine.on_udp_packet(now, from, &bytes),
             Event::Tap(frame) => engine.on_tap_frame(now, &frame),
+            Event::Mac(mac) => engine.on_mac_change(now, mac),
             Event::Tick(tick) => engine.on_tick(tick),
         }
         for action in engine.take_actions() {
             match action {
                 mlan_core::Action::SendPacket { to, bytes } => {
-                    if let Err(error) = socket.send_to(&bytes, to).await {
+                    if let Err(error) = sockets.send_to(to, &bytes).await {
                         warn!(%error, to = %to, "underlay send failed");
                     }
                 }

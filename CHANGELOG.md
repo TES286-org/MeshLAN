@@ -20,11 +20,49 @@ versioning.
   end-to-end test on Linux, and cross-platform build checks.
 - Documentation set: architecture, configuration reference, security
   model, status, and roadmap.
+- IPv4 and IPv6 underlays, including a dual-stack bind: one UDP socket
+  per family shares the network's port, a datagram leaves on the
+  socket of its destination's family, and roaming may cross families.
+  The overlay MTU follows the largest per-family header budget of the
+  addresses in use, and configurations whose peer endpoints name an
+  unbound family are rejected.
+- Several networks per daemon process: a `[[network]]` array names
+  independent overlays, each with its own interface, port, peers, and
+  key material, and the daemon starts them all or none.
 
 ### Fixed
 
+- A configuration file without a `[session]` section no longer gets a
+  zero re-handshake interval: the derived `Default` of the section
+  zeroed every timer, so the engine replaced each session on every
+  timer tick, and the frames in flight died under stale keys. A
+  missing section now takes the documented defaults, and an explicit
+  zero interval or retry period is refused.
+- A MAC address that changes on the interface under the daemon no
+  longer strands the overlay: udev's link policy rewrites the address
+  of a freshly created TAP device, and peers kept reconstructing
+  frames with the previous MAC, so every frame died at the receiver.
+  The platform layer now watches the device address, and the engine
+  redeclares a change with an immediate handshake; until that lands,
+  the frames in flight are lost and upper layers retransmit them.
+- The kernel-level test runs both of its nodes on one host, so the
+  kernel dropped the arriving overlay packets as martian local
+  sources and silenced the IPv4 probes; the test enables
+  `accept_local` and a loose reverse-path check for its duration,
+  restores both afterwards, and dumps the daemon logs, the counters,
+  and the interface state on any failure.
 - Data packets whose ciphertext collides with a control discriminator
   in their first byte are delivered instead of dropped: packets from
   an address with a session decrypt as data before control parsing.
+
+### Changed
+
+- Updated the cryptographic dependency stack: `aes-gcm` 0.11,
+  `ed25519-dalek` 3, `hkdf` 0.13, `hmac` 0.13, `sha2` 0.11, and the
+  dev-only `rand` 0.10; the code no longer uses interfaces those
+  releases deprecate, and the minimum supported Rust version follows
+  the new stack (`rust-version` in `Cargo.toml`).
+- Updated the GitHub Actions used by the workflows to their current
+  major versions.
 
 [Keep a Changelog]: https://keepachangelog.com/en/1.1.0/

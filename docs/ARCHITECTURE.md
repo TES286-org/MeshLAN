@@ -21,11 +21,24 @@ The repository is a Cargo workspace with two crates:
 The dependency direction is one-way: `mlan` depends on `mlan-core`,
 never the reverse.
 
+## The underlay sockets
+
+A network binds one UDP socket per address family named in
+`underlay.bind`, all on the network's single port: `mlan::transport::
+SocketSet` builds them and keeps one IPv4 and one IPv6 socket at
+most. The IPv6 socket is IPv6-only, which is what lets it share the
+port with the IPv4 socket on Linux, Windows, and macOS. A datagram
+leaves on the socket of its destination's family, so a dual-stack
+node reaches IPv4 peers over IPv4 and IPv6 peers over IPv6 from the
+same port. The daemon refuses to start a configuration whose peer
+endpoints name a family no socket of that network serves.
+
 ## The engine
 
-`mlan_core::engine::Engine` owns every byte of protocol state: the peer
-table, the sessions, the neighbour cache, the pending handshakes, and
-the timers. It is a plain struct with no locks and no I/O:
+`mlan_core::engine::Engine` owns every byte of protocol state of one
+network: the peer table, the sessions, the neighbour cache, the
+pending handshakes, and the timers. It is a plain struct with no locks
+and no I/O:
 
 ```rust
 impl Engine {
@@ -58,29 +71,49 @@ timers without sleeping.
 
 ## Daemon tasks
 
-`mlan::daemon` assembles one tokio runtime task set around the engine:
+`mlan::daemon` assembles one tokio runtime task set per network
+around the engine:
 
-- **UDP task** — owns the single UDP socket, reads datagrams, and
-  forwards `(SocketAddr, bytes)` pairs to the engine task.
+- **UDP tasks** — one per bound socket of the network's socket set,
+  reading datagrams and forwarding `(SocketAddr, bytes)` pairs to the
+  engine task.
 - **TAP task** — owns the interface file descriptor, reads Ethernet
   frames, and forwards them to the engine task.
 - **Timer task** — calls `on_tick` at a fixed interval, which is
   granular enough for the seconds-scale timers the protocol uses.
 - **Engine task** — runs the engine under a channel multiplexer, drains
-  actions, and executes them against the socket, the TAP device, and
-  the netlink connection.
+  actions, and executes them against the socket set, the TAP device,
+  and the netlink connection.
 
 The UDP and TAP tasks never share state with the engine task; the
 bound channels in between are the only coupling. A datagram costs one
 channel hop and one engine call on the hot path, and no lock is ever
 taken.
 
+## Several networks in one process
+
+`mlan::daemon::run` starts every network of the configuration: it
+opens all the interfaces and binds all the sockets first, so a
+network that fails to start fails the whole start instead of leaving
+part of the set running. Each network then gets its own `drive` loop
+in its own tokio task, tagged with an `info_span!` carrying the
+interface name, so the log lines of parallel networks stay
+distinguishable. The daemon ends with the first network task that
+fails; the process exits, the interfaces disappear with it, and the
+operator restarts it. See `docs/CONFIGURATION.md` for the
+`[[network]]` file shape.
+
 ## Platform layer
 
 `mlan::platform` gives every operating system the same interface
 plumbing, the `InterfaceIo` struct: a receiver that yields the frames
 the local kernel sends, a sender that writes frames back onto the
-device, and a sender that installs permanent neighbour entries.
+device, a sender that installs permanent neighbour entries, and a
+receiver that reports a new MAC address on the device. The platform
+layer reports a changed MAC because the address can move under the
+daemon — udev's link policy rewrites the address of a freshly created
+TAP device, and an operator may set one at any time — and the engine
+redeclares the new address to its peers with a handshake.
 `platform::open_interface` builds it once at startup.
 
 The Linux implementation creates a TAP device with the `TUNSETIFF`
@@ -88,8 +121,10 @@ ioctl (`IFF_TAP | IFF_NO_PI`), which yields one Ethernet frame per
 read and one frame per write. The daemon then brings the link up,
 assigns the configured addresses, and sets the MTU over netlink; the
 neighbour cache also writes permanent neighbour entries over netlink
-as sessions come up. `platform::mock` builds the same plumbing with
-channels only, which the integration tests use.
+as sessions come up. A dedicated thread reads the device address
+every half second and reports each change to the engine.
+`platform::mock` builds the same plumbing with channels only, which
+the integration tests use.
 
 The Windows and macOS builds compile the same daemon around the
 engine, but their `open_interface` refuses to start with an error that

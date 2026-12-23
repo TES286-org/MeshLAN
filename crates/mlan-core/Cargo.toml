@@ -8,19 +8,19 @@ description = "MeshLAN protocol: framing, crypto, sessions, and engine"
 
 [dependencies]
 ml-kem = { version = "0.3", features = ["getrandom"] }
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
-aes-gcm = "0.10"
-hkdf = "0.12"
-hmac = "0.12"
-sha2 = "0.10"
+aes-gcm = "0.11"
+hkdf = "0.13"
+hmac = "0.13"
+sha2 = "0.11"
 rand_core = { version = "0.9", features = ["os_rng"] }
 thiserror = "2"
 tracing = "0.1"
 hex = "0.4"
 
 [dev-dependencies]
-rand = "0.9"
+rand = "0.10"
 
 [lints]
 workspace = true

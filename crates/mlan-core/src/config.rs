@@ -44,20 +44,41 @@ impl InterfaceConfig {
 /// Underlay settings.
 #[derive(Debug, Clone)]
 pub struct UnderlayConfig {
-    /// The local address the UDP socket binds.
-    pub bind: IpAddr,
-    /// The local UDP port.
+    /// The local addresses the UDP sockets bind, one per address family
+    /// at most: an IPv4 entry and an IPv6 entry name a dual-stack
+    /// underlay. See `docs/CONFIGURATION.md`.
+    pub bind: Vec<IpAddr>,
+    /// The local UDP port, shared by every socket of this network.
     pub port: u16,
-    /// The MTU of the underlay path.
+    /// The MTU of the underlay path toward the peers.
     pub mtu: u16,
 }
 
-impl UnderlayConfig {
-    /// The largest Ethernet payload one data packet carries, given the
-    /// header budget of the protocol: IP, UDP, `EtherType`, and the
-    /// AES-GCM tag.
+impl NodeConfig {
+    /// The overlay interface MTU: the underlay MTU minus the largest
+    /// header budget over the underlay addresses this node uses.
+    ///
+    /// The addresses in use are the bind addresses and the configured
+    /// peer endpoints; one interface serves every peer, so the family
+    /// with the largest budget sets the MTU for all of them. When
+    /// `interface.mtu` is set, it overrides this value instead.
     pub fn overlay_mtu(&self) -> u16 {
-        self.mtu.saturating_sub(crate::OVERLAY_HEADER_BUDGET)
+        let budget = self
+            .underlay_addresses()
+            .map(crate::underlay_header_budget)
+            .max()
+            .unwrap_or(crate::OVERLAY_HEADER_BUDGET_V4);
+        self.underlay.mtu.saturating_sub(budget)
+    }
+
+    /// The underlay addresses this node uses: its bind addresses plus
+    /// the configured peer endpoints.
+    fn underlay_addresses(&self) -> impl Iterator<Item = IpAddr> + '_ {
+        self.underlay.bind.iter().copied().chain(
+            self.peers
+                .iter()
+                .filter_map(|peer| peer.endpoint.map(|endpoint| endpoint.ip())),
+        )
     }
 }
 
@@ -99,4 +120,101 @@ pub struct IpNet {
     pub addr: IpAddr,
     /// The prefix length.
     pub prefix: u8,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    fn config(binds: Vec<IpAddr>, endpoints: Vec<Option<SocketAddr>>) -> NodeConfig {
+        let peers = endpoints
+            .into_iter()
+            .map(|endpoint| PeerConfig {
+                id: PeerId::default(),
+                kem: Vec::new(),
+                endpoint,
+            })
+            .collect();
+        NodeConfig {
+            interface: InterfaceConfig {
+                name: "mlan0".into(),
+                mac: None,
+                mtu: 0,
+                addresses: Vec::new(),
+            },
+            underlay: UnderlayConfig {
+                bind: binds,
+                port: 4700,
+                mtu: 1500,
+            },
+            session: SessionConfig {
+                handshake_period: Duration::from_secs(30),
+                retry_period: Duration::from_secs(5),
+                retry_max: 4,
+            },
+            peers,
+        }
+    }
+
+    fn v4_endpoint() -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4700)
+    }
+
+    fn v6_endpoint() -> SocketAddr {
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 4700)
+    }
+
+    #[test]
+    fn an_ipv4_underlay_budgets_the_v4_headers() {
+        let config = config(
+            vec![IpAddr::V4(Ipv4Addr::UNSPECIFIED)],
+            vec![Some(v4_endpoint())],
+        );
+        assert_eq!(config.overlay_mtu(), 1500 - 46);
+    }
+
+    #[test]
+    fn an_ipv6_underlay_budgets_the_larger_headers() {
+        let config = config(
+            vec![IpAddr::V6(Ipv6Addr::UNSPECIFIED)],
+            vec![Some(v6_endpoint())],
+        );
+        assert_eq!(config.overlay_mtu(), 1500 - 66);
+    }
+
+    #[test]
+    fn one_ipv6_peer_lowers_the_mtu_for_the_whole_interface() {
+        let config = config(
+            vec![IpAddr::V4(Ipv4Addr::UNSPECIFIED)],
+            vec![Some(v4_endpoint()), Some(v6_endpoint())],
+        );
+        assert_eq!(config.overlay_mtu(), 1500 - 66);
+    }
+
+    #[test]
+    fn a_dual_stack_bind_lowers_the_mtu() {
+        let config = config(
+            vec![
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            ],
+            Vec::new(),
+        );
+        assert_eq!(config.overlay_mtu(), 1500 - 66);
+    }
+
+    #[test]
+    fn a_smaller_underlay_mtu_scales_the_result() {
+        let mut config = config(vec![IpAddr::V4(Ipv4Addr::UNSPECIFIED)], Vec::new());
+        config.underlay.mtu = 1400;
+        assert_eq!(config.overlay_mtu(), 1400 - 46);
+    }
+
+    #[test]
+    fn a_tiny_underlay_mtu_saturates_at_zero() {
+        let mut config = config(vec![IpAddr::V6(Ipv6Addr::UNSPECIFIED)], Vec::new());
+        config.underlay.mtu = 40;
+        assert_eq!(config.overlay_mtu(), 0);
+    }
 }

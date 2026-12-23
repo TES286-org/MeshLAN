@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Kernel-level end-to-end test on Linux: two daemons, two TAP devices,
-# one underlay on the loopback, and pings across the overlay.
+# one underlay on the loopback, and pings across the overlay. A second
+# pair runs two networks per daemon process, one over the IPv6
+# loopback and one over the IPv4 loopback.
 #
 # The script must run as root because the daemon needs CAP_NET_ADMIN
 # for the TAP device and the netlink neighbour entries. In CI, run it
@@ -33,16 +35,69 @@ PORT_A=4770
 PORT_B=4771
 declare -a DAEMON_PIDS=()
 
+# The host may silence ICMP echo (net.ipv4.icmp_echo_ignore_all); the
+# IPv4 liveness probes of this test need the kernel to answer.
+RESTORE_ICMP_ECHO=
+if [ "$(cat /proc/sys/net/ipv4/icmp_echo_ignore_all 2>/dev/null)" = "1" ]; then
+    echo "scripts/e2e-tap.sh: ICMP echo was silenced; re-enabling it for the test" >&2
+    RESTORE_ICMP_ECHO=1
+    sysctl -q -w net.ipv4.icmp_echo_ignore_all=0
+fi
+
+# Both nodes of this test run on one host, so the overlay addresses
+# of the peers are local addresses of this network namespace; the
+# kernel drops packets that arrive from one of them as martian
+# sources (net.ipv4.conf.*.accept_local). The overlay interfaces also
+# need a loose reverse-path check for the same reason.
+RESTORE_ACCEPT_LOCAL=$(cat /proc/sys/net/ipv4/conf/all/accept_local)
+RESTORE_DEFAULT_RPFILTER=$(cat /proc/sys/net/ipv4/conf/default/rp_filter)
+sysctl -q -w net.ipv4.conf.all.accept_local=1
+sysctl -q -w net.ipv4.conf.default.rp_filter=0
+
 cleanup() {
     for pid in "${DAEMON_PIDS[@]:-}"; do
         kill "$pid" 2>/dev/null || true
     done
+    if [ -n "$RESTORE_ICMP_ECHO" ]; then
+        sysctl -q -w net.ipv4.icmp_echo_ignore_all=1
+    fi
+    sysctl -q -w net.ipv4.conf.all.accept_local="$RESTORE_ACCEPT_LOCAL"
+    sysctl -q -w net.ipv4.conf.default.rp_filter="$RESTORE_DEFAULT_RPFILTER"
     rm -rf "$TMP"
 }
 trap cleanup EXIT
 
+# Print the state a failure leaves behind: the daemon logs, the
+# interfaces, and the neighbour tables. The daemons run verbose in CI
+# so the logs carry the per-packet drop reasons.
 fail() {
     echo "scripts/e2e-tap.sh: FAIL: $*" >&2
+    for log in "$TMP"/*.log "$TMP"/*.txt; do
+        [ -f "$log" ] || continue
+        echo "---- $log ----" >&2
+        cat "$log" >&2
+    done
+    for iface in "$IF_A" "$IF_B" "${IF_C:-}" "${IF_D:-}" "${IF_C2:-}" "${IF_D2:-}"; do
+        [ -n "$iface" ] || continue
+        ip link show "$iface" 2>&1 | sed 's/^/    /' >&2
+        ip -4 addr show dev "$iface" 2>&1 | sed 's/^/    /' >&2
+        ip -6 addr show dev "$iface" 2>&1 | sed 's/^/    /' >&2
+        ip route show dev "$iface" 2>&1 | sed 's/^/    /' >&2
+        ip -6 route show dev "$iface" 2>&1 | sed 's/^/    /' >&2
+        ip neigh show dev "$iface" 2>&1 | sed 's/^/    /' >&2
+        cat "/sys/class/net/$iface/statistics/rx_otherhost_dropped" 2>&1 |
+            sed "s/^/rx_otherhost_dropped on $iface: /" >&2
+    done
+    cat /proc/sys/net/ipv4/icmp_echo_ignore_all 2>&1 | sed 's/^/icmp_echo_ignore_all: /' >&2
+    for table in raw mangle filter; do
+        iptables -t "$table" -S 2>&1 | sed "s/^/iptables-$table: /" >&2
+    done
+    for iface in "$IF_A" "$IF_B"; do
+        sysctl "net.ipv4.conf.$iface.rp_filter" \
+            "net.ipv4.conf.$iface.accept_local" 2>&1 | sed 's/^/    /' >&2
+    done
+    ip route show table local 2>&1 | grep -E '192\.0\.2' | sed 's/^/    /' >&2
+    nft list ruleset 2>&1 | head -40 | sed 's/^/    /' >&2
     exit 1
 }
 
@@ -91,9 +146,9 @@ id = "$ID_A"
 kem = "$KEM_A"
 EOF
 
-"$MLAN" run --config "$TMP/a.toml" >"$TMP/a.log" 2>&1 &
+"$MLAN" run --verbose --config "$TMP/a.toml" >"$TMP/a.log" 2>&1 &
 DAEMON_PIDS+=($!)
-"$MLAN" run --config "$TMP/b.toml" >"$TMP/b.log" 2>&1 &
+"$MLAN" run --verbose --config "$TMP/b.toml" >"$TMP/b.log" 2>&1 &
 DAEMON_PIDS+=($!)
 
 # Wait for both interfaces to exist.
@@ -106,7 +161,24 @@ for iface in "$IF_A" "$IF_B"; do
     done
     ip link show "$iface" >/dev/null 2>&1 || fail "$iface did not appear"
 done
-sleep 0.5
+
+# Wait until an overlay IPv6 address is present and out of duplicate
+# address detection; ping picks no source address until then, and the
+# kernel runs the detection for about a second after the assignment.
+wait_addr_ready() {
+    iface=$1
+    address=$2
+    for _ in $(seq 50); do
+        line=$(ip -6 addr show dev "$iface" | grep " $address/")
+        if [ -n "$line" ] && ! printf '%s' "$line" | grep -q tentative; then
+            return 0
+        fi
+        sleep 0.2
+    done
+    fail "$address on $iface never became usable"
+}
+wait_addr_ready "$IF_A" fe80::1
+wait_addr_ready "$IF_B" fe80::2
 
 # The overlay MTU is the underlay MTU minus the header budget: 1454.
 MTU=$(ip link show "$IF_A" | sed -n 's/.*mtu \([0-9]*\).*/\1/p' | head -1)
@@ -114,13 +186,23 @@ MTU=$(ip link show "$IF_A" | sed -n 's/.*mtu \([0-9]*\).*/\1/p' | head -1)
 
 # The first ping triggers the lazy handshake and loses its first
 # request; allow retries.
-pings() {
-    ping -6 -c 5 -W 2 -I "$1" "fe80::2%$IF_A" 2>&1
-}
 PING=$(ping -6 -c 5 -W 2 -I "$IF_A" "fe80::2%$IF_A" || true)
 echo "$PING" | grep -q ' 0% packet loss' \
     || fail "IPv6 link-local ping lost packets: $PING"
+
+# The IPv4 probes need the peer kernel to answer; record the ICMP
+# counters around them, and capture the frames that cross the peer
+# interface when tcpdump is available, so a failure localizes its
+# break point.
+ICMP_BEFORE=$(awk '/^Icmp:/ || /^Ip:/' /proc/net/snmp)
+if command -v tcpdump >/dev/null 2>&1; then
+    tcpdump -l -nn -e -i "$IF_B" icmp or arp >"$TMP/v4-capture.txt" 2>&1 &
+    DAEMON_PIDS+=($!)
+fi
 PING=$(ping -4 -c 5 -W 2 -I "$IF_A" 192.0.2.2 || true)
+ICMP_AFTER=$(awk '/^Icmp:/ || /^Ip:/' /proc/net/snmp)
+printf 'IP and ICMP counters before the IPv4 ping:\n%s\n\nIP and ICMP counters after the IPv4 ping:\n%s\n' \
+    "$ICMP_BEFORE" "$ICMP_AFTER" >"$TMP/icmp-counters.txt"
 echo "$PING" | grep -q ' 0% packet loss' \
     || fail "IPv4 ping lost packets: $PING"
 
@@ -140,5 +222,137 @@ PING=$(ping -6 -M do -s 1420 -c 1 -W 2 -I "$IF_A" "fe80::2%$IF_A" || true)
 if echo "$PING" | grep -q ' 0% packet loss'; then
     fail "a 1420-byte payload should not fit the MTU"
 fi
+
+# A second pair: two networks per daemon process, the first over the
+# IPv6 loopback underlay and the second over the IPv4 loopback. The
+# IPv6 underlay carries the larger header budget, so its overlay MTU
+# is lower.
+IF_C=mlantestc
+IF_D=mlantestd
+IF_C2=mlantestc2
+IF_D2=mlantestd2
+PORT_C=4780
+PORT_D=4781
+PORT_C2=4782
+PORT_D2=4783
+
+"$MLAN" genkey --output "$TMP/keys-c.toml" >"$TMP/peer-c.txt"
+"$MLAN" genkey --output "$TMP/keys-d.toml" >"$TMP/peer-d.txt"
+"$MLAN" genkey --output "$TMP/keys-c2.toml" >"$TMP/peer-c2.txt"
+"$MLAN" genkey --output "$TMP/keys-d2.toml" >"$TMP/peer-d2.txt"
+ID_C=$(sed -n 's/^id = "\(.*\)"$/\1/p' "$TMP/peer-c.txt")
+KEM_C=$(sed -n 's/^kem = "\(.*\)"$/\1/p' "$TMP/peer-c.txt")
+ID_D=$(sed -n 's/^id = "\(.*\)"$/\1/p' "$TMP/peer-d.txt")
+KEM_D=$(sed -n 's/^kem = "\(.*\)"$/\1/p' "$TMP/peer-d.txt")
+ID_C2=$(sed -n 's/^id = "\(.*\)"$/\1/p' "$TMP/peer-c2.txt")
+KEM_C2=$(sed -n 's/^kem = "\(.*\)"$/\1/p' "$TMP/peer-c2.txt")
+ID_D2=$(sed -n 's/^id = "\(.*\)"$/\1/p' "$TMP/peer-d2.txt")
+KEM_D2=$(sed -n 's/^kem = "\(.*\)"$/\1/p' "$TMP/peer-d2.txt")
+
+cat >"$TMP/c.toml" <<EOF
+[[network]]
+[network.interface]
+name = "$IF_C"
+addresses = ["fe80::9/64", "192.0.2.9/24"]
+
+[network.underlay]
+bind = "::1"
+port = $PORT_C
+mtu = 1500
+
+[network.keys]
+file = "keys-c.toml"
+
+[[network.peers]]
+id = "$ID_D"
+kem = "$KEM_D"
+endpoint = "[::1]:$PORT_D"
+
+[[network]]
+[network.interface]
+name = "$IF_C2"
+addresses = ["fe80::11/64", "192.0.2.11/24"]
+
+[network.underlay]
+bind = "127.0.0.1"
+port = $PORT_C2
+mtu = 1500
+
+[network.keys]
+file = "keys-c2.toml"
+
+[[network.peers]]
+id = "$ID_D2"
+kem = "$KEM_D2"
+endpoint = "127.0.0.1:$PORT_D2"
+EOF
+
+cat >"$TMP/d.toml" <<EOF
+[[network]]
+[network.interface]
+name = "$IF_D"
+addresses = ["fe80::10/64", "192.0.2.10/24"]
+
+[network.underlay]
+bind = "::1"
+port = $PORT_D
+mtu = 1500
+
+[network.keys]
+file = "keys-d.toml"
+
+[[network.peers]]
+id = "$ID_C"
+kem = "$KEM_C"
+
+[[network]]
+[network.interface]
+name = "$IF_D2"
+addresses = ["fe80::12/64", "192.0.2.12/24"]
+
+[network.underlay]
+bind = "127.0.0.1"
+port = $PORT_D2
+mtu = 1500
+
+[network.keys]
+file = "keys-d2.toml"
+
+[[network.peers]]
+id = "$ID_C2"
+kem = "$KEM_C2"
+EOF
+
+"$MLAN" run --verbose --config "$TMP/c.toml" >"$TMP/c.log" 2>&1 &
+DAEMON_PIDS+=($!)
+"$MLAN" run --verbose --config "$TMP/d.toml" >"$TMP/d.log" 2>&1 &
+DAEMON_PIDS+=($!)
+
+for iface in "$IF_C" "$IF_D" "$IF_C2" "$IF_D2"; do
+    for _ in $(seq 50); do
+        if ip link show "$iface" >/dev/null 2>&1; then
+            break
+        fi
+        sleep 0.1
+    done
+    ip link show "$iface" >/dev/null 2>&1 || fail "$iface did not appear"
+done
+wait_addr_ready "$IF_C" fe80::9
+wait_addr_ready "$IF_D" fe80::10
+wait_addr_ready "$IF_C2" fe80::11
+wait_addr_ready "$IF_D2" fe80::12
+
+# The IPv6 underlay spends 66 header bytes, the IPv4 one 46.
+MTU=$(ip link show "$IF_C" | sed -n 's/.*mtu \([0-9]*\).*/\1/p' | head -1)
+[ "$MTU" = 1434 ] || fail "expected MTU 1434 on $IF_C, found $MTU"
+MTU=$(ip link show "$IF_C2" | sed -n 's/.*mtu \([0-9]*\).*/\1/p' | head -1)
+[ "$MTU" = 1454 ] || fail "expected MTU 1454 on $IF_C2, found $MTU"
+
+PING=$(ping -6 -c 5 -W 2 -I "$IF_C" "fe80::10%$IF_C" || true)
+echo "$PING" | grep -q ' 0% packet loss' \
+    || fail "IPv6-underlay link-local ping lost packets: $PING"
+PING=$(ping -4 -c 5 -W 2 -I "$IF_C2" 192.0.2.12 || true)
+echo "$PING" | grep -q ' 0% packet loss' \
+    || fail "second-network IPv4 ping lost packets: $PING"
 
 echo "scripts/e2e-tap.sh: PASS"
