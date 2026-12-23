@@ -1,0 +1,25 @@
+[package]
+name = "mlan"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "MeshLAN daemon: layer-2 overlay network over a single UDP port"
+
+[dependencies]
+mlan-core = { path = "../mlan-core" }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros", "signal", "sync"] }
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+anyhow = "1"
+hex = "0.4"
+bytes = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rtnetlink = "0.14"
+
+[lints]
+workspace = true
