@@ -1,0 +1,705 @@
+//! The engine: the protocol state machine.
+//!
+//! The engine owns every byte of protocol state — the peer table, the
+//! sessions, the neighbour cache, the pending handshakes, and the
+//! timers — and takes events in: underlay datagrams, TAP frames, and
+//! clock ticks. It returns [`Action`] values that the daemon turns
+//! into a UDP send, a TAP write, or a netlink neighbour replacement.
+//! See `docs/ARCHITECTURE.md`.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, SocketAddr};
+use std::time::{Duration, Instant};
+
+use tracing::{debug, info, trace};
+
+use crate::crypto::{self, InitiatorSecrets, NodeSecrets, PeerKeys, ResponderSecrets, SessionKeys};
+use crate::frame::{self, EthFrameView};
+use crate::session::{Role, Session};
+use crate::wire::{self, AddressList, Initiation, Response, ResponseFields};
+use crate::{arp, ndp, sizes, Error, Mac, NodeConfig, PeerId, Token};
+
+/// How many declared addresses a handshake may carry. More than this
+/// would let an initiation exceed a 1500-byte underlay datagram; see
+/// `docs/PROTOCOL.md`.
+pub const MAX_DECLARED_ADDRESSES: usize = 12;
+
+/// How long a discovery trigger stays quiet for the same destination,
+/// so kernel retries do not cause handshake storms.
+const DISCOVERY_LIMIT: Duration = Duration::from_secs(2);
+
+/// Tokens the responder remembers, to suppress duplicate and replayed
+/// initiations.
+const TOKEN_CACHE_CAPACITY: usize = 512;
+
+/// What the engine asks the daemon to do.
+#[derive(Debug)]
+pub enum Action {
+    /// Send one datagram on the underlay socket.
+    SendPacket {
+        /// The destination: a peer's current endpoint.
+        to: SocketAddr,
+        /// The encoded packet.
+        bytes: Vec<u8>,
+    },
+    /// Write one full Ethernet frame to the local TAP device.
+    WriteFrame {
+        /// The reconstructed frame.
+        frame: Vec<u8>,
+    },
+    /// Install or replace a permanent kernel neighbour entry.
+    InstallNeighbor {
+        /// The overlay address.
+        ip: IpAddr,
+        /// The MAC it resolves to.
+        mac: Mac,
+    },
+}
+
+/// The engine.
+pub struct Engine {
+    config: NodeConfig,
+    secrets: NodeSecrets,
+    our_mac: Mac,
+    our_addresses: Vec<IpAddr>,
+    peers: Vec<Peer>,
+    mac_to_peer: HashMap<Mac, usize>,
+    ip_to_mac: HashMap<IpAddr, Mac>,
+    token_cache: TokenCache,
+    discovery_limiter: HashMap<DiscoveryKey, Instant>,
+    actions: Vec<Action>,
+}
+
+struct Peer {
+    keys: PeerKeys,
+    endpoint: Option<SocketAddr>,
+    neighbor: Option<NeighborFacts>,
+    session: Option<Session>,
+    pending: Option<PendingInit>,
+    rekey_at: Instant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NeighborFacts {
+    mac: Option<Mac>,
+    addresses: Vec<IpAddr>,
+}
+
+struct PendingInit {
+    secrets: InitiatorSecrets,
+    message: Initiation,
+    bytes: Vec<u8>,
+    deadline: Instant,
+    retries_left: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum DiscoveryKey {
+    Mac(Mac),
+    Ip(IpAddr),
+}
+
+struct TokenCache {
+    seen: HashSet<Token>,
+    order: VecDeque<Token>,
+}
+
+impl TokenCache {
+    fn new() -> Self {
+        TokenCache {
+            seen: HashSet::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn insert(&mut self, token: Token) {
+        if self.seen.insert(token) {
+            self.order.push_back(token);
+            if self.order.len() > TOKEN_CACHE_CAPACITY {
+                if let Some(old) = self.order.pop_front() {
+                    self.seen.remove(&old);
+                }
+            }
+        }
+    }
+
+    fn contains(&self, token: &Token) -> bool {
+        self.seen.contains(token)
+    }
+}
+
+impl Engine {
+    /// Build an engine from validated configuration and key material.
+    ///
+    /// `our_mac` is the MAC of the local overlay interface; the daemon
+    /// reads it from the TAP device it created.
+    pub fn new(config: NodeConfig, secrets: NodeSecrets, our_mac: Mac) -> Result<Engine, Error> {
+        if config.interface.addresses.len() > MAX_DECLARED_ADDRESSES {
+            return Err(Error::config(
+                "more declared addresses than one handshake can carry",
+            ));
+        }
+        let our_id = secrets.identity();
+        let mut peers = Vec::with_capacity(config.peers.len());
+        let mut ids = HashSet::new();
+        for peer in &config.peers {
+            if peer.id == our_id {
+                return Err(Error::config(
+                    "the peer list contains this node's own identity",
+                ));
+            }
+            if !ids.insert(peer.id) {
+                return Err(Error::config("duplicate peer identity"));
+            }
+            let keys = PeerKeys::parse(&peer.id, &peer.kem, peer.endpoint)?;
+            peers.push(Peer {
+                keys,
+                endpoint: peer.endpoint,
+                neighbor: None,
+                session: None,
+                pending: None,
+                rekey_at: Instant::now(),
+            });
+        }
+        Ok(Engine {
+            our_addresses: config.interface.declared_addresses(),
+            config,
+            secrets,
+            our_mac,
+            peers,
+            mac_to_peer: HashMap::new(),
+            ip_to_mac: HashMap::new(),
+            token_cache: TokenCache::new(),
+            discovery_limiter: HashMap::new(),
+            actions: Vec::new(),
+        })
+    }
+
+    /// This node's identity key.
+    pub fn identity(&self) -> PeerId {
+        self.secrets.identity()
+    }
+
+    /// This node's declared MAC.
+    pub fn our_mac(&self) -> Mac {
+        self.our_mac
+    }
+
+    /// Whether a session with the given peer is established.
+    pub fn session_established(&self, peer: &PeerId) -> bool {
+        self.peer(peer).is_some_and(|p| p.session.is_some())
+    }
+
+    /// The endpoint this node currently sends to for the given peer.
+    pub fn endpoint_of(&self, peer: &PeerId) -> Option<SocketAddr> {
+        self.peer(peer).and_then(|p| p.endpoint)
+    }
+
+    /// The neighbour facts declared by the given peer.
+    pub fn neighbor_of(&self, peer: &PeerId) -> Option<(Option<Mac>, Vec<IpAddr>)> {
+        self.peer(peer).map(|p| match &p.neighbor {
+            Some(facts) => (facts.mac, facts.addresses.clone()),
+            None => (None, Vec::new()),
+        })
+    }
+
+    fn peer(&self, peer: &PeerId) -> Option<&Peer> {
+        self.peers.iter().find(|p| &p.keys.id == peer)
+    }
+
+    /// Handle one underlay datagram.
+    pub fn on_udp_packet(&mut self, now: Instant, from: SocketAddr, bytes: &[u8]) {
+        // The ciphertext of a data packet is uniform, so its first byte
+        // can collide with a control discriminator. A packet from the
+        // address a session runs with is therefore decrypted as data
+        // first; a rekey initiation arrives from that same address,
+        // and only a data attempt that fails every counter candidate
+        // falls through to control parsing.
+        let Some(idx) = self
+            .peers
+            .iter()
+            .position(|p| p.endpoint == Some(from) && p.session.is_some())
+        else {
+            self.dispatch_control(now, from, bytes);
+            return;
+        };
+        if self.try_deliver_data(idx, bytes) {
+            return;
+        }
+        self.dispatch_control(now, from, bytes);
+    }
+
+    /// Route a packet by its first byte as a control message.
+    fn dispatch_control(&mut self, now: Instant, from: SocketAddr, bytes: &[u8]) {
+        match bytes.first() {
+            Some(&wire::MSG_INITIATION) => self.on_initiation(now, from, bytes),
+            Some(&wire::MSG_RESPONSE) => self.on_response(now, from, bytes),
+            _ => trace!("drop: neither a parsable control message nor decryptable data"),
+        }
+    }
+
+    /// Handle one Ethernet frame from the local TAP device.
+    pub fn on_tap_frame(&mut self, now: Instant, frame_bytes: &[u8]) {
+        let Some(eth) = frame::parse(frame_bytes) else {
+            debug!("drop: short frame from the TAP device");
+            return;
+        };
+        if eth.ethertype < frame::MIN_ETHERTYPE {
+            debug!("drop: 802.3 length framing never enters the protocol");
+            return;
+        }
+        if eth.dst == self.our_mac {
+            trace!("drop: frame addressed to this node's own MAC");
+            return;
+        }
+        if frame::is_group_address(&eth.dst) {
+            self.on_group_frame(now, &eth);
+            return;
+        }
+        let Some(&idx) = self.mac_to_peer.get(&eth.dst) else {
+            debug!(
+                dst = frame::format_mac(&eth.dst),
+                "drop: no neighbour owns the destination MAC; starting discovery"
+            );
+            self.trigger_discovery(now, DiscoveryKey::Mac(eth.dst));
+            return;
+        };
+        if self.peers[idx].session.is_none() {
+            debug!(
+                peer = hex::encode(self.peers[idx].keys.id),
+                "drop: no session yet; initiating"
+            );
+            self.initiate(idx, now);
+            return;
+        }
+        let Some(to) = self.peers[idx].endpoint else {
+            trace!("drop: session without an endpoint");
+            return;
+        };
+        let Some(session) = self.peers[idx].session.as_mut() else {
+            return;
+        };
+        let packet = session.seal_frame(eth.ethertype, eth.payload);
+        self.actions.push(Action::SendPacket { to, bytes: packet });
+    }
+
+    /// Advance timers: pending retries, retry expiry, and the periodic
+    /// re-handshake.
+    pub fn on_tick(&mut self, now: Instant) {
+        for idx in 0..self.peers.len() {
+            self.step_pending(idx, now);
+            self.step_rekey(idx, now);
+        }
+    }
+
+    /// Drain the actions the engine buffered.
+    pub fn take_actions(&mut self) -> Vec<Action> {
+        std::mem::take(&mut self.actions)
+    }
+
+    fn step_pending(&mut self, idx: usize, now: Instant) {
+        let mut retry = None;
+        let mut expired = false;
+        if let Some(pending) = self.peers[idx].pending.as_mut() {
+            if now >= pending.deadline {
+                if pending.retries_left > 0 {
+                    pending.retries_left -= 1;
+                    pending.deadline = now + self.config.session.retry_period;
+                    retry = Some(pending.bytes.clone());
+                } else {
+                    expired = true;
+                }
+            }
+        }
+        if expired {
+            debug!(
+                peer = hex::encode(self.peers[idx].keys.id),
+                "pending handshake expired; waiting for the next trigger"
+            );
+            self.peers[idx].pending = None;
+        }
+        if let Some(bytes) = retry {
+            if let Some(to) = self.peers[idx].endpoint {
+                self.actions.push(Action::SendPacket { to, bytes });
+            }
+        }
+    }
+
+    fn step_rekey(&mut self, idx: usize, now: Instant) {
+        let due = self.peers[idx]
+            .session
+            .as_ref()
+            .is_some_and(|_session| now >= self.peers[idx].rekey_at);
+        if !due {
+            return;
+        }
+        let period = match self.peers[idx].session.as_ref().map(|s| s.role) {
+            Some(Role::Initiator) => self.config.session.handshake_period,
+            _ => self.config.session.responder_period(),
+        };
+        self.peers[idx].rekey_at = now + period;
+        self.initiate(idx, now);
+    }
+
+    fn on_group_frame(&mut self, now: Instant, eth: &EthFrameView<'_>) {
+        match eth.ethertype {
+            frame::ETHERTYPE_ARP => {
+                let Some(request) = arp::parse_request(eth) else {
+                    trace!("drop: broadcast frame that is not a parsable ARP request");
+                    return;
+                };
+                let target = IpAddr::V4(request.target_ip);
+                if let Some(&mac) = self.ip_to_mac.get(&target) {
+                    info!(ip = %target, "answering ARP from the neighbour cache");
+                    self.actions.push(Action::WriteFrame {
+                        frame: arp::build_reply(&request, mac),
+                    });
+                } else {
+                    debug!(ip = %target, "ARP for an unknown address; starting discovery");
+                    self.trigger_discovery(now, DiscoveryKey::Ip(target));
+                }
+            }
+            frame::ETHERTYPE_IPV6 => {
+                let Some(ns) = ndp::parse_solicitation(eth) else {
+                    trace!("drop: multicast frame that is not a neighbour solicitation");
+                    return;
+                };
+                let target = IpAddr::V6(ns.target);
+                if let Some(&mac) = self.ip_to_mac.get(&target) {
+                    info!(ip = %target, "answering NDP from the neighbour cache");
+                    self.actions.push(Action::WriteFrame {
+                        frame: ndp::build_advertisement(&ns, mac),
+                    });
+                } else {
+                    debug!(ip = %target, "NDP for an unknown address; starting discovery");
+                    self.trigger_discovery(now, DiscoveryKey::Ip(target));
+                }
+            }
+            _ => {
+                trace!("drop: broadcast or multicast frame the overlay does not carry");
+            }
+        }
+    }
+
+    /// Decrypt one data packet under the session of peer `idx` and
+    /// write the reconstructed frame. Returns whether the packet was
+    /// delivered.
+    fn try_deliver_data(&mut self, idx: usize, packet: &[u8]) -> bool {
+        if packet.len() < 2 + sizes::AES_TAG {
+            trace!("drop: data packet shorter than an EtherType and a tag");
+            return false;
+        }
+        let Some(peer_mac) = self.peers[idx].neighbor.as_ref().and_then(|n| n.mac) else {
+            trace!("drop: peer declared no MAC to reconstruct the frame with");
+            return false;
+        };
+        let Some(session) = self.peers[idx].session.as_mut() else {
+            return false;
+        };
+        let Some((ethertype, payload)) = session.open_packet(packet) else {
+            debug!(
+                peer = hex::encode(self.peers[idx].keys.id),
+                "drop: data packet failed every counter candidate"
+            );
+            return false;
+        };
+        let frame = frame::reconstruct(ethertype, &payload, self.our_mac, peer_mac);
+        self.actions.push(Action::WriteFrame { frame });
+        true
+    }
+
+    fn on_initiation(&mut self, now: Instant, from: SocketAddr, bytes: &[u8]) {
+        let initiation = match Initiation::decode(bytes) {
+            Ok(initiation) => initiation,
+            Err(error) => {
+                debug!(%error, "drop: malformed initiation");
+                return;
+            }
+        };
+        let Some(idx) = self
+            .peers
+            .iter()
+            .position(|p| p.keys.id == initiation.initiator)
+        else {
+            debug!("drop: initiator is not in the whitelist");
+            return;
+        };
+        if self.token_cache.contains(&initiation.token) {
+            trace!("drop: duplicate initiation token");
+            return;
+        }
+        if self.peers[idx]
+            .session
+            .as_ref()
+            .is_some_and(|s| s.token == initiation.token)
+        {
+            trace!("drop: initiation for the session this token produced");
+            return;
+        }
+        // Crossed initiations: keep the lower token. If our pending
+        // token is lower, ignore the incoming one; if it is higher,
+        // abandon ours and answer.
+        if self.peers[idx]
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.message.token < initiation.token)
+        {
+            trace!("drop: crossed initiation with the higher token");
+            return;
+        }
+        let our_id = self.secrets.identity();
+        let transcript = initiation.transcript(&our_id);
+        if let Err(error) =
+            crypto::verify_transcript(&initiation.initiator, &transcript, &initiation.signature)
+        {
+            debug!(%error, "drop: initiation signature rejected");
+            return;
+        }
+        let kem_shared = match self.secrets.decapsulate(&initiation.kem_ciphertext) {
+            Ok(shared) => shared,
+            Err(error) => {
+                debug!(%error, "drop: malformed ML-KEM ciphertext");
+                return;
+            }
+        };
+        let responder_secrets = match ResponderSecrets::generate(&initiation.ephemeral) {
+            Ok(secrets) => secrets,
+            Err(error) => {
+                debug!(%error, "drop: malformed ephemeral key");
+                return;
+            }
+        };
+        let addresses = AddressList(self.our_addresses.clone());
+        let fields = ResponseFields {
+            responder: &our_id,
+            ephemeral: &responder_secrets.ephemeral_public,
+            mac: Some(self.our_mac),
+            addresses: &addresses,
+        };
+        let transcript = Response::transcript(&initiation, &fields);
+        let (keys, confirmation) =
+            crypto::derive_session_keys(responder_secrets.x25519_shared, kem_shared, &transcript);
+        let signature = self.secrets.sign(&transcript).to_bytes();
+        let response = Response {
+            token: initiation.token,
+            responder: our_id,
+            ephemeral: responder_secrets.ephemeral_public,
+            mac: Some(self.our_mac),
+            addresses,
+            signature,
+            confirmation,
+        };
+        if self.peers[idx].pending.is_some() {
+            debug!(
+                peer = hex::encode(self.peers[idx].keys.id),
+                "crossed initiation: answering the lower token"
+            );
+        }
+        self.install_session(idx, keys, Role::Responder, initiation.token, now);
+        self.peers[idx].endpoint = Some(from);
+        self.install_neighbor_facts(idx, initiation.mac, initiation.addresses.addresses());
+        self.token_cache.insert(initiation.token);
+        self.peers[idx].pending = None;
+        info!(
+            peer = hex::encode(self.peers[idx].keys.id),
+            endpoint = %from,
+            "session established as responder"
+        );
+        self.actions.push(Action::SendPacket {
+            to: from,
+            bytes: response.encode(),
+        });
+    }
+
+    fn on_response(&mut self, now: Instant, from: SocketAddr, bytes: &[u8]) {
+        let response = match Response::decode(bytes) {
+            Ok(response) => response,
+            Err(error) => {
+                debug!(%error, "drop: malformed response");
+                return;
+            }
+        };
+        let Some(idx) = self.peers.iter().position(|p| {
+            p.pending
+                .as_ref()
+                .is_some_and(|pending| pending.message.token == response.token)
+        }) else {
+            trace!("drop: response matches no pending handshake");
+            return;
+        };
+        if self.peers[idx].keys.id != response.responder {
+            trace!("drop: response from an unexpected identity");
+            return;
+        }
+        // Verify and derive with the pending data before installing
+        // anything.
+        let verification = {
+            let pending = self.peers[idx].pending.as_ref().expect("checked above");
+            let fields = ResponseFields {
+                responder: &response.responder,
+                ephemeral: &response.ephemeral,
+                mac: response.mac,
+                addresses: &response.addresses,
+            };
+            let transcript = Response::transcript(&pending.message, &fields);
+            let x25519_shared =
+                match crypto::initiator_shared(&pending.secrets, &response.ephemeral) {
+                    Ok(shared) => shared,
+                    Err(error) => {
+                        debug!(%error, "drop: malformed ephemeral key");
+                        return;
+                    }
+                };
+            crypto::verify_transcript(&response.responder, &transcript, &response.signature)
+                .is_ok()
+                .then(|| {
+                    let (keys, confirmation) = crypto::derive_session_keys(
+                        x25519_shared,
+                        pending.secrets.kem_shared,
+                        &transcript,
+                    );
+                    (keys, confirmation)
+                })
+        };
+        let Some((keys, confirmation)) = verification else {
+            debug!("drop: response signature rejected");
+            return;
+        };
+        if confirmation != response.confirmation {
+            debug!("drop: response confirmation mismatch");
+            return;
+        }
+        self.install_session(idx, keys, Role::Initiator, response.token, now);
+        self.peers[idx].endpoint = Some(from);
+        self.install_neighbor_facts(idx, response.mac, response.addresses.addresses());
+        self.token_cache.insert(response.token);
+        self.peers[idx].pending = None;
+        info!(
+            peer = hex::encode(self.peers[idx].keys.id),
+            endpoint = %from,
+            "session established as initiator"
+        );
+    }
+
+    fn initiate(&mut self, idx: usize, now: Instant) {
+        if self.peers[idx].pending.is_some() {
+            return;
+        }
+        let Some(to) = self.peers[idx].endpoint else {
+            trace!("no endpoint and no session: waiting for the peer to initiate");
+            return;
+        };
+        let secrets = match InitiatorSecrets::generate(&self.peers[idx].keys) {
+            Ok(secrets) => secrets,
+            Err(error) => {
+                debug!(%error, "cannot generate initiation material");
+                return;
+            }
+        };
+        let our_id = self.secrets.identity();
+        let mut message = Initiation::build(
+            &secrets,
+            &our_id,
+            Some(self.our_mac),
+            AddressList(self.our_addresses.clone()),
+        );
+        message.sign(&self.secrets, &self.peers[idx].keys.id);
+        let bytes = message.encode();
+        self.peers[idx].pending = Some(PendingInit {
+            secrets,
+            message,
+            bytes: bytes.clone(),
+            deadline: now + self.config.session.retry_period,
+            retries_left: self.config.session.retry_max,
+        });
+        info!(
+            peer = hex::encode(self.peers[idx].keys.id),
+            endpoint = %to,
+            "initiation sent"
+        );
+        self.actions.push(Action::SendPacket { to, bytes });
+    }
+
+    fn install_session(
+        &mut self,
+        idx: usize,
+        keys: SessionKeys,
+        role: Role,
+        token: Token,
+        now: Instant,
+    ) {
+        let replaced = self.peers[idx].session.take();
+        self.peers[idx].session = Some(Session::new(keys, role, token, now));
+        self.peers[idx].rekey_at = now
+            + match role {
+                Role::Initiator => self.config.session.handshake_period,
+                Role::Responder => self.config.session.responder_period(),
+            };
+        if replaced.is_some() {
+            info!(
+                peer = hex::encode(self.peers[idx].keys.id),
+                "session replaced"
+            );
+        }
+    }
+
+    fn install_neighbor_facts(&mut self, idx: usize, mac: Option<Mac>, addresses: &[IpAddr]) {
+        let old = self.peers[idx].neighbor.clone();
+        let same = old
+            .as_ref()
+            .is_some_and(|old| old.mac == mac && old.addresses == addresses);
+        if same {
+            return;
+        }
+        if let Some(old) = &old {
+            if let Some(old_mac) = old.mac {
+                self.mac_to_peer.remove(&old_mac);
+            }
+            for ip in &old.addresses {
+                self.ip_to_mac.remove(ip);
+            }
+        }
+        self.peers[idx].neighbor = Some(NeighborFacts {
+            mac,
+            addresses: addresses.to_vec(),
+        });
+        if let Some(mac) = mac {
+            self.mac_to_peer.insert(mac, idx);
+            for ip in addresses {
+                self.ip_to_mac.insert(*ip, mac);
+                self.actions.push(Action::InstallNeighbor { ip: *ip, mac });
+            }
+        }
+        info!(
+            peer = hex::encode(self.peers[idx].keys.id),
+            mac = mac.map(|m| frame::format_mac(&m)),
+            addresses = ?addresses,
+            "neighbour facts updated"
+        );
+    }
+
+    fn trigger_discovery(&mut self, now: Instant, key: DiscoveryKey) {
+        if let Some(last) = self.discovery_limiter.get(&key) {
+            if now.duration_since(*last) < DISCOVERY_LIMIT {
+                trace!("discovery already triggered for this destination");
+                return;
+            }
+        }
+        self.discovery_limiter.insert(key, now);
+        debug!("starting discovery handshakes toward peers without sessions");
+        for idx in 0..self.peers.len() {
+            if self.peers[idx].session.is_none() {
+                self.initiate(idx, now);
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for Engine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Engine")
+            .field("identity", &hex::encode(self.identity()))
+            .field("peers", &self.peers.len())
+            .finish_non_exhaustive()
+    }
+}

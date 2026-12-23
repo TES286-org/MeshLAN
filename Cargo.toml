@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = ["crates/mlan-core", "crates/mlan"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+rust-version = "1.75"
+
+[workspace.lints.rust]
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# Three pedantic lints produce more noise than value here: the
+# must-use candidates are query helpers, and the Errors and Panics
+# sections duplicate what the types already say.
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+too_many_lines = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

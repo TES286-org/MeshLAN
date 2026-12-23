@@ -21,4 +21,10 @@ versioning.
 - Documentation set: architecture, configuration reference, security
   model, status, and roadmap.
 
+### Fixed
+
+- Data packets whose ciphertext collides with a control discriminator
+  in their first byte are delivered instead of dropped: packets from
+  an address with a session decrypt as data before control parsing.
+
 [Keep a Changelog]: https://keepachangelog.com/en/1.1.0/

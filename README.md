@@ -44,9 +44,9 @@ MeshLAN builds with the Rust toolchain:
 cargo build --release
 ```
 
-The resulting binary is `target/release/mlan`. Linux needs the `ip` and
-`ethtool` utilities from iproute2 only for the test scripts; the daemon
-itself talks netlink directly.
+The resulting binary is `target/release/mlan`. The kernel-level test
+script additionally uses `ip`, `ping`, and `mktemp` from iproute2,
+iputils, and coreutils; the daemon itself talks netlink directly.
 
 ## Quick start
 

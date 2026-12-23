@@ -1,0 +1,138 @@
+//! Platform layer: the overlay interface and the neighbour control.
+//!
+//! Every platform turns its virtual Ethernet device into the same
+//! channel plumbing: a receiver that yields frames the local kernel
+//! sent, a sender that writes frames back onto the device, and a
+//! sender that installs permanent neighbour entries. See
+//! `docs/ARCHITECTURE.md`.
+
+use std::net::IpAddr;
+use std::time::Duration;
+
+use tokio::sync::mpsc;
+
+use mlan_core::{IpNet, Mac};
+
+/// The overlay interface as the daemon sees it.
+#[derive(Debug)]
+pub struct InterfaceIo {
+    /// The device name on the system.
+    pub name: String,
+    /// The device's MAC address.
+    pub mac: Mac,
+    /// Frames the local kernel sends onto the overlay.
+    pub frames: mpsc::Receiver<Vec<u8>>,
+    /// Frames to write back onto the device.
+    pub writer: mpsc::Sender<Vec<u8>>,
+    /// Permanent neighbour entries to install on the device.
+    pub neighbors: mpsc::Sender<NeighborCommand>,
+}
+
+/// A neighbour entry the engine wants in the kernel's cache.
+#[derive(Debug, Clone, Copy)]
+pub struct NeighborCommand {
+    /// The overlay address.
+    pub ip: IpAddr,
+    /// The MAC it resolves to.
+    pub mac: Mac,
+}
+
+/// Channel capacities for the interface plumbing.
+mod capacity {
+    /// Frames from the kernel.
+    pub const FRAMES: usize = 1024;
+    /// Frames to the kernel.
+    pub const WRITER: usize = 1024;
+    /// Neighbour entries.
+    pub const NEIGHBORS: usize = 256;
+}
+
+/// How long a channel send may wait before the daemon gives up and
+/// drops the packet.
+const SEND_TIMEOUT: Duration = Duration::from_millis(100);
+
+#[cfg(target_os = "linux")]
+mod linux;
+
+/// The other end of a mock interface: what a test plays the local
+/// kernel with.
+#[derive(Debug)]
+pub struct MockKernel {
+    /// Feed frames as if the local kernel emitted them.
+    pub frames_tx: mpsc::Sender<Vec<u8>>,
+    /// Collect the frames the daemon writes onto the device.
+    pub written: mpsc::Receiver<Vec<u8>>,
+    /// Collect the neighbour entries the daemon installs.
+    pub neighbors_rx: mpsc::Receiver<NeighborCommand>,
+}
+
+/// Build a mock interface: the channels the daemon uses, with the
+/// test on the other end.
+pub fn mock() -> (InterfaceIo, MockKernel) {
+    let (frames_tx, frames) = mpsc::channel(capacity::FRAMES);
+    let (writer, written) = mpsc::channel(capacity::WRITER);
+    let (neighbors, neighbors_rx) = mpsc::channel(capacity::NEIGHBORS);
+    let io = InterfaceIo {
+        name: "mock0".into(),
+        mac: [0x02, 0x99, 0x99, 0x99, 0x99, 0x01],
+        frames,
+        writer,
+        neighbors,
+    };
+    (
+        io,
+        MockKernel {
+            frames_tx,
+            written,
+            neighbors_rx,
+        },
+    )
+}
+
+/// Open the overlay interface on this platform.
+///
+/// The daemon calls this once at startup; the returned channels stay
+/// alive as long as the returned [`InterfaceIo`] does.
+#[cfg(target_os = "linux")]
+pub async fn open_interface(
+    name: &str,
+    mac: Option<Mac>,
+    mtu: u16,
+    addresses: &[IpNet],
+) -> anyhow::Result<InterfaceIo> {
+    crate::platform::linux::open(name, mac, mtu, addresses).await
+}
+
+/// Open the overlay interface on platforms without a layer-2 device
+/// integration yet.
+#[cfg(not(target_os = "linux"))]
+pub async fn open_interface(
+    _name: &str,
+    _mac: Option<Mac>,
+    _mtu: u16,
+    _addresses: &[IpNet],
+) -> anyhow::Result<InterfaceIo> {
+    anyhow::bail!(
+        "this platform has no layer-2 interface support yet; \
+         see docs/STATUS.md and docs/ROADMAP.md"
+    )
+}
+
+/// Send one frame to the interface writer with a bound wait.
+pub async fn write_frame(writer: &mpsc::Sender<Vec<u8>>, frame: Vec<u8>) {
+    use tokio::time::timeout;
+    if timeout(SEND_TIMEOUT, writer.send(frame)).await.is_err() {
+        tracing::debug!("drop: the interface writer fell behind");
+    }
+}
+
+/// Send one neighbour command with a bound wait.
+pub async fn install_neighbor(neighbors: &mpsc::Sender<NeighborCommand>, command: NeighborCommand) {
+    use tokio::time::timeout;
+    if timeout(SEND_TIMEOUT, neighbors.send(command))
+        .await
+        .is_err()
+    {
+        tracing::debug!("drop: the neighbour worker fell behind");
+    }
+}

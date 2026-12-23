@@ -29,9 +29,9 @@ the timers. It is a plain struct with no locks and no I/O:
 
 ```rust
 impl Engine {
-    pub fn new(config: NodeConfig, keys: NodeKeys) -> Engine;
-    pub fn on_udp_packet(&mut self, from: SocketAddr, bytes: &[u8]);
-    pub fn on_tap_frame(&mut self, frame: &[u8]);
+    pub fn new(config: NodeConfig, secrets: NodeSecrets, our_mac: Mac) -> Result<Engine, Error>;
+    pub fn on_udp_packet(&mut self, now: Instant, from: SocketAddr, bytes: &[u8]);
+    pub fn on_tap_frame(&mut self, now: Instant, frame_bytes: &[u8]);
     pub fn on_tick(&mut self, now: Instant);
     pub fn take_actions(&mut self) -> Vec<Action>;
 }
@@ -47,7 +47,6 @@ pub enum Action {
     SendPacket { to: SocketAddr, bytes: Vec<u8> },
     WriteFrame { frame: Vec<u8> },
     InstallNeighbor { ip: IpAddr, mac: Mac },
-    LogEvent { event: Event },
 }
 ```
 
@@ -78,28 +77,24 @@ taken.
 
 ## Platform layer
 
-`mlan::platform` defines the interface contract that each operating
-system implements and picks an implementation at build time:
-
-```rust
-pub trait VirtualInterface {
-    fn read_frame(&mut self, out: &mut [u8]) -> io::Result<Option<usize>>;
-    fn write_frame(&mut self, frame: &[u8]) -> io::Result<()>;
-    fn name(&self) -> &str;
-    fn mac(&self) -> Mac;
-}
-```
+`mlan::platform` gives every operating system the same interface
+plumbing, the `InterfaceIo` struct: a receiver that yields the frames
+the local kernel sends, a sender that writes frames back onto the
+device, and a sender that installs permanent neighbour entries.
+`platform::open_interface` builds it once at startup.
 
 The Linux implementation creates a TAP device with the `TUNSETIFF`
 ioctl (`IFF_TAP | IFF_NO_PI`), which yields one Ethernet frame per
 read and one frame per write. The daemon then brings the link up,
 assigns the configured addresses, and sets the MTU over netlink; the
 neighbour cache also writes permanent neighbour entries over netlink
-as sessions come up.
+as sessions come up. `platform::mock` builds the same plumbing with
+channels only, which the integration tests use.
 
 The Windows and macOS builds compile the same daemon around the
-engine, but their interface layer reports `Unsupported` at startup.
-`docs/ROADMAP.md` records the plan for both.
+engine, but their `open_interface` refuses to start with an error that
+points at `docs/STATUS.md`. `docs/ROADMAP.md` records the plan for
+both.
 
 ## Key material
 
