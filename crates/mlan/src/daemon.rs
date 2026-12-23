@@ -16,7 +16,7 @@ use mlan_core::{Mac, NodeConfig};
 
 use crate::config::Network;
 use crate::platform::{self, InterfaceIo, NeighborCommand};
-use crate::transport::SocketSet;
+use crate::transport::{ReceiveBatch, SocketSet};
 
 /// The events the engine loop consumes.
 enum Event {
@@ -32,10 +32,6 @@ enum Event {
 
 /// How often the timer drives `Engine::on_tick`.
 const TICK_PERIOD: Duration = Duration::from_millis(250);
-
-/// The read buffer for underlay datagrams: the largest initiation plus
-/// margin.
-const UDP_BUFFER: usize = 65535;
 
 /// Run every network of the configuration.
 ///
@@ -131,26 +127,26 @@ pub async fn drive(
 
     let (events_tx, mut events_rx) = mpsc::channel::<Event>(1024);
 
-    // Underlay receive task, one per bound socket.
+    // Underlay receive task, one per bound socket. Each task keeps
+    // one receive batch, so a burst of datagrams costs one batched
+    // call and one walk of the results.
     for socket in sockets.sockets() {
         let socket = std::sync::Arc::clone(socket);
         let udp_events = events_tx.clone();
         tokio::spawn(async move {
-            let mut buffer = vec![0u8; UDP_BUFFER];
+            let mut batch = ReceiveBatch::new();
             loop {
-                match socket.recv_from(&mut buffer).await {
-                    Ok((count, from)) => {
-                        if udp_events
-                            .send(Event::Udp(from, buffer[..count].to_vec()))
-                            .await
-                            .is_err()
-                        {
-                            break;
+                match socket.receive_burst(&mut batch).await {
+                    Ok(items) => {
+                        for (from, bytes) in items {
+                            if udp_events.send(Event::Udp(from, bytes)).await.is_err() {
+                                return;
+                            }
                         }
                     }
                     Err(error) => {
                         warn!(%error, "underlay receive failed");
-                        break;
+                        return;
                     }
                 }
             }
@@ -194,7 +190,8 @@ pub async fn drive(
         }
     });
 
-    // Engine loop.
+    // Engine loop. The actions of one event leave in batches: the
+    // datagrams of a flood or a burst cross in one group per family.
     let writer = io.writer;
     let neighbors = io.neighbors;
     while let Some(event) = events_rx.recv().await {
@@ -205,19 +202,21 @@ pub async fn drive(
             Event::Mac(mac) => engine.on_mac_change(now, mac),
             Event::Tick(tick) => engine.on_tick(tick),
         }
+        let mut packets = Vec::new();
         for action in engine.take_actions() {
             match action {
-                mlan_core::Action::SendPacket { to, bytes } => {
-                    if let Err(error) = sockets.send_to(to, &bytes).await {
-                        warn!(%error, to = %to, "underlay send failed");
-                    }
-                }
+                mlan_core::Action::SendPacket { to, bytes } => packets.push((to, bytes)),
                 mlan_core::Action::WriteFrame { frame } => {
                     platform::write_frame(&writer, frame).await;
                 }
                 mlan_core::Action::InstallNeighbor { ip, mac } => {
                     platform::install_neighbor(&neighbors, NeighborCommand { ip, mac }).await;
                 }
+            }
+        }
+        if !packets.is_empty() {
+            if let Err(error) = sockets.send_batch(&packets).await {
+                warn!(%error, "underlay send failed");
             }
         }
     }

@@ -36,6 +36,13 @@ versioning.
   reflects back, and never re-forwards frames that arrived over the
   overlay. Protocols such as DHCP and mDNS now work across the
   overlay; see `docs/PROTOCOL.md` for the form and the loop rules.
+- Batched underlay IO on Linux: `sendmmsg` carries the datagrams of
+  one engine event in groups of up to 32 per family, and `recvmmsg`
+  fills a receive batch per readiness, so a burst of traffic costs a
+  constant number of syscalls. The TAP reader drains every queued
+  frame per readiness and the TAP writer drains the queued frames per
+  writability. The other platforms keep one call per datagram behind
+  the same interface.
 
 ### Fixed
 

@@ -6,6 +6,7 @@
 //! addresses, and installs permanent neighbour entries, all over
 //! netlink. See `docs/ARCHITECTURE.md`.
 
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
@@ -213,25 +214,35 @@ fn spawn_tap_tasks(
                     break;
                 }
             };
-            let read = guard
-                .try_io(|inner| inner.get_ref().read(&mut buffer))
-                .map(|result| match result {
-                    Ok(count) => Ok(count),
-                    Err(error) => Err(error),
-                });
-            match read {
-                Ok(Ok(count)) if count > 0 => {
-                    if frames_tx.send(buffer[..count].to_vec()).await.is_err() {
-                        break;
+            // Drain the device: one readiness wait covers every frame
+            // the kernel queued, up to the read budget that keeps one
+            // task from monopolising the runtime between awaits.
+            let mut drained = 0;
+            loop {
+                let read = guard
+                    .try_io(|inner| inner.get_ref().read(&mut buffer))
+                    .map(|result| match result {
+                        Ok(count) => Ok(count),
+                        Err(error) => Err(error),
+                    });
+                match read {
+                    Ok(Ok(count)) if count > 0 => {
+                        if frames_tx.send(buffer[..count].to_vec()).await.is_err() {
+                            return;
+                        }
+                        drained += 1;
+                        if drained >= TAP_READ_BUDGET {
+                            break;
+                        }
                     }
+                    Ok(Ok(_)) => return,
+                    Ok(Err(error)) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Ok(Err(error)) => {
+                        debug!(%error, "TAP read failed");
+                        return;
+                    }
+                    Err(_would_block) => break,
                 }
-                Ok(Ok(_)) => break,
-                Ok(Err(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-                Ok(Err(error)) => {
-                    debug!(%error, "TAP read failed");
-                    break;
-                }
-                Err(_would_block) => {}
             }
         }
     });
@@ -246,28 +257,47 @@ fn spawn_tap_tasks(
                 return;
             }
         };
+        // Drain the channel: every frame already queued crosses in
+        // one pass, and the writer re-awaits writability only when the
+        // device actually refuses.
         while let Some(frame) = writer_rx.recv().await {
-            let mut guard = match async_writer.writable().await {
-                Ok(guard) => guard,
-                Err(error) => {
-                    debug!(%error, "TAP write readiness closed");
-                    break;
+            let mut queue = VecDeque::from([frame]);
+            while queue.len() < TAP_WRITE_BUDGET {
+                match writer_rx.try_recv() {
+                    Ok(frame) => queue.push_back(frame),
+                    Err(_) => break,
                 }
-            };
-            let written = guard
-                .try_io(|inner| inner.get_ref().write(&frame))
-                .map(|result| match result {
-                    Ok(count) => Ok(count),
-                    Err(error) => Err(error),
-                });
-            match written {
-                Ok(Ok(count)) if count == frame.len() => {}
-                Ok(Ok(_)) => debug!("drop: partial TAP write"),
-                Ok(Err(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-                Ok(Err(error)) => {
-                    debug!(%error, "TAP write failed");
+            }
+            for frame in queue {
+                'frame: loop {
+                    let mut guard = match async_writer.writable().await {
+                        Ok(guard) => guard,
+                        Err(error) => {
+                            debug!(%error, "TAP write readiness closed");
+                            return;
+                        }
+                    };
+                    let written =
+                        guard
+                            .try_io(|inner| inner.get_ref().write(&frame))
+                            .map(|result| match result {
+                                Ok(count) => Ok(count),
+                                Err(error) => Err(error),
+                            });
+                    match written {
+                        Ok(Ok(count)) if count == frame.len() => break 'frame,
+                        Ok(Ok(_)) => {
+                            debug!("drop: partial TAP write");
+                            break 'frame;
+                        }
+                        Ok(Err(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                        Ok(Err(error)) => {
+                            debug!(%error, "TAP write failed");
+                            break 'frame;
+                        }
+                        Err(_would_block) => {}
+                    }
                 }
-                Err(_would_block) => {}
             }
         }
     });
@@ -292,6 +322,14 @@ fn spawn_tap_tasks(
 
 /// How often the MAC watch thread reads the interface address.
 const MAC_WATCH_PERIOD: Duration = Duration::from_millis(500);
+
+/// How many frames one readiness wait drains from the TAP device
+/// before the reader re-awaits, so one burst cannot monopolise the
+/// task between channel sends.
+const TAP_READ_BUDGET: usize = 64;
+
+/// How many queued frames one writer pass drains from the channel.
+const TAP_WRITE_BUDGET: usize = 256;
 
 /// Read the interface MAC until the channel closes, reporting each
 /// change to the daemon.

@@ -76,21 +76,27 @@ timers without sleeping.
 `mlan::daemon` assembles one tokio runtime task set per network
 around the engine:
 
-- **UDP tasks** — one per bound socket of the network's socket set,
-  reading datagrams and forwarding `(SocketAddr, bytes)` pairs to the
-  engine task.
-- **TAP task** — owns the interface file descriptor, reads Ethernet
-  frames, and forwards them to the engine task.
+- **UDP tasks** — one per bound socket of the network's socket set.
+  Each task owns one receive batch and fills it per readiness: one
+  `recvmmsg` call on Linux, one `recv_from` elsewhere. The datagrams
+  of a burst reach the engine task as one item per datagram.
+- **TAP task** — owns the interface file descriptor. One readiness
+  wait drains every frame the kernel queued, up to a budget that keeps
+  one burst from monopolising the task between channel sends.
 - **Timer task** — calls `on_tick` at a fixed interval, which is
   granular enough for the seconds-scale timers the protocol uses.
 - **Engine task** — runs the engine under a channel multiplexer, drains
   actions, and executes them against the socket set, the TAP device,
-  and the netlink connection.
+  and the netlink connection. The datagrams of one event leave in one
+  group per family: one `sendmmsg` call carries up to 32 of them on
+  Linux, so a flood or a burst costs a constant number of syscalls.
 
 The UDP and TAP tasks never share state with the engine task; the
 bound channels in between are the only coupling. A datagram costs one
 channel hop and one engine call on the hot path, and no lock is ever
-taken.
+taken. The TAP writer drains the frames the engine queued in one pass
+per writability, so a received burst costs one channel wait instead of
+one per frame.
 
 ## Several networks in one process
 
