@@ -34,7 +34,7 @@ jobs:
         run: |
           mkdir -p dist
           cp target/release/mlan "dist/${{ matrix.artifact }}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
           path: dist/
