@@ -45,6 +45,12 @@ versioning.
   The platform layer now watches the device address, and the engine
   redeclares a change with an immediate handshake; until that lands,
   the frames in flight are lost and upper layers retransmit them.
+- The kernel-level test runs both of its nodes on one host, so the
+  kernel dropped the arriving overlay packets as martian local
+  sources and silenced the IPv4 probes; the test enables
+  `accept_local` and a loose reverse-path check for its duration,
+  restores both afterwards, and dumps the daemon logs, the counters,
+  and the interface state on any failure.
 - Data packets whose ciphertext collides with a control discriminator
   in their first byte are delivered instead of dropped: packets from
   an address with a session decrypt as data before control parsing.
