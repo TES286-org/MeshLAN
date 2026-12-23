@@ -138,18 +138,26 @@ pub async fn open_interface(
     )
 }
 
-/// Send one frame, with its offload metadata, to the interface writer
-/// with a bound wait.
+/// Send one frame, with its offload metadata, to the interface writer.
+///
+/// A writer with room takes the frame without a wait; one that fell
+/// behind gets a bounded wait, and a timeout drops the frame rather
+/// than block the engine loop.
 pub async fn write_frame(
     writer: &mpsc::Sender<(Vec<u8>, mlan_core::frame::VnetHeader)>,
     frame: Vec<u8>,
     vnet: mlan_core::frame::VnetHeader,
 ) {
+    use tokio::sync::mpsc::error::TrySendError;
     use tokio::time::timeout;
-    if timeout(SEND_TIMEOUT, writer.send((frame, vnet)))
-        .await
-        .is_err()
-    {
+    let sent = match writer.try_send((frame, vnet)) {
+        Err(TrySendError::Full(item)) => item,
+        // A writer with room takes the frame, and a writer that is
+        // gone means the network is shutting down: nothing to wait
+        // for either way.
+        Ok(()) | Err(TrySendError::Closed(_)) => return,
+    };
+    if timeout(SEND_TIMEOUT, writer.send(sent)).await.is_err() {
         tracing::debug!("drop: the interface writer fell behind");
     }
 }

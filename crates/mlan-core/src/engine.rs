@@ -76,6 +76,10 @@ pub struct Engine {
     peers: Vec<Peer>,
     mac_to_peer: HashMap<Mac, usize>,
     ip_to_mac: HashMap<IpAddr, Mac>,
+    /// The underlay address of each peer, reversed, for the per-datagram
+    /// dispatch. An entry maps to the peer that last roamed onto the
+    /// address; the dispatch validates the entry before trusting it.
+    endpoint_peers: HashMap<SocketAddr, usize>,
     token_cache: TokenCache,
     discovery_limiter: HashMap<DiscoveryKey, Instant>,
     actions: Vec<Action>,
@@ -153,7 +157,8 @@ impl Engine {
         let our_id = secrets.identity();
         let mut peers = Vec::with_capacity(config.peers.len());
         let mut ids = HashSet::new();
-        for peer in &config.peers {
+        let mut endpoint_peers = HashMap::with_capacity(config.peers.len());
+        for (idx, peer) in config.peers.iter().enumerate() {
             if peer.id == our_id {
                 return Err(Error::config(
                     "the peer list contains this node's own identity",
@@ -163,6 +168,9 @@ impl Engine {
                 return Err(Error::config("duplicate peer identity"));
             }
             let keys = PeerKeys::parse(&peer.id, &peer.kem, peer.endpoint)?;
+            if let Some(endpoint) = peer.endpoint {
+                endpoint_peers.insert(endpoint, idx);
+            }
             peers.push(Peer {
                 keys,
                 endpoint: peer.endpoint,
@@ -180,6 +188,7 @@ impl Engine {
             peers,
             mac_to_peer: HashMap::new(),
             ip_to_mac: HashMap::new(),
+            endpoint_peers,
             token_cache: TokenCache::new(),
             discovery_limiter: HashMap::new(),
             actions: Vec::new(),
@@ -226,11 +235,7 @@ impl Engine {
         // first; a rekey initiation arrives from that same address,
         // and only a data attempt that fails every counter candidate
         // falls through to control parsing.
-        let Some(idx) = self
-            .peers
-            .iter()
-            .position(|p| p.endpoint == Some(from) && p.session.is_some())
-        else {
+        let Some(idx) = self.peer_by_endpoint(from) else {
             self.dispatch_control(now, from, bytes);
             return;
         };
@@ -238,6 +243,37 @@ impl Engine {
             return;
         }
         self.dispatch_control(now, from, bytes);
+    }
+
+    /// The peer a datagram from `from` belongs to, when that peer
+    /// holds a session. The endpoint map answers the common case in
+    /// one lookup; its entry names the peer that last roamed onto the
+    /// address, so a stale entry falls back to the walk.
+    fn peer_by_endpoint(&self, from: SocketAddr) -> Option<usize> {
+        if let Some(&idx) = self.endpoint_peers.get(&from) {
+            let peer = &self.peers[idx];
+            if peer.endpoint == Some(from) && peer.session.is_some() {
+                return Some(idx);
+            }
+        }
+        self.peers
+            .iter()
+            .position(|p| p.endpoint == Some(from) && p.session.is_some())
+    }
+
+    /// Record a peer's new endpoint in the dispatch map.
+    fn set_endpoint(&mut self, idx: usize, from: SocketAddr) {
+        if let Some(old) = self.peers[idx].endpoint {
+            if self
+                .endpoint_peers
+                .get(&old)
+                .is_some_and(|&mapped| mapped == idx)
+            {
+                self.endpoint_peers.remove(&old);
+            }
+        }
+        self.peers[idx].endpoint = Some(from);
+        self.endpoint_peers.insert(from, idx);
     }
 
     /// Route a packet by its first byte as a control message.
@@ -401,9 +437,17 @@ impl Engine {
         }
     }
 
-    /// Drain the actions the engine buffered.
+    /// Drain the actions the engine buffered, taking ownership of
+    /// them.
     pub fn take_actions(&mut self) -> Vec<Action> {
         std::mem::take(&mut self.actions)
+    }
+
+    /// Drain the actions the engine buffered into an iteration that
+    /// leaves the buffer's capacity in place, for the daemon loop that
+    /// drains after every event.
+    pub fn drain_actions(&mut self) -> std::vec::Drain<'_, Action> {
+        self.actions.drain(..)
     }
 
     fn step_pending(&mut self, idx: usize, now: Instant) {
@@ -697,7 +741,7 @@ impl Engine {
             );
         }
         self.install_session(idx, keys, Role::Responder, initiation.token, now);
-        self.peers[idx].endpoint = Some(from);
+        self.set_endpoint(idx, from);
         self.install_neighbor_facts(idx, initiation.mac, initiation.addresses.addresses());
         self.token_cache.insert(initiation.token);
         self.peers[idx].pending = None;
@@ -771,7 +815,7 @@ impl Engine {
             return;
         }
         self.install_session(idx, keys, Role::Initiator, response.token, now);
-        self.peers[idx].endpoint = Some(from);
+        self.set_endpoint(idx, from);
         self.install_neighbor_facts(idx, response.mac, response.addresses.addresses());
         self.token_cache.insert(response.token);
         self.peers[idx].pending = None;

@@ -409,11 +409,7 @@ fn seal(key: &TrafficKey, counter: u64, mut buffer: Vec<u8>) -> Vec<u8> {
 /// it, and stays untouched when it does not, so the caller can try
 /// the next candidate over the same buffer. Returns the decompressed
 /// packet, or `None` when the tag rejects it.
-pub(crate) fn open_data(
-    key: &TrafficKey,
-    counter: u64,
-    buffer: &mut [u8],
-) -> Option<Decompressed> {
+pub(crate) fn open_data(key: &TrafficKey, counter: u64, buffer: &mut [u8]) -> Option<Decompressed> {
     if buffer.len() < 2 + sizes::AES_TAG {
         return None;
     }
@@ -449,4 +445,3 @@ impl std::fmt::Debug for ResponderSecrets {
         f.debug_struct("ResponderSecrets").finish_non_exhaustive()
     }
 }
-

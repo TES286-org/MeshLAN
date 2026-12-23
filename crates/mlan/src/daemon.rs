@@ -19,12 +19,16 @@ use crate::platform::{self, InterfaceIo, NeighborCommand};
 use crate::transport::{ReceiveBatch, SocketSet};
 
 /// The events the engine loop consumes.
+///
+/// The underlay datagrams of one receive burst and the interface
+/// frames of one drain arrive as batches, so one channel hop carries
+/// a whole burst and one clock reading serves every packet of it.
 enum Event {
-    /// One datagram from the underlay.
-    Udp(SocketAddr, Vec<u8>),
-    /// One Ethernet frame from the local kernel, with the offload
-    /// metadata the platform layer read alongside it.
-    Tap(Vec<u8>, mlan_core::frame::VnetHeader),
+    /// One burst of datagrams from the underlay.
+    Udp(Vec<(SocketAddr, Vec<u8>)>),
+    /// One drain of Ethernet frames from the local kernel, with the
+    /// offload metadata the platform layer read alongside each.
+    Tap(Vec<(Vec<u8>, mlan_core::frame::VnetHeader)>),
     /// The interface MAC changed under the daemon.
     Mac(Mac),
     /// The clock tick.
@@ -171,7 +175,7 @@ pub async fn drive(
 
     // Underlay receive task, one per bound socket. Each task keeps
     // one receive batch, so a burst of datagrams costs one batched
-    // call and one walk of the results.
+    // call and one event to the engine loop.
     for socket in sockets.sockets() {
         let socket = std::sync::Arc::clone(socket);
         let udp_events = events_tx.clone();
@@ -180,10 +184,8 @@ pub async fn drive(
             loop {
                 match socket.receive_burst(&mut batch).await {
                     Ok(items) => {
-                        for (from, bytes) in items {
-                            if udp_events.send(Event::Udp(from, bytes)).await.is_err() {
-                                return;
-                            }
+                        if udp_events.send(Event::Udp(items)).await.is_err() {
+                            return;
                         }
                     }
                     Err(error) => {
@@ -199,8 +201,8 @@ pub async fn drive(
     let mut frames = io.frames;
     let tap_events = events_tx.clone();
     tokio::spawn(async move {
-        while let Some((frame, vnet)) = frames.recv().await {
-            if tap_events.send(Event::Tap(frame, vnet)).await.is_err() {
+        while let Some(frame) = frames.recv().await {
+            if tap_events.send(Event::Tap(vec![frame])).await.is_err() {
                 break;
             }
         }
@@ -233,19 +235,28 @@ pub async fn drive(
     });
 
     // Engine loop. The actions of one event leave in batches: the
-    // datagrams of a flood or a burst cross in one group per family.
+    // datagrams of a flood or a burst cross in one group per family,
+    // and the outgoing group survives across events.
     let writer = io.writer;
     let neighbors = io.neighbors;
+    let mut packets = Vec::new();
     while let Some(event) = events_rx.recv().await {
         let now = Instant::now();
         match event {
-            Event::Udp(from, bytes) => engine.on_udp_packet(now, from, &bytes),
-            Event::Tap(frame, vnet) => engine.on_tap_frame(now, &frame, vnet),
+            Event::Udp(datagrams) => {
+                for (from, bytes) in &datagrams {
+                    engine.on_udp_packet(now, *from, bytes);
+                }
+            }
+            Event::Tap(frames) => {
+                for (frame, vnet) in &frames {
+                    engine.on_tap_frame(now, frame, *vnet);
+                }
+            }
             Event::Mac(mac) => engine.on_mac_change(now, mac),
             Event::Tick(tick) => engine.on_tick(tick),
         }
-        let mut packets = Vec::new();
-        for action in engine.take_actions() {
+        for action in engine.drain_actions() {
             match action {
                 mlan_core::Action::SendPacket { to, bytes } => packets.push((to, bytes)),
                 mlan_core::Action::WriteFrame { frame, vnet } => {
@@ -260,6 +271,7 @@ pub async fn drive(
             if let Err(error) = sockets.send_batch(&packets).await {
                 warn!(%error, "underlay send failed");
             }
+            packets.clear();
         }
     }
 

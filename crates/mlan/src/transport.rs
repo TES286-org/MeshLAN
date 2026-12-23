@@ -17,11 +17,27 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use socket2::{Domain, Protocol, Socket, Type};
+use tracing::debug;
 
 /// How many datagrams one send or receive batch carries at most.
 /// Linux caps one scatter-gather list at `UIO_MAXIOV`, and the
 /// engine buffers far fewer actions per event than that.
 pub const DATAGRAM_BATCH: usize = 32;
+
+/// The requested depth of one underlay socket's buffers, in bytes.
+const SOCKET_BUFFER: usize = 4 * 1024 * 1024;
+
+/// How many times one send group retries after the output queue
+/// refuses it before the group is dropped.
+const SEND_RETRIES: usize = 8;
+
+/// Whether an underlay send error is transient: the queue refused the
+/// group and a retry can carry it. `EAGAIN` covers a full send buffer
+/// and `ENOBUFS` a full output queue — the loopback path reports the
+/// second under saturation.
+fn is_transient(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::WouldBlock || error.raw_os_error() == Some(libc::ENOBUFS)
+}
 
 /// The sockets of one network, by address family.
 #[derive(Debug, Clone)]
@@ -183,6 +199,11 @@ impl FamilySocket {
         };
         let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
         socket.set_nonblocking(true)?;
+        // Deep socket buffers keep a burst from costing the receiver a
+        // gap wider than the counter window: the kernel clamps each
+        // request to the system maximum, so the sizes are best effort.
+        socket.set_recv_buffer_size(SOCKET_BUFFER)?;
+        socket.set_send_buffer_size(SOCKET_BUFFER)?;
         if only_v6 {
             // Sharing the port with the IPv4 socket of the same network
             // requires this socket to refuse IPv4-mapped traffic.
@@ -268,6 +289,7 @@ impl FamilySocket {
                     let take = (packets.len() - sent).min(DATAGRAM_BATCH);
                     let slice = &packets[sent..sent + take];
                     let mut guard = fd.writable().await?;
+                    let mut transient = 0;
                     let advanced = loop {
                         match guard.try_io(|inner| {
                             // SAFETY: the batch lives for the duration of the
@@ -276,7 +298,27 @@ impl FamilySocket {
                         }) {
                             Ok(result) => match result {
                                 Ok(count) => break count,
-                                Err(error) => return Err(error),
+                                // A full output queue refused the group: the
+                                // queue drains on its own, so a yield and a
+                                // retry let the group through instead of
+                                // dropping it. A group the queue keeps
+                                // refusing is dropped after a bounded number
+                                // of retries — a gap the counter window
+                                // covers, not a lost batch.
+                                Err(error) if is_transient(&error) && transient < SEND_RETRIES => {
+                                    transient += 1;
+                                    tokio::task::yield_now().await;
+                                }
+                                Err(error) => {
+                                    if is_transient(&error) {
+                                        debug!(
+                                            %error,
+                                            "drop: the underlay queue stayed full"
+                                        );
+                                        break slice.len();
+                                    }
+                                    return Err(error);
+                                }
                             },
                             Err(_would_block) => {
                                 guard = fd.writable().await?;

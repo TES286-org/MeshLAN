@@ -131,8 +131,7 @@ impl Session {
     /// and the candidate counters decrypt it in place: a candidate
     /// whose tag rejects leaves the buffer untouched for the next.
     pub fn open_packet(&mut self, packet: &[u8]) -> Option<Decompressed> {
-        self.recv
-            .try_open(self.role.recv_key(&self.keys), packet)
+        self.recv.try_open(self.role.recv_key(&self.keys), packet)
     }
 
     /// The highest counter this session has decrypted, for tests and
@@ -206,8 +205,8 @@ impl Iterator for Candidates {
     type Item = u64;
 
     fn next(&mut self) -> Option<u64> {
-        let forward = RECV_WINDOW_FORWARD as usize;
-        let backward = RECV_WINDOW_BACKWARD as usize;
+        let forward = usize::try_from(RECV_WINDOW_FORWARD).expect("the window fits a usize");
+        let backward = usize::try_from(RECV_WINDOW_BACKWARD).expect("the window fits a usize");
         let step = self.step;
         self.step += 1;
         match self.highest {
