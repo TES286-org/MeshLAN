@@ -44,6 +44,16 @@ if [ "$(cat /proc/sys/net/ipv4/icmp_echo_ignore_all 2>/dev/null)" = "1" ]; then
     sysctl -q -w net.ipv4.icmp_echo_ignore_all=0
 fi
 
+# Both nodes of this test run on one host, so the overlay addresses
+# of the peers are local addresses of this network namespace; the
+# kernel drops packets that arrive from one of them as martian
+# sources (net.ipv4.conf.*.accept_local). The overlay interfaces also
+# need a loose reverse-path check for the same reason.
+RESTORE_ACCEPT_LOCAL=$(cat /proc/sys/net/ipv4/conf/all/accept_local)
+RESTORE_DEFAULT_RPFILTER=$(cat /proc/sys/net/ipv4/conf/default/rp_filter)
+sysctl -q -w net.ipv4.conf.all.accept_local=1
+sysctl -q -w net.ipv4.conf.default.rp_filter=0
+
 cleanup() {
     for pid in "${DAEMON_PIDS[@]:-}"; do
         kill "$pid" 2>/dev/null || true
@@ -51,6 +61,8 @@ cleanup() {
     if [ -n "$RESTORE_ICMP_ECHO" ]; then
         sysctl -q -w net.ipv4.icmp_echo_ignore_all=1
     fi
+    sysctl -q -w net.ipv4.conf.all.accept_local="$RESTORE_ACCEPT_LOCAL"
+    sysctl -q -w net.ipv4.conf.default.rp_filter="$RESTORE_DEFAULT_RPFILTER"
     rm -rf "$TMP"
 }
 trap cleanup EXIT
@@ -73,9 +85,18 @@ fail() {
         ip route show dev "$iface" 2>&1 | sed 's/^/    /' >&2
         ip -6 route show dev "$iface" 2>&1 | sed 's/^/    /' >&2
         ip neigh show dev "$iface" 2>&1 | sed 's/^/    /' >&2
+        cat "/sys/class/net/$iface/statistics/rx_otherhost_dropped" 2>&1 |
+            sed "s/^/rx_otherhost_dropped on $iface: /" >&2
     done
     cat /proc/sys/net/ipv4/icmp_echo_ignore_all 2>&1 | sed 's/^/icmp_echo_ignore_all: /' >&2
-    iptables -S INPUT 2>&1 | sed 's/^/    /' >&2
+    for table in raw mangle filter; do
+        iptables -t "$table" -S 2>&1 | sed "s/^/iptables-$table: /" >&2
+    done
+    for iface in "$IF_A" "$IF_B"; do
+        sysctl "net.ipv4.conf.$iface.rp_filter" \
+            "net.ipv4.conf.$iface.accept_local" 2>&1 | sed 's/^/    /' >&2
+    done
+    ip route show table local 2>&1 | grep -E '192\.0\.2' | sed 's/^/    /' >&2
     nft list ruleset 2>&1 | head -40 | sed 's/^/    /' >&2
     exit 1
 }
@@ -173,14 +194,14 @@ echo "$PING" | grep -q ' 0% packet loss' \
 # counters around them, and capture the frames that cross the peer
 # interface when tcpdump is available, so a failure localizes its
 # break point.
-ICMP_BEFORE=$(awk '/^Icmp:/' /proc/net/snmp)
+ICMP_BEFORE=$(awk '/^Icmp:/ || /^Ip:/' /proc/net/snmp)
 if command -v tcpdump >/dev/null 2>&1; then
     tcpdump -l -nn -e -i "$IF_B" icmp or arp >"$TMP/v4-capture.txt" 2>&1 &
     DAEMON_PIDS+=($!)
 fi
 PING=$(ping -4 -c 5 -W 2 -I "$IF_A" 192.0.2.2 || true)
-ICMP_AFTER=$(awk '/^Icmp:/' /proc/net/snmp)
-printf 'ICMP counters before the IPv4 ping:\n%s\n\nICMP counters after the IPv4 ping:\n%s\n' \
+ICMP_AFTER=$(awk '/^Icmp:/ || /^Ip:/' /proc/net/snmp)
+printf 'IP and ICMP counters before the IPv4 ping:\n%s\n\nIP and ICMP counters after the IPv4 ping:\n%s\n' \
     "$ICMP_BEFORE" "$ICMP_AFTER" >"$TMP/icmp-counters.txt"
 echo "$PING" | grep -q ' 0% packet loss' \
     || fail "IPv4 ping lost packets: $PING"
