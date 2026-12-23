@@ -328,10 +328,12 @@ A session lives through these events:
   the response. It retries the same token and the same ephemeral keys
   until `retry_max` retries or `retry_secs` intervals pass, then drops
   the pending handshake and waits for the next trigger.
-- **Replacement.** A new handshake replaces the old session when its
-  response is confirmed. The old session keeps working while a new
-  handshake is in flight; the keys never mix, and each session's
-  counters start at zero under fresh keys.
+- **Replacement.** The initiator installs the new session when its
+  response is confirmed; the responder installs one when the
+  initiation verifies. Frames in flight under the old keys at that
+  moment are lost, which upper-layer retransmissions cover; the keys
+  never mix, and each session's counters start at zero under fresh
+  keys.
 - **Periodic re-handshake.** Every `handshake_period_secs` while a
   session exists, the node that initiated the session initiates a new
   one; the responder initiates after twice that period, covering an
