@@ -458,8 +458,8 @@ size = 2 * 1024 * 1024
 result = {}
 
 def serve():
-    with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as server:
-        server.bind(("fe80::14", 9100))
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+        server.bind(("192.0.2.14", 9100))
         server.listen(1)
         server.settimeout(30)
         conn, _ = server.accept()
@@ -474,9 +474,9 @@ def serve():
 
 thread = threading.Thread(target=serve)
 thread.start()
-with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as client:
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client:
     client.settimeout(30)
-    client.connect(("fe80::14", 9100))
+    client.connect(("192.0.2.14", 9100))
     payload = bytes(65536)
     sent = 0
     while sent < size:
