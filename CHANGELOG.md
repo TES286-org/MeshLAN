@@ -27,4 +27,14 @@ versioning.
   in their first byte are delivered instead of dropped: packets from
   an address with a session decrypt as data before control parsing.
 
+### Changed
+
+- Updated the cryptographic dependency stack: `aes-gcm` 0.11,
+  `ed25519-dalek` 3, `hkdf` 0.13, `hmac` 0.13, `sha2` 0.11, and the
+  dev-only `rand` 0.10; the code no longer uses interfaces those
+  releases deprecate, and the minimum supported Rust version follows
+  the new stack (`rust-version` in `Cargo.toml`).
+- Updated the GitHub Actions used by the workflows to their current
+  major versions.
+
 [Keep a Changelog]: https://keepachangelog.com/en/1.1.0/

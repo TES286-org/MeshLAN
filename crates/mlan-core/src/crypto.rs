@@ -12,7 +12,7 @@
 use std::net::SocketAddr;
 
 use aes_gcm::aead::consts::U12;
-use aes_gcm::aead::{AeadInPlace, KeyInit};
+use aes_gcm::aead::{AeadInOut, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hkdf::Hkdf;
@@ -295,7 +295,7 @@ pub fn derive_session_keys(
 
     let mut confirm_key = [0u8; sizes::AES_KEY];
     hk.expand(labels::CONFIRM, &mut confirm_key).expect("hkdf");
-    let mut mac: Hmac<Sha256> = hmac::Mac::new_from_slice(&confirm_key).expect("hmac");
+    let mut mac = <Hmac<Sha256>>::new_from_slice(&confirm_key).expect("hmac");
     mac.update(&salt);
     let tag = mac.finalize().into_bytes();
     let mut confirm = [0u8; sizes::CONFIRM];
@@ -325,7 +325,7 @@ pub fn initiator_shared(
 fn nonce_of(counter: u64) -> Nonce<U12> {
     let mut nonce = [0u8; 12];
     nonce[4..12].copy_from_slice(&counter.to_be_bytes());
-    Nonce::clone_from_slice(&nonce)
+    Nonce::from(nonce)
 }
 
 /// Encrypt one data packet: the `EtherType` and payload in place, the
