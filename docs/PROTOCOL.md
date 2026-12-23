@@ -1,0 +1,368 @@
+# Protocol
+
+This document defines the MeshLAN wire protocol: how a session is set up,
+how frames are carried, and how neighbour facts replace ARP and NDP. It is
+for protocol implementers, auditors, and anyone debugging packets on the
+underlay. `docs/ARCHITECTURE.md` covers where this protocol runs inside
+the daemon.
+
+## Terms
+
+- **Underlay**: the IP network that carries MeshLAN UDP packets.
+- **Overlay**: the single Ethernet segment the peers form together.
+- **Node**: a host running the MeshLAN daemon.
+- **Peer**: another node, named by its Ed25519 public key.
+- **Session**: the traffic keys and counters that protect the frames
+  exchanged between a pair of nodes.
+- **Endpoint**: the underlay address (IP and port) a peer currently
+  speaks from.
+
+All multi-byte integers on the wire are big-endian.
+
+## Packet dispatch
+
+Every UDP payload starts with a message discriminator in its first byte:
+
+- `0x01` — handshake initiation
+- `0x02` — handshake response
+- anything at or above `0x06` — a data packet
+
+A data packet discriminator is the first byte of an EtherType. EtherTypes
+of real traffic are at least 0x0600 (IANA registry), so the first byte of
+a data packet is at least 0x06. An Ethernet frame that carries a length
+instead of an EtherType (802.3 framing) never enters the protocol: the
+daemon drops such frames at the TAP device.
+
+Every packet that fails to parse, authenticate, or decrypt is dropped
+without a response, without a log line at the default log level, and
+without any state change. Only handshakes create or change state.
+
+## The handshake
+
+A session begins with a two-message handshake. The initiator sends an
+initiation; the responder answers with a response. Both messages are
+signed with the sender's long-term Ed25519 key (RFC 8032), which the
+receiving side matches against its configured peer list, and the shared
+secret combines an ephemeral X25519 exchange (RFC 7748) with an
+ML-KEM-768 encapsulation (FIPS 203) to the responder's long-term
+ML-KEM key. An attacker who records the handshake learns the session
+keys only by breaking both X25519 and ML-KEM-768.
+
+Each node owns two long-term key pairs:
+
+- an Ed25519 signing pair, whose public key names the node;
+- an ML-KEM-768 pair, whose encapsulation key lets peers address
+  post-quantum key material to this node.
+
+A node learns a peer's two public keys from configuration. The
+configured set of peers is the whitelist: initiations from keys outside
+it are dropped.
+
+### Initiation
+
+```text
+ 0                   1                   2                   3
+ 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
++---------------+-----------------------------------------------+
+| type = 0x01   |              version = 1                     |
++---------------+-----------------------------------------------+
+|                                                               |
+|                 token (32 bytes, random)                      |
+|                                                               |
++---------------------------------------------------------------+
+|                 initiator identity (32 bytes)                  |
+|                 Ed25519 public key of the initiator            |
++---------------------------------------------------------------+
+|                 ephemeral X25519 public key (32)               |
++---------------------------------------------------------------+
+|                                                               |
+|                 ML-KEM-768 ciphertext (1088 bytes)             |
+|                 encapsulated to the responder's ML-KEM key    |
+|                                                               |
++---------------------------------------------------------------+
+|                 initiator MAC (6 bytes)                       |
++---------------+-----------------------------------------------+
+| addr count    |  address entries (variable)                   |
++---------------+-----------------------------------------------+
+|                                                               |
+|                 signature (64 bytes)                          |
+|                 Ed25519 over the initiation transcript         |
+|                                                               |
++---------------------------------------------------------------+
+```
+
+- **token**: random bytes chosen by the initiator. It identifies the
+  handshake attempt while it is in flight.
+- **identity**: the initiator's Ed25519 public key.
+- **ephemeral**: a fresh X25519 public key.
+- **ciphertext**: the ML-KEM-768 encapsulation under the responder's
+  long-term ML-KEM encapsulation key.
+- **MAC**: the MAC address of the initiator's overlay interface.
+- **address entries**: the overlay addresses assigned to the
+  initiator's interface. Each entry is one family byte (`4` or `6`)
+  followed by 4 or 16 address bytes. The count byte bounds the list.
+- **signature**: covers the transcript below.
+
+An initiation that declares no MAC and no addresses is valid; the
+sender then accepts traffic but declares no neighbour facts.
+
+### Response
+
+```text
+ 0                   1                   2                   3
+ 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
++---------------+-----------------------------------------------+
+| type = 0x02   |              version = 1                      |
++---------------+-----------------------------------------------+
+|                 token (32 bytes, echoed from the initiation) |
+|                                                               |
++---------------------------------------------------------------+
+|                 responder identity (32 bytes)                 |
+|                 Ed25519 public key of the responder            |
++---------------------------------------------------------------+
+|                 ephemeral X25519 public key (32)              |
++---------------------------------------------------------------+
+|                 responder MAC (6 bytes)                       |
++---------------+-----------------------------------------------+
+| addr count    |  address entries (variable)                   |
++---------------+-----------------------------------------------+
+|                                                               |
+|                 signature (64 bytes)                          |
+|                 Ed25519 over the response transcript           |
+|                                                               |
++---------------------------------------------------------------+
+|                 confirmation (16 bytes)                       |
++---------------------------------------------------------------+
+```
+
+### Transcripts
+
+The signatures cover the full handshake context, including fields that
+are implied rather than transmitted. Both sides build two transcript
+hashes with SHA-256:
+
+- **H1**, the initiation transcript, over the wire fields of the
+  initiation plus the responder's identity key.
+- **H2**, the response transcript, over all fields of both messages:
+  both identities, the token, both ephemeral keys, the ciphertext, both
+  MACs, and both address lists.
+
+The initiation signature is Ed25519 over H1; the response signature is
+Ed25519 over H2. Binding the responder's identity into H1 makes an
+initiation addressed to one peer unusable against another.
+
+### Key derivation
+
+Both sides compute the same shared secrets:
+
+- `ss_ecdh`, the X25519 shared secret of the two ephemeral keys;
+- `ss_kem`, the ML-KEM shared secret inside the ciphertext. The
+  responder decapsulates it; FIPS 203 defines decapsulation of a bad
+  ciphertext to yield a pseudorandom secret, so a modified ciphertext
+  fails the confirmation check instead of leaking an oracle.
+
+From `ikm = ss_ecdh || ss_kem` and the transcript hash `H2`:
+
+- `prk = HKDF-Extract(salt = H2, ikm)` (RFC 5869, SHA-256)
+- `k_send = HKDF-Expand(prk, "MeshLAN-v1 initiate traffic", 32)`, the
+  key the initiator uses to encrypt data
+- `k_recv = HKDF-Expand(prk, "MeshLAN-v1 respond traffic", 32)`, the
+  key the responder uses to encrypt data
+- `k_confirm = HKDF-Expand(prk, "MeshLAN-v1 confirmation", 32)`
+
+Separate keys per direction mean the two sides never encrypt under the
+same key, which keeps nonce spaces disjoint.
+
+The confirmation field is the first 16 bytes of
+`HMAC-SHA-256(k_confirm, H2)`. The initiator checks it after checking
+the response signature; it proves the responder derived the same
+secrets.
+
+## Data packets
+
+A data packet is the AES-256-GCM (NIST SP 800-38D) encryption of a
+compressed Ethernet frame:
+
+```text
+plaintext  = ether_type (2 bytes) || frame payload
+nonce      = 96-bit big-endian of a 64-bit counter,
+             zero-padded on the left to 12 bytes
+ciphertext = AES-256-GCM(k_send or k_recv, nonce, plaintext)
+```
+
+The packet on the wire is `ciphertext`, which ends in the 128-bit
+authentication tag appended by AES-GCM. There is no other header: no
+session identifier, no counter, no flags. The receiver identifies the
+sender by the UDP source address, looks up the session for that address,
+and uses the session's receive key.
+
+### Frame compression
+
+The overlay Ethernet header is 14 bytes: destination MAC, source MAC,
+and EtherType. A transmitted data packet needs only the EtherType. The
+receiver reconstructs the other 12 bytes from neighbour facts:
+
+- source MAC: the MAC the peer declared in the handshake;
+- destination MAC: the MAC of the receiving node's own interface.
+
+Reconstruction fails only when a frame arrives over a session whose
+peer declared no MAC; such a frame is dropped. The compression saves
+12 bytes per frame against a plain Ethernet-in-Ethernet tunnel, which
+pays for the 16 bytes of AES-GCM tag in most comparisons.
+
+### Implicit nonce counters
+
+Each direction of a session keeps a 64-bit counter that starts at zero
+and increments once per packet the sender encrypts. The counter is the
+GCM nonce, and it is not transmitted. Reusing a nonce under one key
+would break AES-GCM, so the sender's counter is monotonic and the two
+directions use different keys.
+
+The receiver must guess the counter to decrypt. It keeps the highest
+counter it has accepted, `last`, and tries candidates in this order:
+
+1. `last + 1` through `last + W_f` — covers in-order traffic and
+   reordering from loss;
+2. `last` down to `last - W_b + 1` — covers re-delivered duplicates.
+
+A packet whose counter falls outside the window fails every candidate
+and is dropped. The default forward window is `W_f = 64` and the
+backward window is `W_b = 16`. Each failed candidate is one AES-GCM
+authentication attempt; a forged packet costs the receiver at most
+`W_f + W_b` attempts before the tag check rejects it.
+
+A retransmission at the TCP level produces a new IP packet, a new
+frame, and therefore a new counter, so the backward window only has to
+cover true packet duplication on the underlay. The counter window
+accepts replayed packets by design: anti-replay is the job of upper
+layers, which carry their own sequence numbers and checksums.
+
+## Roaming
+
+A node may change its underlay address at any time. The rules keep
+roaming cheap and spoofing hard:
+
+- The receiver of a handshake records the UDP source address of the
+  initiation or response as the peer's endpoint. Handshakes are
+  signed, so the new endpoint is authenticated.
+- Data packets never update an endpoint. A data packet from an
+  address with no session is dropped.
+- A node that roams therefore re-establishes reachability by sending
+  a handshake from its new address. The periodic handshake in
+  "Session lifecycle" does this without any extra mechanism.
+- Both configured endpoints and learned endpoints serve as the
+  destination when initiating; a configured endpoint is the fallback
+  when nothing has been learned yet.
+
+A data packet that a peer sends to a stale endpoint is dropped by
+whatever host receives it; the node that moved is the one that must
+re-handshake. Two nodes that roam at the same moment lose packets
+until one of them sends a handshake, the same trade-off WireGuard
+makes without persistent keepalive.
+
+## Neighbour discovery without ARP and NDP
+
+The overlay replaces the two neighbour discovery protocols with facts
+declared at handshake time:
+
+- Each side records the peer's MAC and addresses as a neighbour entry
+  keyed by MAC, plus the reverse mapping from each address to the MAC.
+- The daemon installs the addresses as permanent kernel neighbour
+  entries on its own interface, so the kernel resolves overlay
+  destinations without broadcasting anything.
+- If the kernel asks anyway — the first frame to an address with no
+  entry yet — the daemon answers the ARP request (RFC 826) or the
+  neighbour solicitation (RFC 4861) locally from its cache and starts
+  discovery handshakes toward peers it has no session with.
+
+Nothing is broadcast or flooded across the overlay. Multicast and
+broadcast frames that are not neighbour discovery are dropped;
+`docs/STATUS.md` records what the overlay does not carry.
+
+### Proxy ARP
+
+An ARP request that the kernel emits onto the interface carries the
+broadcast MAC. If the requested address is in the cache, the daemon
+answers on the peer's behalf: an ARP reply whose hardware address is
+the peer's declared MAC. The reply never leaves the local host. An
+address that is not in the cache triggers discovery handshakes toward
+peers without sessions, and the request itself is dropped.
+
+### Proxy NDP
+
+A neighbour solicitation (ICMPv6 type 135) is answered the same way
+with a neighbour advertisement (type 136): target address, the peer's
+MAC as the target link-layer option, and the solicited and override
+flags set. The advertisement carries a correct ICMPv6 checksum. A
+solicitation sent from the unspecified address is address duplication
+detection (RFC 4862) and is never answered, because answering would
+report a duplicate that does not exist.
+
+### Discovery on demand
+
+Handshakes are established only when needed:
+
+- a frame whose destination MAC belongs to a peer with no session;
+- an ARP request or neighbour solicitation for an address no session
+  has declared.
+
+Both triggers start initiations toward the peers they implicate, or
+toward every peer without a session when the owner is unknown. Each
+trigger is rate-limited per destination, so kernel retries do not
+cause handshake storms. The frames themselves are dropped; the
+kernel's own retry interval retransmits them once the session exists
+and the neighbour entry is installed.
+
+## Session lifecycle
+
+A session lives through these events:
+
+- **Establishment.** The initiator sends an initiation and waits for
+  the response. It retries the same token and the same ephemeral keys
+  until `retry_max` retries or `retry_secs` intervals pass, then drops
+  the pending handshake and waits for the next trigger.
+- **Replacement.** A new handshake replaces the old session when its
+  response is confirmed. The old session keeps working while a new
+  handshake is in flight; the keys never mix, and each session's
+  counters start at zero under fresh keys.
+- **Periodic re-handshake.** Every `handshake_period_secs` while a
+  session exists, the node that initiated the session initiates a new
+  one; the responder initiates after twice that period, covering an
+  initiator that died. The periodic handshake also refreshes NAT
+  mappings and brings the sender's current address to the peer.
+- **Crossed initiations.** If two nodes send initiations to each other
+  at the same moment, both keep the handshake with the lower token —
+  compared as a big-endian integer — and ignore the higher one. The
+  node with the higher token abandons its own and responds to the
+  other. Both sides converge on one session.
+- **Duplicate initiations.** A receiver drops an initiation whose token
+  matches the token of the session it installed, and drops tokens it
+  saw recently via a bounded cache. Replaying an initiation after that
+  cache forgets it reinstalls a session the attacker cannot use, which
+  interrupts traffic until the next periodic handshake; this is an
+  availability risk recorded in `docs/SECURITY.md`, not a
+  confidentiality break.
+- **Teardown.** Sessions have no idle timeout in this version, so a
+  session survives until the daemon stops or a new handshake replaces
+  it.
+
+## Sizes and the overlay MTU
+
+The on-wire sizes follow from the primitives:
+
+- Ed25519 public key 32 bytes, signature 64 (RFC 8032)
+- X25519 public key 32, shared secret 32 (RFC 7748)
+- ML-KEM-768 ciphertext 1088, shared secret 32 (FIPS 203)
+- AES-256-GCM key 32, nonce 12, tag 16 (NIST SP 800-38D)
+
+An initiation is 1258 bytes plus 17 bytes per IPv6 address and 5 bytes
+per IPv4 address; it fits one 1500-byte underlay datagram with up to
+12 declared IPv6 addresses. A response is 186 bytes plus its address
+list.
+
+With an IPv4 underlay of 1500 bytes, the largest data packet is
+1500 − 20 (IP) − 8 (UDP) − 2 (EtherType) − 16 (tag) = 1454 bytes of
+Ethernet payload, so the overlay interface's MTU is 1454. The daemon
+sets the interface MTU from the configured underlay MTU; a node whose
+underlay path is IPv6 or smaller must lower it, because a data packet
+larger than the underlay path MTU fragments or dies.

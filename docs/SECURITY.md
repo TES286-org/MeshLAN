@@ -1,0 +1,76 @@
+# Security
+
+This document states what the MeshLAN protocol protects, what it
+deliberately leaves to upper layers, and where its surfaces remain. It
+is for an operator deciding whether MeshLAN fits a deployment and for
+an auditor starting a review. The guarantees described here are
+specified in `docs/PROTOCOL.md`.
+
+## Threat model
+
+The underlay is hostile: an observer records every packet, an
+on-path attacker rewrites, replays, drops, and injects packets, and an
+off-path attacker can spoof UDP source addresses. The overlay itself
+is trusted: every peer with a configured public key may send frames
+into the overlay.
+
+## What the protocol guarantees
+
+- **Peer authentication.** Both handshake messages carry an Ed25519
+  signature over the transcript, and the receiving side accepts only
+  identities from its configured peer list. A session exists only
+  between two whitelisted keys, and a session is installed only after
+  the signature and the key-confirmation value check out.
+- **Confidentiality and integrity of frames.** Data packets use
+  AES-256-GCM under per-session, per-direction keys derived through
+  HKDF-SHA-256 from a hybrid shared secret. A modified frame fails
+  the authentication tag; a recorded frame from another session fails
+  because the keys differ.
+- **Forward secrecy for the classical part.** Every handshake uses
+  fresh X25519 ephemeral keys, so recorded traffic cannot be decrypted
+  later by recovering the long-term Ed25519 key. Recovering the
+  long-term ML-KEM key also breaks nothing recorded before the
+  recovery, because the encapsulation used that key only to wrap a
+  fresh shared secret.
+- **Post-quantum confidentiality.** The session keys depend on both
+  X25519 and ML-KEM-768, so an attacker must break both to compute
+  them.
+
+## What the protocol does not guarantee
+
+- **Anti-replay.** The counter window accepts any counter within the
+  window, including old ones. TCP, QUIC, and every protocol above IP
+  carry their own anti-replay machinery; the protocol counts on that
+  and skips the bytes an anti-replay window would cost.
+- **Traffic analysis resistance.** Packet sizes and timing are
+  visible on the underlay; only the payload is hidden.
+- **Denial-of-service resistance beyond the cryptography.** Nothing
+  here rate-limits a flooding attacker.
+
+## Deliberate design consequences
+
+An auditor reading the code or the packet stream should expect these
+properties:
+
+- A data packet from a spoofed source address that matches a real
+  session costs the receiver up to `W_f + W_b` AES-GCM attempts —
+  eighty with the default windows — before the tag fails. This
+  per-packet work is bounded and constant; it is the price of the
+  headerless nonce.
+- A replayed initiation older than the token cache reinstalls a
+  session whose keys the attacker does not hold. Traffic between the
+  pair drops until the next periodic handshake re-establishes keys
+  both sides know. Availability is lost, not confidentiality.
+- A handshake response replayed during the same pending handshake is
+  caught by the token match; after the session is installed, the
+  pending token is gone, so the response is dropped.
+- The whitelist accepts a peer from any source address, which is what
+  makes roaming work. Authentication therefore rests on the
+  signature, never on the address.
+
+## Key material
+
+Private keys live only in the key file written by `mlan genkey`, which
+should be readable by its owner only. The configuration file carries
+only public keys. Memory holding secrets is zeroized by the crypto
+crates where they support it.
