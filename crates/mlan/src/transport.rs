@@ -911,9 +911,12 @@ mod tests {
             .expect("receive before the timeout")
             .expect("receive succeeds");
             for (_, bytes) in burst {
+                // The path may merge the segments back into one
+                // datagram the size of the whole payload, deliver them
+                // one by one, or land anywhere between.
                 assert!(
-                    bytes.len() <= 1472 + 48,
-                    "no datagram may exceed the segments plus the tail"
+                    bytes.len() <= payload.len(),
+                    "no datagram may exceed the payload"
                 );
                 total += bytes.len();
             }

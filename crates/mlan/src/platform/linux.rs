@@ -137,20 +137,34 @@ fn create_tap(name: &str, offload: bool) -> anyhow::Result<TapDevice> {
     if offload {
         // The header is little-endian regardless of the host, and the
         // offloads follow: the checksums the kernel marks partial, and
-        // the TSO super-frames the device accepts. `TUNSETOFFLOAD`
-        // carries the feature bits of include/uapi/linux/if_tun.h.
-        ioctl_int(&file, TUNSETVNETLE, 1)?;
-        ioctl_int(
-            &file,
-            TUNSETOFFLOAD,
-            TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6 | TUN_F_TSO_ECN,
-        )
-        .with_context(|| {
-            format!(
-                "enabling the offloads on {}",
-                read_back_name(&request.ifr_name)
+        // the TSO super-frames the device accepts. `TUNSETVNETLE`
+        // reads its argument through a pointer to the value;
+        // `TUNSETOFFLOAD` reads the feature bits of
+        // `include/uapi/linux/if_tun.h` directly.
+        let little_endian: libc::c_int = 1;
+        // SAFETY: the value outlives the call.
+        let result = unsafe {
+            libc::ioctl(
+                file.as_raw_fd(),
+                TUNSETVNETLE,
+                std::ptr::from_ref(&little_endian),
             )
-        })?;
+        };
+        if result < 0 {
+            return Err(anyhow!(
+                "TUNSETVNETLE failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let features = TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6 | TUN_F_TSO_ECN;
+        // SAFETY: the features are a value the kernel reads directly.
+        let result = unsafe { libc::ioctl(file.as_raw_fd(), TUNSETOFFLOAD, features) };
+        if result < 0 {
+            return Err(anyhow!(
+                "TUNSETOFFLOAD failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
     }
 
     let name = read_back_name(&request.ifr_name);
@@ -178,18 +192,6 @@ const TUN_F_CSUM: libc::c_int = 0x01;
 const TUN_F_TSO4: libc::c_int = 0x02;
 const TUN_F_TSO6: libc::c_int = 0x04;
 const TUN_F_TSO_ECN: libc::c_int = 0x08;
-
-/// Run one `_IOW('T', n, int)` ioctl with `value`.
-fn ioctl_int(file: &File, request: libc::c_ulong, value: libc::c_int) -> anyhow::Result<()> {
-    let result = unsafe { libc::ioctl(file.as_raw_fd(), request, value) };
-    if result < 0 {
-        return Err(anyhow!(
-            "ioctl {request:#x} failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    Ok(())
-}
 
 /// The kernel may assign a different name when the requested one is
 /// taken; read the effective one back out of the request.
