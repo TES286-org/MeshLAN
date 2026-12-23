@@ -20,7 +20,7 @@ tracing = "0.1"
 hex = "0.4"
 
 [dev-dependencies]
-rand = "0.9"
+rand = "0.10"
 
 [lints]
 workspace = true
