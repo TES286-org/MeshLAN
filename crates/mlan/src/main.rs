@@ -29,6 +29,7 @@ enum Command {
         verbose: bool,
     },
     /// Generate a key file for this node and print the peer stanza.
+    #[command(name = "genkey")]
     GenKey {
         /// Path of the key file to write.
         #[arg(short, long)]
