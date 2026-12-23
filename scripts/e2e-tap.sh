@@ -106,7 +106,24 @@ for iface in "$IF_A" "$IF_B"; do
     done
     ip link show "$iface" >/dev/null 2>&1 || fail "$iface did not appear"
 done
-sleep 0.5
+
+# Wait until an overlay IPv6 address is present and out of duplicate
+# address detection; ping picks no source address until then, and the
+# kernel runs the detection for about a second after the assignment.
+wait_addr_ready() {
+    iface=$1
+    address=$2
+    for _ in $(seq 50); do
+        line=$(ip -6 addr show dev "$iface" | grep " $address/")
+        if [ -n "$line" ] && ! printf '%s' "$line" | grep -q tentative; then
+            return 0
+        fi
+        sleep 0.2
+    done
+    fail "$address on $iface never became usable"
+}
+wait_addr_ready "$IF_A" fe80::1
+wait_addr_ready "$IF_B" fe80::2
 
 # The overlay MTU is the underlay MTU minus the header budget: 1454.
 MTU=$(ip link show "$IF_A" | sed -n 's/.*mtu \([0-9]*\).*/\1/p' | head -1)
