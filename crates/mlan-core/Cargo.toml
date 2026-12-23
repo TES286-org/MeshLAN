@@ -21,6 +21,11 @@ hex = "0.4"
 
 [dev-dependencies]
 rand = "0.10"
+criterion = "0.5"
+
+[[bench]]
+name = "throughput"
+harness = false
 
 [lints]
 workspace = true

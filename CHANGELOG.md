@@ -64,6 +64,13 @@ versioning.
   segmented datagram to the socket's own address and reads back
   whether the path merged it, and the overlay MTU is clamped to the
   giant cap when a configuration asks for more.
+- Benchmarks: `scripts/bench.sh` measures one TCP stream across the
+  overlay against the loopback copy baseline, a veth pair, gretap,
+  vxlan, kernel WireGuard, the userspace WireGuard when installed, and
+  MeshLAN plain, offload, and giant modes, and the daily `benchmark`
+  workflow runs it and the criterion micro benchmarks of the seal and
+  open paths. The candidate walk of the receive window no longer
+  allocates the candidate vector per packet.
 
 ### Fixed
 

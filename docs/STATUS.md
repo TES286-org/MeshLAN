@@ -46,6 +46,9 @@ plans.
 - Unit tests over the protocol logic and an in-process integration
   test that runs two engines against each other over real UDP sockets
   and virtual interfaces.
+- A local overlay benchmark against the kernel tunnels, WireGuard, and
+  the copy baseline (`scripts/bench.sh`), criterion micro benchmarks
+  of the seal and open paths, and the daily workflow that runs both.
 
 ## Platform support
 

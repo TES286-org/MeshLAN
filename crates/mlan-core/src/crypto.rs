@@ -249,6 +249,7 @@ pub fn verify_transcript(peer_id: &PeerId, message: &[u8], signature: &[u8]) -> 
 }
 
 /// The session keys derived from one handshake.
+#[derive(Clone)]
 pub struct SessionKeys {
     /// The key this node encrypts with, when it was the initiator.
     pub initiate: TrafficKey,
