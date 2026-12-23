@@ -13,7 +13,7 @@
 //! receive one datagram per call behind the same interface.
 
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use socket2::{Domain, Protocol, Socket, Type};
@@ -200,13 +200,26 @@ impl FamilySocket {
             .ok_or_else(|| {
                 anyhow::anyhow!("the underlay MTU of {underlay_mtu} leaves no wire budget")
             })?;
+        // The probe destination: a socket bound to the unspecified
+        // address cannot send to it, so the probe walks the loopback
+        // of its family instead.
+        let probe_target = match address.ip() {
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED) => {
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), address.port())
+            }
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED) => {
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), address.port())
+            }
+            bound => SocketAddr::new(bound, address.port()),
+        };
         let merges = {
             #[cfg(target_os = "linux")]
             {
-                linux_io::probe_gso_merge(&socket, address, wire_budget)
+                linux_io::probe_gso_merge(&socket, probe_target, wire_budget)
             }
             #[cfg(not(target_os = "linux"))]
             {
+                let _ = probe_target;
                 false
             }
         };
