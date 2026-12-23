@@ -2,8 +2,9 @@
 //!
 //! The engine reads full Ethernet frames from the TAP device and writes
 //! full frames back. What crosses the underlay is the compressed form:
-//! the `EtherType` followed by the payload, without either MAC address.
-//! See `docs/PROTOCOL.md` for the layout.
+//! the `EtherType` followed by the payload, without either MAC address,
+//! and a marker-prefixed form for the frames that carry more. See
+//! `docs/PROTOCOL.md` for the layouts.
 
 use crate::{Mac, BROADCAST_MAC};
 
@@ -12,7 +13,6 @@ pub const ETH_HEADER_LEN: usize = 14;
 
 /// The smallest `EtherType` that is not an 802.3 length field.
 pub const MIN_ETHERTYPE: u16 = 0x0600;
-
 /// `EtherType` for IPv4.
 pub const ETHERTYPE_IPV4: u16 = 0x0800;
 
@@ -72,9 +72,296 @@ pub fn compress(ethertype: u16, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Split a compressed frame back into `EtherType` and payload. Returns
-/// `None` when the buffer is shorter than the `EtherType`.
-pub fn split_compressed(data: &[u8]) -> Option<(u16, &[u8])> {
+/// Compress a group frame to the on-wire form: the group marker, the
+/// destination MAC, the `EtherType`, and the payload. The receiver
+/// cannot reconstruct the destination of a group frame from
+/// neighbour facts, so the address travels inside the encrypted
+/// plaintext; see `docs/PROTOCOL.md`.
+///
+/// A group frame with offload metadata takes the marked form instead:
+/// the group and offload bits in the marker, then the destination, the
+/// virtio net header, the `EtherType`, and the payload.
+pub fn compress_group(
+    dst: Mac,
+    ethertype: u16,
+    payload: &[u8],
+    vnet: Option<VnetHeader>,
+) -> Vec<u8> {
+    let vnet = vnet.filter(|header| !header.is_trivial());
+    let mut out =
+        Vec::with_capacity(1 + 6 + 2 + payload.len() + vnet.map_or(0, |_| VNET_HEADER_LEN));
+    let marker = MARK_GROUP | if vnet.is_some() { MARK_VNET } else { 0 };
+    out.push(marker);
+    out.extend_from_slice(&dst);
+    if let Some(header) = vnet {
+        out.extend_from_slice(&header.serialize());
+    }
+    out.extend_from_slice(&ethertype.to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Compress a unicast frame with offload metadata: the offload marker
+/// bit, the virtio net header, the `EtherType`, and the payload. The
+/// unmarked unicast form stays `EtherType` plus payload, so frames
+/// without metadata spend nothing on it.
+pub fn compress_vnet(ethertype: u16, payload: &[u8], vnet: VnetHeader) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + VNET_HEADER_LEN + 2 + payload.len());
+    out.push(MARK_VNET);
+    out.extend_from_slice(&vnet.serialize());
+    out.extend_from_slice(&ethertype.to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Split one GSO super-frame into sub-frames of at most `max_frame`
+/// bytes, each carrying the header prefix that GSO segmentation
+/// replicates and the GSO metadata of its own payload length.
+///
+/// The sender calls this when the underlay path carries no merged
+/// datagrams, so a super-frame the kernel hands over in one read
+/// cannot travel as one data packet. Every sub-frame is a frame in
+/// its own right: the receiving kernel writes each as one GSO
+/// segment, and its receive offload merges them back into the
+/// super-frame.
+pub fn split_gso_frame(
+    frame: &[u8],
+    vnet: &VnetHeader,
+    max_frame: usize,
+) -> Vec<(Vec<u8>, VnetHeader)> {
+    let prefix_len = vnet.hdr_len as usize;
+    if prefix_len == 0 || prefix_len >= frame.len() || prefix_len + 1 > max_frame {
+        return Vec::new();
+    }
+    let chunk = max_frame - prefix_len;
+    let prefix = &frame[..prefix_len];
+    let body = &frame[prefix_len..];
+    let mut out = Vec::with_capacity(body.len().div_ceil(chunk));
+    let mut offset = 0;
+    while offset < body.len() {
+        let end = (offset + chunk).min(body.len());
+        let sub_len = end - offset;
+        let mut sub_vnet = *vnet;
+        sub_vnet.gso_size = u16::try_from(sub_len).unwrap_or(u16::MAX);
+        let mut sub_frame = Vec::with_capacity(prefix_len + sub_len);
+        sub_frame.extend_from_slice(prefix);
+        sub_frame.extend_from_slice(&body[offset..end]);
+        out.push((sub_frame, sub_vnet));
+        offset = end;
+    }
+    out
+}
+
+/// The virtio net header: the offload metadata a TAP device in the
+/// virtio-net-header mode prefixes to every frame it hands over, and
+/// the metadata a frame needs for the receiving kernel to treat it as
+/// a checksum-offloaded or GSO frame. The fields follow the 12-byte
+/// layout of `struct virtio_net_hdr` (the TUNSETVNETLE little-endian
+/// convention), with the constants of `include/uapi/linux/virtio_net.h`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VnetHeader {
+    /// The `flags` byte: `VIRTIO_NET_HDR_F_NEEDS_CSUM` (1) says the
+    /// frame carries a partial checksum at `csum_start`/`csum_offset`.
+    pub flags: u8,
+    /// The `gso_type` byte: `NONE` (0), `TCPV4` (1), `UDP` (3, the
+    /// deprecated UFO), `TCPV6` (4), or `UDP_L4` (5), possibly `OR`ed
+    /// with `ECN` (0x80).
+    pub gso_type: u8,
+    /// The header length: the bytes of Ethernet, IP, and transport
+    /// headers the GSO segmentation replicates in every segment.
+    pub hdr_len: u16,
+    /// The GSO size: the payload bytes every GSO segment carries
+    /// beyond `hdr_len`.
+    pub gso_size: u16,
+    /// Where the partial checksum starts, from the frame's first byte.
+    pub csum_start: u16,
+    /// Where within the checksum field it lands, past `csum_start`.
+    pub csum_offset: u16,
+}
+
+/// Bytes in a virtio net header: the v1 struct without the
+/// mergeable-receive buffers field, which only the variant with
+/// merged receive buffers carries.
+pub const VNET_HEADER_LEN: usize = 10;
+
+/// `VIRTIO_NET_HDR_F_NEEDS_CSUM`.
+pub const VNET_F_NEEDS_CSUM: u8 = 1;
+
+/// `VIRTIO_NET_HDR_GSO_NONE`.
+pub const VNET_GSO_NONE: u8 = 0;
+
+/// `VIRTIO_NET_HDR_GSO_ECN`, `OR`ed into a TCP GSO type.
+pub const VNET_GSO_ECN: u8 = 0x80;
+
+impl VnetHeader {
+    /// The header a frame without offload metadata carries: all zero.
+    pub const ZERO: VnetHeader = VnetHeader {
+        flags: 0,
+        gso_type: 0,
+        hdr_len: 0,
+        gso_size: 0,
+        csum_start: 0,
+        csum_offset: 0,
+    };
+
+    /// Whether every field is zero: the frame needs no metadata on the
+    /// wire, so the unicast form stays markerless.
+    pub fn is_trivial(&self) -> bool {
+        *self == Self::ZERO
+    }
+
+    /// Whether the header marks a GSO frame: a nonzero GSO type.
+    pub fn is_gso(&self) -> bool {
+        self.gso_type & !VNET_GSO_ECN != VNET_GSO_NONE
+    }
+
+    /// Whether the frame's checksum is only partial.
+    pub fn needs_csum(&self) -> bool {
+        self.flags & VNET_F_NEEDS_CSUM != 0
+    }
+
+    /// The wire bytes of the header: the field order and the
+    /// little-endian shorts of `struct virtio_net_hdr`.
+    pub fn serialize(&self) -> [u8; VNET_HEADER_LEN] {
+        let mut out = [0u8; VNET_HEADER_LEN];
+        out[0] = self.flags;
+        out[1] = self.gso_type;
+        out[2..4].copy_from_slice(&self.hdr_len.to_le_bytes());
+        out[4..6].copy_from_slice(&self.gso_size.to_le_bytes());
+        out[6..8].copy_from_slice(&self.csum_start.to_le_bytes());
+        out[8..10].copy_from_slice(&self.csum_offset.to_le_bytes());
+        out
+    }
+
+    /// Read the header back from its wire bytes.
+    pub fn parse(bytes: &[u8]) -> VnetHeader {
+        let mut out = VnetHeader::ZERO;
+        if bytes.len() < VNET_HEADER_LEN {
+            return out;
+        }
+        out.flags = bytes[0];
+        out.gso_type = bytes[1];
+        out.hdr_len = u16::from_le_bytes([bytes[2], bytes[3]]);
+        out.gso_size = u16::from_le_bytes([bytes[4], bytes[5]]);
+        out.csum_start = u16::from_le_bytes([bytes[6], bytes[7]]);
+        out.csum_offset = u16::from_le_bytes([bytes[8], bytes[9]]);
+        out
+    }
+}
+
+/// The marker byte that flags a compressed form beyond the unicast
+/// one of `EtherType` plus payload.
+///
+/// The marker carries one bit per appended field: the group bit adds
+/// the destination MAC and the offload bit adds the virtio net header.
+/// A unicast frame's plaintext starts with the `EtherType`'s high byte,
+/// which is at least `MIN_ETHERTYPE >> 8` for every real `EtherType`,
+/// so a first byte below that bound can never collide with the unicast
+/// form. Every marker value is therefore unambiguous.
+pub const MARK_GROUP: u8 = 0x01;
+
+/// The marker bit that adds the virtio net header of an offloaded
+/// frame to the compressed form.
+pub const MARK_VNET: u8 = 0x02;
+
+/// A decompressed data packet: the fields the receiver needs to
+/// reconstruct a full frame and its offload metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decompressed {
+    /// A frame addressed to one MAC: the fields of the unicast form.
+    Unicast {
+        /// The `EtherType`.
+        ethertype: u16,
+        /// The payload after the Ethernet header.
+        payload: Vec<u8>,
+        /// The virtio net header, when the sender carried one.
+        vnet: Option<VnetHeader>,
+    },
+    /// A frame addressed to a group MAC: the destination travels in
+    /// the packet because the receiver cannot reconstruct it.
+    Group {
+        /// The destination MAC: broadcast or multicast.
+        dst: Mac,
+        /// The `EtherType`.
+        ethertype: u16,
+        /// The payload after the Ethernet header.
+        payload: Vec<u8>,
+        /// The virtio net header, when the sender carried one.
+        vnet: Option<VnetHeader>,
+    },
+}
+
+/// Split a compressed packet back into the fields the receiver
+/// needs. Returns `None` when the buffer holds neither the unicast
+/// form nor a marker-prefixed one, or when a marked form is
+/// truncated.
+///
+/// The input is plaintext, so the caller decrypts first.
+pub fn parse_decompressed(data: &[u8]) -> Option<Decompressed> {
+    if data.is_empty() {
+        return None;
+    }
+    let ethertype_bound = u8::try_from(MIN_ETHERTYPE >> 8).expect("the bound fits a byte");
+    let marker = data[0];
+    if marker >= ethertype_bound {
+        // The unicast form without a marker: an `EtherType` first.
+        return split_uncompressed(data).map(|(ethertype, payload)| Decompressed::Unicast {
+            ethertype,
+            payload: payload.to_vec(),
+            vnet: None,
+        });
+    }
+    // A marked form: one bit per appended field, and no unknown bits.
+    if marker & !(MARK_GROUP | MARK_VNET) != 0 {
+        return None;
+    }
+    let group = marker & MARK_GROUP != 0;
+    let vnet = marker & MARK_VNET != 0;
+    let mut offset = 1;
+    let mut dst = Mac::default();
+    if group {
+        if data.len() < offset + 6 {
+            return None;
+        }
+        dst.copy_from_slice(&data[offset..offset + 6]);
+        offset += 6;
+    }
+    let vnet = if vnet {
+        if data.len() < offset + VNET_HEADER_LEN {
+            return None;
+        }
+        let header = VnetHeader::parse(&data[offset..offset + VNET_HEADER_LEN]);
+        offset += VNET_HEADER_LEN;
+        Some(header)
+    } else {
+        None
+    };
+    if data.len() < offset + 2 {
+        return None;
+    }
+    let ethertype = u16::from_be_bytes([data[offset], data[offset + 1]]);
+    offset += 2;
+    let payload = data[offset..].to_vec();
+    if group {
+        Some(Decompressed::Group {
+            dst,
+            ethertype,
+            payload,
+            vnet,
+        })
+    } else {
+        Some(Decompressed::Unicast {
+            ethertype,
+            payload,
+            vnet,
+        })
+    }
+}
+
+/// Split a compressed unicast packet back into `EtherType` and
+/// payload. Returns `None` when the buffer is shorter than the
+/// `EtherType`.
+fn split_uncompressed(data: &[u8]) -> Option<(u16, &[u8])> {
     if data.len() < 2 {
         return None;
     }
@@ -88,8 +375,9 @@ pub fn reconstruct(ethertype: u16, payload: &[u8], dst: Mac, src: Mac) -> Vec<u8
 }
 
 /// Whether the MAC addresses a group: broadcast or multicast. Such
-/// frames never travel the overlay; the resolution module answers
-/// neighbour discovery locally.
+/// frames travel the overlay in the group form; only neighbour
+/// discovery — ARP requests and NDP solicitations — is answered
+/// locally instead of carried.
 pub fn is_group_address(mac: &Mac) -> bool {
     mac[0] & 0x01 == 1
 }
@@ -116,4 +404,82 @@ pub fn parse_mac(text: &str) -> Option<Mac> {
         *slot = u8::from_str_radix(part, 16).ok()?;
     }
     Some(mac)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_group_form_round_trips() {
+        let dst: Mac = [0x01, 0x00, 0x5e, 0x00, 0x00, 0xfb];
+        let compressed = compress_group(dst, ETHERTYPE_IPV6, b"multicast payload", None);
+        let decompressed = parse_decompressed(&compressed).expect("the group form parses");
+        assert_eq!(
+            decompressed,
+            Decompressed::Group {
+                dst,
+                ethertype: ETHERTYPE_IPV6,
+                payload: b"multicast payload".to_vec(),
+                vnet: None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_unicast_form_round_trips() {
+        let compressed = compress(ETHERTYPE_IPV4, b"unicast payload");
+        assert_eq!(
+            parse_decompressed(&compressed),
+            Some(Decompressed::Unicast {
+                ethertype: ETHERTYPE_IPV4,
+                payload: b"unicast payload".to_vec(),
+                vnet: None,
+            })
+        );
+    }
+
+    #[test]
+    fn an_empty_payload_parses() {
+        assert_eq!(
+            parse_decompressed(&compress(ETHERTYPE_ARP, b"")),
+            Some(Decompressed::Unicast {
+                ethertype: ETHERTYPE_ARP,
+                payload: Vec::new(),
+                vnet: None,
+            })
+        );
+        let dst: Mac = [0xff; 6];
+        assert_eq!(
+            parse_decompressed(&compress_group(dst, ETHERTYPE_ARP, b"", None)),
+            Some(Decompressed::Group {
+                dst,
+                ethertype: ETHERTYPE_ARP,
+                payload: Vec::new(),
+                vnet: None,
+            })
+        );
+    }
+
+    #[test]
+    fn the_marker_cannot_collide_with_an_ethertype() {
+        // The high byte of a real EtherType is at least 0x06; the
+        // marker stays below that bound.
+        assert!(MARK_GROUP < u8::try_from(MIN_ETHERTYPE >> 8).expect("fits a byte"));
+    }
+
+    #[test]
+    fn a_truncated_group_form_is_rejected() {
+        let dst: Mac = [0xff; 6];
+        let full = compress_group(dst, ETHERTYPE_ARP, b"x", None);
+        // Cuts below the marker, destination, and EtherType of the
+        // group form are malformed; the form without a payload is not.
+        for cut in 1..1 + 6 + 2 {
+            assert!(parse_decompressed(&full[..cut]).is_none(), "cut at {cut}");
+        }
+    }
+
+    #[test]
+    fn an_empty_buffer_is_rejected() {
+        assert!(parse_decompressed(&[]).is_none());
+    }
 }

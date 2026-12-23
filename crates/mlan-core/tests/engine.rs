@@ -10,7 +10,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use mlan_core::crypto::NodeSecrets;
-use mlan_core::frame::{self, ETHERTYPE_ARP, ETHERTYPE_IPV4, ETHERTYPE_IPV6};
+use mlan_core::frame::{
+    self, VnetHeader, ETHERTYPE_ARP, ETHERTYPE_IPV4, ETHERTYPE_IPV6, VNET_F_NEEDS_CSUM,
+};
 use mlan_core::{
     Action, Engine, InterfaceConfig, IpNet, Mac, NodeConfig, PeerConfig, SessionConfig,
     UnderlayConfig,
@@ -18,12 +20,16 @@ use mlan_core::{
 
 const MAC_A: Mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x01];
 const MAC_B: Mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x02];
+const MAC_C: Mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x03];
+const VNET_ZERO: VnetHeader = VnetHeader::ZERO;
 const ADDR_A: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4700);
 const ADDR_B: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4701);
 const ADDR_A_V6: SocketAddr = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 4700);
+const ADDR_C: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4702);
 const ADDR_B_V6: SocketAddr = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 4701);
 const V4_A: Ipv4Addr = Ipv4Addr::new(192, 168, 77, 1);
 const V4_B: Ipv4Addr = Ipv4Addr::new(192, 168, 77, 2);
+const V4_C: Ipv4Addr = Ipv4Addr::new(192, 168, 77, 3);
 const V6_A: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
 const V6_B: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2);
 
@@ -38,12 +44,14 @@ fn node_config(
             name: "mlan0".into(),
             mac: None,
             mtu: 0,
+            offload: false,
             addresses,
         },
         underlay: UnderlayConfig {
             bind: binds,
             port,
             mtu: 1500,
+            giant: false,
         },
         session: SessionConfig {
             handshake_period: Duration::from_secs(30),
@@ -144,7 +152,7 @@ impl Pair {
                 Action::SendPacket { bytes, .. } => {
                     self.b.on_udp_packet(self.now, self.from_a, &bytes);
                 }
-                Action::WriteFrame { frame } => self.frames_to_a.push(frame),
+                Action::WriteFrame { frame, .. } => self.frames_to_a.push(frame),
                 Action::InstallNeighbor { ip, mac } => self.neighbors_a.push((ip, mac)),
             }
         }
@@ -158,7 +166,7 @@ impl Pair {
                 Action::SendPacket { bytes, .. } => {
                     self.a.on_udp_packet(self.now, self.from_b, &bytes);
                 }
-                Action::WriteFrame { frame } => self.frames_to_b.push(frame),
+                Action::WriteFrame { frame, .. } => self.frames_to_b.push(frame),
                 Action::InstallNeighbor { ip, mac } => self.neighbors_b.push((ip, mac)),
             }
         }
@@ -177,7 +185,12 @@ impl Pair {
 
     /// Inject a frame onto A's TAP device.
     fn tap_a(&mut self, frame_bytes: &[u8]) {
-        self.a.on_tap_frame(self.now, frame_bytes);
+        self.a.on_tap_frame(self.now, frame_bytes, VNET_ZERO);
+    }
+
+    /// Inject a frame with offload metadata onto A's TAP device.
+    fn tap_a_vnet(&mut self, frame_bytes: &[u8], vnet: VnetHeader) {
+        self.a.on_tap_frame(self.now, frame_bytes, vnet);
     }
 
     /// Extract the packets A would send, in order.
@@ -259,7 +272,7 @@ fn lazy_establishment_and_frame_exchange() {
 
     // And back.
     pair.b
-        .on_tap_frame(pair.now, &data_frame(MAC_A, MAC_B, b"reply"));
+        .on_tap_frame(pair.now, &data_frame(MAC_A, MAC_B, b"reply"), VNET_ZERO);
     pair.drain_b();
     pair.drain_a();
     assert_eq!(pair.frames_to_a.len(), 1);
@@ -604,7 +617,7 @@ fn arp_questions_are_answered_from_the_cache() {
 
     let mut replies = Vec::new();
     for action in pair.a.take_actions() {
-        if let Action::WriteFrame { frame } = action {
+        if let Action::WriteFrame { frame, .. } = action {
             replies.push(frame);
         }
     }
@@ -630,7 +643,7 @@ fn ndp_questions_are_answered_from_the_cache() {
 
     let mut replies = Vec::new();
     for action in pair.a.take_actions() {
-        if let Action::WriteFrame { frame } = action {
+        if let Action::WriteFrame { frame, .. } = action {
             replies.push(frame);
         }
     }
@@ -666,20 +679,279 @@ fn a_frame_for_an_unknown_mac_triggers_discovery() {
 }
 
 #[test]
-fn broadcast_frames_without_resolution_are_dropped() {
+fn broadcast_frames_without_resolution_travel_the_group_form() {
     let mut pair = Pair::build();
     establish_session(&mut pair);
     pair.tap_a(&data_frame([0xff; 6], MAC_A, b"multicast-ish"));
-    assert!(pair.a.take_actions().is_empty());
+    let packets = pair.outbound_a();
+    assert_eq!(packets.len(), 1, "one group packet per session");
+    let (_, packet) = packets.into_iter().next().unwrap();
+    pair.b.on_udp_packet(pair.now, ADDR_A, &packet);
+    pair.drain_b();
+    // The destination MAC survived the crossing, and the source is
+    // the MAC the peer declared.
+    assert_eq!(pair.frames_to_b.len(), 1);
+    let view = frame::parse(&pair.frames_to_b[0]).unwrap();
+    assert_eq!(view.dst, [0xff; 6]);
+    assert_eq!(view.src, MAC_A);
+    assert_eq!(view.ethertype, ETHERTYPE_IPV4);
+    assert_eq!(view.payload, b"multicast-ish");
+}
+
+/// A node with sessions to two peers floods one group frame to both of
+/// them, and a reflected frame whose source MAC belongs to a remote
+/// peer never re-enters the overlay.
+#[test]
+fn a_group_frame_floods_every_session_and_reflections_die() {
+    let secrets_a = NodeSecrets::generate();
+    let secrets_b = NodeSecrets::generate();
+    let secrets_c = NodeSecrets::generate();
+    let binds = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    let config_a = node_config(
+        binds.clone(),
+        vec![v4_net(V4_A)],
+        ADDR_A.port(),
+        vec![
+            peer_config(
+                secrets_b.identity(),
+                secrets_b.kem_public().to_vec(),
+                Some(ADDR_B),
+            ),
+            peer_config(
+                secrets_c.identity(),
+                secrets_c.kem_public().to_vec(),
+                Some(ADDR_C),
+            ),
+        ],
+    );
+    let config_b = node_config(
+        binds.clone(),
+        vec![v4_net(V4_B)],
+        ADDR_B.port(),
+        vec![peer_config(
+            secrets_a.identity(),
+            secrets_a.kem_public().to_vec(),
+            Some(ADDR_A),
+        )],
+    );
+    let config_c = node_config(
+        binds,
+        vec![v4_net(V4_C)],
+        ADDR_C.port(),
+        vec![peer_config(
+            secrets_a.identity(),
+            secrets_a.kem_public().to_vec(),
+            Some(ADDR_A),
+        )],
+    );
+    let mut a = Engine::new(config_a, secrets_a, MAC_A).expect("engine A");
+    let mut b = Engine::new(config_b, secrets_b, MAC_B).expect("engine B");
+    let mut c = Engine::new(config_c, secrets_c, MAC_C).expect("engine C");
+    let now = Instant::now();
+
+    // One frame toward an unknown MAC starts discovery, which
+    // initiates toward both sessionless peers.
+    a.on_tap_frame(now, &data_frame(MAC_B, MAC_A, b"hello"), VNET_ZERO);
+    for _ in 0..16 {
+        for action in a.take_actions() {
+            if let Action::SendPacket { to, bytes } = action {
+                match to {
+                    ADDR_B => b.on_udp_packet(now, ADDR_A, &bytes),
+                    ADDR_C => c.on_udp_packet(now, ADDR_A, &bytes),
+                    other => panic!("unexpected destination {other}"),
+                }
+            }
+        }
+        for (engine, from) in [(&mut b, ADDR_B), (&mut c, ADDR_C)] {
+            for action in engine.take_actions() {
+                if let Action::SendPacket { bytes, .. } = action {
+                    a.on_udp_packet(now, from, &bytes);
+                }
+            }
+        }
+    }
+    assert!(
+        a.session_established(&b.identity()) && a.session_established(&c.identity()),
+        "A should hold sessions with B and C"
+    );
+
+    // A broadcast frame floods to both peers, one packet each.
+    a.on_tap_frame(now, &data_frame([0xff; 6], MAC_A, b"broadcast"), VNET_ZERO);
+    let mut destinations = Vec::new();
+    for action in a.take_actions() {
+        if let Action::SendPacket { to, .. } = action {
+            destinations.push(to);
+        }
+    }
+    assert_eq!(destinations, vec![ADDR_B, ADDR_C]);
+
+    // A frame whose source MAC is a peer's — reflected by the local
+    // kernel — never leaves the node again.
+    a.on_tap_frame(now, &data_frame([0xff; 6], MAC_B, b"reflected"), VNET_ZERO);
+    assert!(a.take_actions().is_empty());
 }
 
 #[test]
-fn an_8023_frame_is_dropped() {
+fn offload_metadata_round_trips() {
     let mut pair = Pair::build();
-    // EtherType field below 0x0600: 802.3 length framing.
-    let length_framed = frame::build(MAC_B, MAC_A, 0x0032, b"802.3 payload");
-    pair.tap_a(&length_framed);
-    assert!(pair.a.take_actions().is_empty());
+    establish_session(&mut pair);
+    let vnet = VnetHeader {
+        flags: VNET_F_NEEDS_CSUM,
+        gso_type: 0,
+        hdr_len: 0,
+        gso_size: 0,
+        csum_start: 20,
+        csum_offset: 16,
+    };
+    pair.tap_a_vnet(&data_frame(MAC_B, MAC_A, b"partial checksum"), vnet);
+    let packets = pair.outbound_a();
+    assert_eq!(packets.len(), 1);
+    let (_, packet) = packets.into_iter().next().unwrap();
+    pair.b.on_udp_packet(pair.now, ADDR_A, &packet);
+    pair.drain_b();
+    assert_eq!(pair.frames_to_b.len(), 1);
+    let written = frame::parse(&pair.frames_to_b[0]).unwrap();
+    assert_eq!(written.payload, b"partial checksum");
+}
+
+/// A GSO super-frame on a path without the giant budget travels as
+/// sub-frames the receiving kernel merges back.
+#[test]
+fn a_gso_super_frame_splits_without_the_giant_path() {
+    let mut pair = Pair::build();
+    establish_session(&mut pair);
+
+    // One TSO-style super-frame: 54 header bytes and 4000 payload
+    // bytes, far beyond the 1500-byte underlay budget.
+    let header_len = 54;
+    let ip_len = header_len - frame::ETH_HEADER_LEN;
+    let body = vec![0xa5u8; 4000];
+    let mut super_frame = data_frame(MAC_B, MAC_A, &[]);
+    super_frame.truncate(frame::ETH_HEADER_LEN);
+    super_frame.extend_from_slice(&vec![0x45u8; ip_len]);
+    super_frame.extend_from_slice(&body);
+    let vnet = VnetHeader {
+        flags: VNET_F_NEEDS_CSUM,
+        gso_type: 1,
+        hdr_len: u16::try_from(header_len).expect("fits a u16"),
+        gso_size: 1440,
+        csum_start: 20,
+        csum_offset: 16,
+    };
+    pair.tap_a_vnet(&super_frame, vnet);
+
+    let packets = pair.outbound_a();
+    assert!(packets.len() > 1, "the super-frame splits");
+    for (_, packet) in &packets {
+        pair.b.on_udp_packet(pair.now, ADDR_A, packet);
+    }
+    pair.drain_b();
+    assert_eq!(pair.frames_to_b.len(), packets.len());
+
+    // Every sub-frame carries the header prefix the kernel GSO
+    // segmentation replicates, and the bodies rebuild the super-frame.
+    let mut rebuilt = Vec::new();
+    for frame in &pair.frames_to_b {
+        let view = frame::parse(frame).unwrap();
+        assert_eq!(view.dst, MAC_B);
+        assert_eq!(view.src, MAC_A);
+        assert_eq!(&view.payload[..ip_len], &vec![0x45u8; ip_len]);
+        rebuilt.extend_from_slice(&view.payload[ip_len..]);
+    }
+    assert_eq!(rebuilt, body);
+}
+
+/// A frame beyond the path budget without GSO metadata is dropped
+/// instead of fragmented.
+#[test]
+fn a_jumbo_frame_without_gso_is_dropped() {
+    let mut pair = Pair::build();
+    establish_session(&mut pair);
+    let body = vec![0x33u8; 3000];
+    pair.tap_a(&data_frame(MAC_B, MAC_A, &body));
+    assert!(
+        pair.outbound_a().is_empty(),
+        "the jumbo frame is dropped, not fragmented"
+    );
+}
+
+/// The same jumbo frame travels as one packet when the underlay
+/// merges segmented datagrams.
+#[test]
+fn a_giant_frame_travels_whole_on_the_giant_path() {
+    let secrets_a = NodeSecrets::generate();
+    let secrets_b = NodeSecrets::generate();
+    let binds = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    let mut config_a = node_config(
+        binds.clone(),
+        vec![v4_net(V4_A)],
+        ADDR_A.port(),
+        vec![peer_config(
+            secrets_b.identity(),
+            secrets_b.kem_public().to_vec(),
+            Some(ADDR_B),
+        )],
+    );
+    config_a.underlay.giant = true;
+    let mut config_b = node_config(
+        binds,
+        vec![v4_net(V4_B)],
+        ADDR_B.port(),
+        vec![peer_config(
+            secrets_a.identity(),
+            secrets_a.kem_public().to_vec(),
+            Some(ADDR_A),
+        )],
+    );
+    config_b.underlay.giant = true;
+    let mut a = Engine::new(config_a, secrets_a, MAC_A).expect("engine A");
+    let mut b = Engine::new(config_b, secrets_b, MAC_B).expect("engine B");
+    let now = Instant::now();
+
+    a.on_tap_frame(now, &data_frame(MAC_B, MAC_A, b"hello"), VNET_ZERO);
+    let mut frames_to_b = Vec::new();
+    for _ in 0..16 {
+        for action in a.take_actions() {
+            if let Action::SendPacket { to, bytes } = action {
+                assert_eq!(to, ADDR_B);
+                b.on_udp_packet(now, ADDR_A, &bytes);
+            }
+        }
+        for action in b.take_actions() {
+            if let Action::SendPacket { to, bytes } = action {
+                assert_eq!(to, ADDR_A);
+                a.on_udp_packet(now, ADDR_B, &bytes);
+            } else if let Action::WriteFrame { frame, .. } = action {
+                frames_to_b.push(frame);
+            }
+        }
+    }
+    assert!(a.session_established(&b.identity()));
+
+    let body = vec![0x77u8; 3000];
+    a.on_tap_frame(now, &data_frame(MAC_B, MAC_A, &body), VNET_ZERO);
+    let packets = a
+        .take_actions()
+        .into_iter()
+        .filter_map(|action| match action {
+            Action::SendPacket { bytes, .. } => Some(bytes),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(packets.len(), 1, "the jumbo frame travels whole");
+    for packet in &packets {
+        b.on_udp_packet(now, ADDR_A, packet);
+    }
+    let frames = b
+        .take_actions()
+        .into_iter()
+        .filter_map(|action| match action {
+            Action::WriteFrame { frame, .. } => Some(frame),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frame::parse(&frames[0]).unwrap().payload, &body);
 }
 
 /// Build an Ethernet frame carrying an `ICMPv6` neighbour solicitation

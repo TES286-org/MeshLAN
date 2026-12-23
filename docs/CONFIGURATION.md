@@ -115,7 +115,21 @@ endpoint = "198.51.100.7:4700"
   entries or when the name implies the role.
 - `mtu` — the overlay interface MTU. `0` computes it from the
   underlay MTU and the families in use, as `docs/PROTOCOL.md`
-  describes.
+  describes. A value above the computed one enables the giant mode:
+  the interface carries frames up to that size, TCP traffic rides TSO
+  super-frames, and every node of the network must set the same
+  mode. The value is bounded by the largest IP datagram minus the
+  offload header budget — 65478 over IPv4, 65458 over IPv6 — and the
+  daemon clamps anything larger.
+- `offload` — whether the interface runs with the virtio net header
+  and its offloads: checksum offload and TSO. Offload costs 11 bytes
+  of the derived overlay MTU, which the marked form of a data packet
+  spends on the marker and the virtio net header, and buys the kernel
+  the checksum and segmentation work. Off without it, the kernel
+  computes checksums in software and every frame travels in the
+  unmarked form. The setting must match across a network, because a
+  node without the virtio mode cannot write a frame that carries
+  offload metadata.
 - `addresses` — the overlay addresses, with prefix length, that the
   daemon assigns to the interface and declares to peers in every
   handshake.
@@ -135,9 +149,11 @@ endpoint = "198.51.100.7:4700"
 - `mtu` — the MTU of the underlay path toward the peers. The daemon
   derives the overlay MTU from it when `interface.mtu` is `0`, using
   the largest per-family header budget of the addresses in use: 46
-  bytes for IPv4, 66 for IPv6, per `docs/PROTOCOL.md`. Set it below
-  1500 when the underlay sits behind a tunnel. Underlay addresses
-  with a zone (for example `fe80::1%eth0`) are not supported; bind a
+  bytes for IPv4, 66 for IPv6, or 57 and 77 with the interface
+  offloads on, per `docs/PROTOCOL.md`. Set it below 1500 when the
+  underlay sits behind a tunnel. A giant network segments its
+  oversized packets at this MTU with UDP GSO. Underlay addresses with
+  a zone (for example `fe80::1%eth0`) are not supported; bind a
   usable global or unique-local address instead.
 
 ### `[keys]`

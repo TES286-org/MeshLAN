@@ -16,6 +16,19 @@ plans.
 - Implicit nonce counters with a forward and backward window.
 - Proxy ARP and proxy NDP answered from the handshake-declared
   neighbour cache; permanent kernel neighbour entries.
+- Broadcast and multicast frames other than neighbour discovery, in a
+  group form that carries the destination MAC inside the encrypted
+  packet: one packet per peer with a session, rate-limited discovery
+  toward the rest, and split-horizon drops for frames the local
+  kernel reflects back.
+- Offload metadata in the data packets: a frame whose virtio net
+  header is nonzero travels in a marked form that carries the
+  header, so checksum and GSO metadata reach the receiving kernel.
+- Giant frames: a data packet larger than the underlay path budget
+  travels through the UDP-GSO path when the underlay merges segments,
+  and a GSO super-frame splits into budget-sized sub-frames when it
+  does not. A jumbo frame without GSO metadata on a path without the
+  merge is dropped, never fragmented.
 - Lazy session establishment with rate-limited discovery triggers.
 - Periodic re-handshake, crossed-initiation tie-break, duplicate
   initiation suppression.
@@ -33,6 +46,9 @@ plans.
 - Unit tests over the protocol logic and an in-process integration
   test that runs two engines against each other over real UDP sockets
   and virtual interfaces.
+- A local overlay benchmark against the kernel tunnels, WireGuard, and
+  the copy baseline (`scripts/bench.sh`), criterion micro benchmarks
+  of the seal and open paths, and the daily workflow that runs both.
 
 ## Platform support
 
@@ -47,9 +63,12 @@ daemon needs the platform layer.
 
 ## Not carried over the overlay
 
-- Broadcast and multicast frames other than neighbour discovery;
-  protocols that depend on them, such as DHCP and mDNS, do not work
-  across the overlay.
+- Neighbour discovery is answered locally and never crosses the
+  overlay; the group transport carries the rest of the broadcast and
+  multicast traffic, so protocols such as DHCP and mDNS work across
+  the overlay. Snooping protocols such as IGMP or MLD that would let
+  the daemon forward multicast to interested peers only is not
+  implemented: every group frame reaches every peer.
 - 802.3 length-framed Ethernet; frames with an EtherType below
   0x0600 never enter the protocol.
 - The underlay path MTU is a configured assumption; there is no

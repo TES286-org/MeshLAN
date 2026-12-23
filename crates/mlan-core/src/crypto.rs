@@ -24,6 +24,7 @@ use rand_core::{OsRng, TryRngCore};
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey as XPublicKey, StaticSecret as XSecret};
 
+use crate::frame::{self, Decompressed};
 use crate::{sizes, Error, Mac, PeerId, Token};
 
 /// Labels used in the HKDF expansion and the confirmation MAC.
@@ -248,6 +249,7 @@ pub fn verify_transcript(peer_id: &PeerId, message: &[u8], signature: &[u8]) -> 
 }
 
 /// The session keys derived from one handshake.
+#[derive(Clone)]
 pub struct SessionKeys {
     /// The key this node encrypts with, when it was the initiator.
     pub initiate: TrafficKey,
@@ -328,13 +330,47 @@ fn nonce_of(counter: u64) -> Nonce<U12> {
     Nonce::from(nonce)
 }
 
-/// Encrypt one data packet: the `EtherType` and payload in place, the
-/// tag appended. Returns the packet to put on the wire.
-pub(crate) fn seal_data(key: &TrafficKey, counter: u64, ethertype: u16, payload: &[u8]) -> Vec<u8> {
+/// Encrypt one data packet: the compressed form of the frame in
+/// place, the tag appended. Returns the packet to put on the wire.
+///
+/// `vnet` is the frame's offload metadata: present in the compressed
+/// form when it is non-trivial, absent when the frame carries none.
+pub(crate) fn seal_data(
+    key: &TrafficKey,
+    counter: u64,
+    ethertype: u16,
+    payload: &[u8],
+    vnet: Option<frame::VnetHeader>,
+) -> Vec<u8> {
     let cipher = Aes256Gcm::new_from_slice(&key.0).expect("traffic key length");
-    let mut buffer = Vec::with_capacity(2 + payload.len() + sizes::AES_TAG);
-    buffer.extend_from_slice(&ethertype.to_be_bytes());
-    buffer.extend_from_slice(payload);
+    let compressed = match vnet.filter(|header| !header.is_trivial()) {
+        None => {
+            let mut out = Vec::with_capacity(2 + payload.len());
+            out.extend_from_slice(&ethertype.to_be_bytes());
+            out.extend_from_slice(payload);
+            out
+        }
+        Some(header) => frame::compress_vnet(ethertype, payload, header),
+    };
+    let mut buffer = compressed;
+    cipher
+        .encrypt_in_place(&nonce_of(counter), b"", &mut buffer)
+        .expect("aes-gcm encryption cannot fail with a valid key and nonce");
+    buffer
+}
+
+/// Encrypt one group data packet: the group form of the compressed
+/// frame, encrypted the same way. See `docs/PROTOCOL.md`.
+pub(crate) fn seal_group_data(
+    key: &TrafficKey,
+    counter: u64,
+    dst: Mac,
+    ethertype: u16,
+    payload: &[u8],
+    vnet: Option<frame::VnetHeader>,
+) -> Vec<u8> {
+    let cipher = Aes256Gcm::new_from_slice(&key.0).expect("traffic key length");
+    let mut buffer = frame::compress_group(dst, ethertype, payload, vnet);
     cipher
         .encrypt_in_place(&nonce_of(counter), b"", &mut buffer)
         .expect("aes-gcm encryption cannot fail with a valid key and nonce");
@@ -342,8 +378,8 @@ pub(crate) fn seal_data(key: &TrafficKey, counter: u64, ethertype: u16, payload:
 }
 
 /// Decrypt one data packet under a candidate counter. Returns the
-/// `EtherType` and payload, or `None` when the tag rejects it.
-pub(crate) fn open_data(key: &TrafficKey, counter: u64, packet: &[u8]) -> Option<(u16, Vec<u8>)> {
+/// decompressed packet, or `None` when the tag rejects it.
+pub(crate) fn open_data(key: &TrafficKey, counter: u64, packet: &[u8]) -> Option<Decompressed> {
     if packet.len() < 2 + sizes::AES_TAG {
         return None;
     }
@@ -352,11 +388,7 @@ pub(crate) fn open_data(key: &TrafficKey, counter: u64, packet: &[u8]) -> Option
     cipher
         .decrypt_in_place(&nonce_of(counter), b"", &mut buffer)
         .ok()?;
-    if buffer.len() < 2 {
-        return None;
-    }
-    let ethertype = u16::from_be_bytes([buffer[0], buffer[1]]);
-    Some((ethertype, buffer.split_off(2)))
+    frame::parse_decompressed(&buffer)
 }
 
 /// The MAC a node declares in a handshake, when the interface has one.

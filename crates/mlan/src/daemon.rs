@@ -16,14 +16,15 @@ use mlan_core::{Mac, NodeConfig};
 
 use crate::config::Network;
 use crate::platform::{self, InterfaceIo, NeighborCommand};
-use crate::transport::SocketSet;
+use crate::transport::{ReceiveBatch, SocketSet};
 
 /// The events the engine loop consumes.
 enum Event {
     /// One datagram from the underlay.
     Udp(SocketAddr, Vec<u8>),
-    /// One Ethernet frame from the local kernel.
-    Tap(Vec<u8>),
+    /// One Ethernet frame from the local kernel, with the offload
+    /// metadata the platform layer read alongside it.
+    Tap(Vec<u8>, mlan_core::frame::VnetHeader),
     /// The interface MAC changed under the daemon.
     Mac(Mac),
     /// The clock tick.
@@ -32,10 +33,6 @@ enum Event {
 
 /// How often the timer drives `Engine::on_tick`.
 const TICK_PERIOD: Duration = Duration::from_millis(250);
-
-/// The read buffer for underlay datagrams: the largest initiation plus
-/// margin.
-const UDP_BUFFER: usize = 65535;
 
 /// Run every network of the configuration.
 ///
@@ -53,16 +50,55 @@ pub async fn run(networks: Vec<Network>) -> anyhow::Result<()> {
     }
 
     let mut instances = Vec::with_capacity(networks.len());
-    for network in networks {
-        let mtu = if network.config.interface.mtu > 0 {
+    for mut network in networks {
+        // The sockets bind before the interface: the giant probe over
+        // them decides whether the network's oversized frames can
+        // travel as merged datagrams, which the interface MTU and the
+        // engine configuration record.
+        let derived = network.config.overlay_mtu();
+        let mut mtu = if network.config.interface.mtu > 0 {
             network.config.interface.mtu
         } else {
-            network.config.overlay_mtu()
+            derived
         };
+        let giant_cap = network.config.giant_overlay_mtu();
+        if mtu > giant_cap {
+            warn!(
+                requested = mtu,
+                cap = giant_cap,
+                "clamping the overlay MTU to the giant cap"
+            );
+            mtu = giant_cap;
+        }
+        let wants_giant = mtu > derived;
+
+        let port = network.config.underlay.port;
+        let sockets = SocketSet::bind(
+            &network.config.underlay.bind,
+            port,
+            network.config.underlay.mtu,
+        )?;
+        if wants_giant {
+            let merged = sockets.giant_supported();
+            if merged {
+                network.config.underlay.giant = true;
+            } else {
+                warn!(
+                    "the underlay merges no segmented datagrams;                      jumbo frames beyond the path budget will be dropped"
+                );
+            }
+        }
+        for socket in sockets.sockets() {
+            if let Ok(local) = socket.local_addr() {
+                info!(%local, "underlay socket bound");
+            }
+        }
+
         let io = platform::open_interface(
             &network.config.interface.name,
             network.config.interface.mac,
             mtu,
+            network.config.interface.offload,
             &network.config.interface.addresses,
         )
         .await?;
@@ -70,16 +106,10 @@ pub async fn run(networks: Vec<Network>) -> anyhow::Result<()> {
             interface = %io.name,
             mac = %mlan_core::frame::format_mac(&io.mac),
             mtu,
+            giant = network.config.underlay.giant,
+            offload = network.config.interface.offload,
             "overlay interface ready"
         );
-
-        let port = network.config.underlay.port;
-        let sockets = SocketSet::bind(&network.config.underlay.bind, port)?;
-        for socket in sockets.sockets() {
-            if let Ok(local) = socket.local_addr() {
-                info!(%local, "underlay socket bound");
-            }
-        }
         instances.push(Instance {
             network,
             io,
@@ -131,26 +161,26 @@ pub async fn drive(
 
     let (events_tx, mut events_rx) = mpsc::channel::<Event>(1024);
 
-    // Underlay receive task, one per bound socket.
+    // Underlay receive task, one per bound socket. Each task keeps
+    // one receive batch, so a burst of datagrams costs one batched
+    // call and one walk of the results.
     for socket in sockets.sockets() {
         let socket = std::sync::Arc::clone(socket);
         let udp_events = events_tx.clone();
         tokio::spawn(async move {
-            let mut buffer = vec![0u8; UDP_BUFFER];
+            let mut batch = ReceiveBatch::new();
             loop {
-                match socket.recv_from(&mut buffer).await {
-                    Ok((count, from)) => {
-                        if udp_events
-                            .send(Event::Udp(from, buffer[..count].to_vec()))
-                            .await
-                            .is_err()
-                        {
-                            break;
+                match socket.receive_burst(&mut batch).await {
+                    Ok(items) => {
+                        for (from, bytes) in items {
+                            if udp_events.send(Event::Udp(from, bytes)).await.is_err() {
+                                return;
+                            }
                         }
                     }
                     Err(error) => {
                         warn!(%error, "underlay receive failed");
-                        break;
+                        return;
                     }
                 }
             }
@@ -161,8 +191,8 @@ pub async fn drive(
     let mut frames = io.frames;
     let tap_events = events_tx.clone();
     tokio::spawn(async move {
-        while let Some(frame) = frames.recv().await {
-            if tap_events.send(Event::Tap(frame)).await.is_err() {
+        while let Some((frame, vnet)) = frames.recv().await {
+            if tap_events.send(Event::Tap(frame, vnet)).await.is_err() {
                 break;
             }
         }
@@ -194,30 +224,33 @@ pub async fn drive(
         }
     });
 
-    // Engine loop.
+    // Engine loop. The actions of one event leave in batches: the
+    // datagrams of a flood or a burst cross in one group per family.
     let writer = io.writer;
     let neighbors = io.neighbors;
     while let Some(event) = events_rx.recv().await {
         let now = Instant::now();
         match event {
             Event::Udp(from, bytes) => engine.on_udp_packet(now, from, &bytes),
-            Event::Tap(frame) => engine.on_tap_frame(now, &frame),
+            Event::Tap(frame, vnet) => engine.on_tap_frame(now, &frame, vnet),
             Event::Mac(mac) => engine.on_mac_change(now, mac),
             Event::Tick(tick) => engine.on_tick(tick),
         }
+        let mut packets = Vec::new();
         for action in engine.take_actions() {
             match action {
-                mlan_core::Action::SendPacket { to, bytes } => {
-                    if let Err(error) = sockets.send_to(to, &bytes).await {
-                        warn!(%error, to = %to, "underlay send failed");
-                    }
-                }
-                mlan_core::Action::WriteFrame { frame } => {
-                    platform::write_frame(&writer, frame).await;
+                mlan_core::Action::SendPacket { to, bytes } => packets.push((to, bytes)),
+                mlan_core::Action::WriteFrame { frame, vnet } => {
+                    platform::write_frame(&writer, frame, vnet).await;
                 }
                 mlan_core::Action::InstallNeighbor { ip, mac } => {
                     platform::install_neighbor(&neighbors, NeighborCommand { ip, mac }).await;
                 }
+            }
+        }
+        if !packets.is_empty() {
+            if let Err(error) = sockets.send_batch(&packets).await {
+                warn!(%error, "underlay send failed");
             }
         }
     }

@@ -28,8 +28,12 @@ pub struct InterfaceConfig {
     pub name: String,
     /// The overlay MAC; `None` lets the kernel pick one.
     pub mac: Option<Mac>,
-    /// The overlay MTU; `0` derives it from the underlay MTU.
+    /// The overlay MTU; `0` derives it from the underlay MTU, and a
+    /// value above the derived one enables the giant mode.
     pub mtu: u16,
+    /// Whether the interface runs with the virtio net header and the
+    /// offloads it enables; see `docs/CONFIGURATION.md`.
+    pub offload: bool,
     /// The overlay addresses this node declares to its peers.
     pub addresses: Vec<IpNet>,
 }
@@ -52,6 +56,10 @@ pub struct UnderlayConfig {
     pub port: u16,
     /// The MTU of the underlay path toward the peers.
     pub mtu: u16,
+    /// Whether the underlay path merges the segments of a UDP-GSO
+    /// datagram back into one, which the daemon's start-up probe
+    /// decides. Giant frames travel only when it holds.
+    pub giant: bool,
 }
 
 impl NodeConfig {
@@ -60,15 +68,46 @@ impl NodeConfig {
     ///
     /// The addresses in use are the bind addresses and the configured
     /// peer endpoints; one interface serves every peer, so the family
-    /// with the largest budget sets the MTU for all of them. When
+    /// with the largest budget sets the MTU for all of them. With the
+    /// interface offloads on, the budget grows by the marker and the
+    /// virtio net header a marked packet carries. When
     /// `interface.mtu` is set, it overrides this value instead.
     pub fn overlay_mtu(&self) -> u16 {
         let budget = self
-            .underlay_addresses()
-            .map(crate::underlay_header_budget)
-            .max()
+            .header_budget_in_use()
             .unwrap_or(crate::OVERLAY_HEADER_BUDGET_V4);
         self.underlay.mtu.saturating_sub(budget)
+    }
+
+    /// The largest overlay MTU the giant path serves: the largest
+    /// header budget in use, subtracted from the largest IP datagram.
+    pub fn giant_overlay_mtu(&self) -> u16 {
+        let budget = self
+            .header_budget_in_use()
+            .unwrap_or(crate::OFFLOAD_OVERLAY_HEADER_BUDGET_V4);
+        crate::MAX_IP_DATAGRAM.saturating_sub(budget)
+    }
+
+    /// The largest header budget over the underlay addresses this node
+    /// uses, with the interface offloads adding the marker and the
+    /// virtio net header to it.
+    fn header_budget_in_use(&self) -> Option<u16> {
+        self.underlay_addresses()
+            .map(|addr| self.header_budget(addr))
+            .max()
+    }
+
+    /// The header budget of one underlay address under this
+    /// configuration's offload setting.
+    fn header_budget(&self, addr: IpAddr) -> u16 {
+        if self.interface.offload {
+            match addr {
+                IpAddr::V4(_) => crate::OFFLOAD_OVERLAY_HEADER_BUDGET_V4,
+                IpAddr::V6(_) => crate::OFFLOAD_OVERLAY_HEADER_BUDGET_V6,
+            }
+        } else {
+            crate::underlay_header_budget(addr)
+        }
     }
 
     /// The underlay addresses this node uses: its bind addresses plus
@@ -141,12 +180,14 @@ mod tests {
                 name: "mlan0".into(),
                 mac: None,
                 mtu: 0,
+                offload: false,
                 addresses: Vec::new(),
             },
             underlay: UnderlayConfig {
                 bind: binds,
                 port: 4700,
                 mtu: 1500,
+                giant: false,
             },
             session: SessionConfig {
                 handshake_period: Duration::from_secs(30),

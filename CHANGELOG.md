@@ -29,6 +29,48 @@ versioning.
 - Several networks per daemon process: a `[[network]]` array names
   independent overlays, each with its own interface, port, peers, and
   key material, and the daemon starts them all or none.
+- Broadcast and multicast transport: frames other than neighbour
+  discovery travel the overlay in a group form that carries the
+  destination MAC inside the encrypted packet. Each node floods one
+  packet per session it holds, drops the frames the local kernel
+  reflects back, and never re-forwards frames that arrived over the
+  overlay. Protocols such as DHCP and mDNS now work across the
+  overlay; see `docs/PROTOCOL.md` for the form and the loop rules.
+- Batched underlay IO on Linux: `sendmmsg` carries the datagrams of
+  one engine event in groups of up to 32 per family, and `recvmmsg`
+  fills a receive batch per readiness, so a burst of traffic costs a
+  constant number of syscalls. The TAP reader drains every queued
+  frame per readiness and the TAP writer drains the queued frames per
+  writability. The other platforms keep one call per datagram behind
+  the same interface.
+- Offload metadata in data packets: a frame with a nonzero virtio net
+  header travels in a marker-prefixed form that carries the 10-byte
+  header, so a partial checksum or a GSO marking survives the
+  crossing; the unmarked form stays `EtherType` plus payload. The
+  protocol version rises to 2, so a handshake of one version refuses
+  the other rather than mixing forms.
+- Giant frames: a data packet beyond the underlay path budget travels
+  through the UDP-GSO path when the underlay merges segments — the
+  daemon probes the merge at start-up — and a GSO super-frame on a
+  path without the merge travels as budget-sized sub-frames the
+  receiving kernel merges back with its receive offload. A jumbo
+  frame without GSO metadata on such a path is dropped instead of
+  fragmented.
+- The Linux TAP device in the virtio mode: `interface.offload` brings
+  `IFF_VNET_HDR`, the little-endian header convention, and the
+  checksum and TSO offloads to the device; the reader strips the
+  10-byte header into the offload metadata and the writer prepends it
+  in one `writev` call. The start-up probe for the giant path sends a
+  segmented datagram to the socket's own address and reads back
+  whether the path merged it, and the overlay MTU is clamped to the
+  giant cap when a configuration asks for more.
+- Benchmarks: `scripts/bench.sh` measures one TCP stream across the
+  overlay against the loopback copy baseline, a veth pair, gretap,
+  vxlan, kernel WireGuard, the userspace WireGuard when installed, and
+  MeshLAN plain, offload, and giant modes, and the daily `benchmark`
+  workflow runs it and the criterion micro benchmarks of the seal and
+  open paths. The candidate walk of the receive window no longer
+  allocates the candidate vector per packet.
 
 ### Fixed
 

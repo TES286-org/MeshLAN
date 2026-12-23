@@ -31,6 +31,3 @@ not scheduled; `docs/STATUS.md` records what is implemented.
 
 - **Path MTU adaptation.** Derive the overlay MTU from the observed
   path MTU rather than the configured assumption.
-- **Broadcast transport with loop avoidance.** Carry broadcast frames
-  across the overlay for DHCP-style protocols without a forwarding
-  loop.

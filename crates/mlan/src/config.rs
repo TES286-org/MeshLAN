@@ -46,9 +46,15 @@ pub struct InterfaceSection {
     /// The overlay MAC; an empty string lets the kernel pick one.
     #[serde(default)]
     pub mac: String,
-    /// The overlay MTU; `0` derives it from the underlay MTU.
+    /// The overlay MTU; `0` derives it from the underlay MTU, and a
+    /// value above the derived one enables the giant mode.
     #[serde(default)]
     pub mtu: u16,
+    /// Whether the interface runs with the virtio net header and its
+    /// offloads: a TAP device in the virtio mode, checksum offload,
+    /// and TSO super-frames. See `docs/CONFIGURATION.md`.
+    #[serde(default)]
+    pub offload: bool,
     /// The overlay addresses, written as `"address/prefix"`.
     #[serde(default)]
     pub addresses: Vec<String>,
@@ -321,12 +327,14 @@ fn build(file: FileConfig, path: &Path) -> anyhow::Result<NodeConfig> {
             name: file.interface.name,
             mac,
             mtu: file.interface.mtu,
+            offload: file.interface.offload,
             addresses,
         },
         underlay: UnderlayConfig {
             bind: binds,
             port: file.underlay.port,
             mtu: file.underlay.mtu,
+            giant: false,
         },
         session: SessionConfig {
             handshake_period: Duration::from_secs(file.session.handshake_period_secs),
