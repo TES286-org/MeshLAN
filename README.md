@@ -14,7 +14,9 @@ file per host, and one firewall rule for the whole overlay.
 
 - **One UDP port for the whole network.** Every peer, session, and
   roaming update arrives on that single port, so firewall rules stay
-  short and NAT mappings live in one place.
+  short and NAT mappings live in one place. The port is shared by
+  the IPv4 and IPv6 sockets of a dual-stack node, and a peer may
+  roam across families.
 - **No ARP or NDP on the overlay.** Peers state their MAC and addresses
   during the handshake, the daemon caches them as neighbour facts, and
   the kernel gets permanent neighbour entries plus local proxy answers

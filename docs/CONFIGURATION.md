@@ -66,20 +66,31 @@ endpoint = "198.51.100.7:4700"
   the kernel picks one; a value is useful when a peer pins neighbour
   entries or when the name implies the role.
 - `mtu` — the overlay interface MTU. `0` computes it from the
-  underlay MTU as `underlay_mtu − 46`, the header budget in
-  `docs/PROTOCOL.md`.
+  underlay MTU and the families in use, as `docs/PROTOCOL.md`
+  describes.
 - `addresses` — the overlay addresses, with prefix length, that the
   daemon assigns to the interface and declares to peers in every
   handshake.
 
 ### `[underlay]`
 
-- `bind` — the local address the single UDP socket binds.
-- `port` — the local UDP port. Every peer of this node reaches it on
-  this port; one port serves the whole overlay.
+- `bind` — the local addresses the network's sockets bind. One
+  address names a single-family underlay: `"0.0.0.0"` for IPv4,
+  `"::"` for IPv6. A list of one IPv4 and one IPv6 address binds a
+  dual-stack underlay that reaches peers of both families from the
+  same port. At most one address of each family is allowed. Each
+  peer `endpoint` must name a family that appears here, and the
+  daemon refuses the configuration otherwise.
+- `port` — the local UDP port. Every peer of this network reaches it
+  on this port; the port is shared by the IPv4 and IPv6 sockets of a
+  dual-stack bind.
 - `mtu` — the MTU of the underlay path toward the peers. The daemon
-  derives the overlay MTU from it when `interface.mtu` is `0`. Set it
-  below 1500 when the underlay is IPv6 or sits behind a tunnel.
+  derives the overlay MTU from it when `interface.mtu` is `0`, using
+  the largest per-family header budget of the addresses in use: 46
+  bytes for IPv4, 66 for IPv6, per `docs/PROTOCOL.md`. Set it below
+  1500 when the underlay sits behind a tunnel. Underlay addresses
+  with a zone (for example `fe80::1%eth0`) are not supported; bind a
+  usable global or unique-local address instead.
 
 ### `[keys]`
 

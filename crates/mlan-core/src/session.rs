@@ -145,7 +145,7 @@ impl RecvWindow {
         };
         for counter in candidates {
             if let Some(opened) = crypto::open_data(key, counter, packet) {
-                if self.highest.map_or(true, |highest| counter > highest) {
+                if self.highest.is_none_or(|highest| counter > highest) {
                     self.highest = Some(counter);
                 }
                 return Some(opened);

@@ -6,11 +6,12 @@
 //! plumbing, the underlay socket, and the timer. The kernel-level
 //! counterpart runs in CI as `scripts/e2e-tap.sh`.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use mlan::daemon;
 use mlan::platform::{self, InterfaceIo, MockKernel, NeighborCommand};
+use mlan::transport::SocketSet;
 use mlan_core::crypto::NodeSecrets;
 use mlan_core::frame::{self, ETHERTYPE_IPV4};
 use mlan_core::{
@@ -23,7 +24,7 @@ const ADDR_B: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 2470
 const V4_A: Ipv4Addr = Ipv4Addr::new(192, 168, 88, 1);
 const V4_B: Ipv4Addr = Ipv4Addr::new(192, 168, 88, 2);
 
-fn node_config(port: u16, address: Ipv4Addr, peer: PeerConfig) -> NodeConfig {
+fn node_config(binds: Vec<IpAddr>, port: u16, address: Ipv4Addr, peer: PeerConfig) -> NodeConfig {
     NodeConfig {
         interface: InterfaceConfig {
             name: "mlan0".into(),
@@ -35,7 +36,7 @@ fn node_config(port: u16, address: Ipv4Addr, peer: PeerConfig) -> NodeConfig {
             }],
         },
         underlay: UnderlayConfig {
-            bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            bind: binds,
             port,
             mtu: 1500,
         },
@@ -64,20 +65,18 @@ fn mock_interface(mac: Mac) -> (InterfaceIo, MockKernel) {
 }
 
 /// Start one daemon on the loopback underlay with a mock interface.
-async fn start_node(
+fn start_node(
+    binds: &[IpAddr],
     port: u16,
     address: Ipv4Addr,
     mac: Mac,
     secrets: NodeSecrets,
     peer: PeerConfig,
 ) -> Node {
-    let config = node_config(port, address, peer);
+    let config = node_config(binds.to_vec(), port, address, peer);
     let (io, kernel) = mock_interface(mac);
-    let bind = SocketAddr::new(config.underlay.bind, config.underlay.port);
-    let socket = tokio::net::UdpSocket::bind(bind)
-        .await
-        .expect("bind the underlay socket");
-    let handle = tokio::spawn(daemon::drive(config, secrets, io, socket));
+    let sockets = SocketSet::bind(binds, port).expect("bind the underlay sockets");
+    let handle = tokio::spawn(daemon::drive(config, secrets, io, sockets));
     Node {
         kernel_tx: kernel.frames_tx,
         kernel_rx: kernel.written,
@@ -105,8 +104,9 @@ async fn two_daemons_exchange_frames_over_udp() {
         endpoint: None,
     };
 
-    let mut a = start_node(24700, V4_A, MAC_A, secrets_a, peer_of_b).await;
-    let mut b = start_node(24701, V4_B, MAC_B, secrets_b, peer_of_a).await;
+    let v4 = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    let mut a = start_node(&v4, 24700, V4_A, MAC_A, secrets_a, peer_of_b);
+    let mut b = start_node(&v4, 24701, V4_B, MAC_B, secrets_b, peer_of_a);
 
     // The kernel sends frames from A toward B's MAC. The first one
     // triggers the lazy handshake and is dropped; the kernel's retry
@@ -161,6 +161,80 @@ async fn two_daemons_exchange_frames_over_udp() {
     let view = frame::parse(&reply).expect("a well-formed frame");
     assert_eq!(view.dst, MAC_A);
     assert_eq!(view.payload, b"reply");
+
+    stop(&a);
+    stop(&b);
+}
+
+#[tokio::test]
+async fn a_dual_stack_node_reaches_an_ipv6_only_peer() {
+    let secrets_a = NodeSecrets::generate();
+    let secrets_b = NodeSecrets::generate();
+    let endpoint_b = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 24711);
+    let peer_of_b = PeerConfig {
+        id: secrets_b.identity(),
+        kem: secrets_b.kem_public().to_vec(),
+        endpoint: Some(endpoint_b),
+    };
+    let peer_of_a = PeerConfig {
+        id: secrets_a.identity(),
+        kem: secrets_a.kem_public().to_vec(),
+        endpoint: None,
+    };
+
+    // The IPv6 family in use sets the overlay MTU for the dual-stack
+    // node, even though it also binds an IPv4 address.
+    let dual = [
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(Ipv6Addr::LOCALHOST),
+    ];
+    let v6_only = [IpAddr::V6(Ipv6Addr::LOCALHOST)];
+    let config = node_config(dual.to_vec(), 24710, V4_A, peer_of_b.clone());
+    assert_eq!(config.overlay_mtu(), 1500 - 66);
+
+    let mut a = start_node(&dual, 24710, V4_A, MAC_A, secrets_a, peer_of_b);
+    let mut b = start_node(&v6_only, 24711, V4_B, MAC_B, secrets_b, peer_of_a);
+
+    // A's frames reach B over the IPv6 socket, and B's replies come
+    // back the same way.
+    let payload = b"v6 only underlay";
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut delivered = None;
+    while Instant::now() < deadline {
+        a.kernel_tx
+            .send(frame::build(MAC_B, MAC_A, ETHERTYPE_IPV4, payload))
+            .await
+            .expect("feed A's interface");
+        if let Ok(Some(frame)) =
+            tokio::time::timeout(Duration::from_millis(50), b.kernel_rx.recv()).await
+        {
+            delivered = Some(frame);
+            break;
+        }
+    }
+    let frame = delivered.expect("the frame arrives at B's interface");
+    let view = frame::parse(&frame).expect("a well-formed frame");
+    assert_eq!(view.payload, payload);
+
+    b.kernel_tx
+        .send(frame::build(MAC_A, MAC_B, ETHERTYPE_IPV4, b"reply"))
+        .await
+        .expect("feed B's interface");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut reply = None;
+    while Instant::now() < deadline {
+        if let Ok(Some(frame)) =
+            tokio::time::timeout(Duration::from_millis(50), a.kernel_rx.recv()).await
+        {
+            reply = Some(frame);
+            break;
+        }
+    }
+    let reply = reply.expect("the reply arrives at A's interface");
+    assert_eq!(
+        frame::parse(&reply).expect("a well-formed frame").payload,
+        b"reply"
+    );
 
     stop(&a);
     stop(&b);

@@ -35,6 +35,8 @@ pub use crypto::{NodeSecrets, PeerKeys};
 pub use engine::{Action, Engine};
 pub use error::Error;
 
+use std::net::IpAddr;
+
 /// A MAC address on the overlay.
 pub type Mac = [u8; 6];
 
@@ -47,9 +49,23 @@ pub type Token = [u8; 32];
 /// The broadcast MAC address.
 pub const BROADCAST_MAC: Mac = [0xff; 6];
 
-/// Bytes every data packet spends on headers: IPv4 20, UDP 8, the
-/// `EtherType` 2, and the AES-GCM tag 16. See `docs/PROTOCOL.md`.
-pub const OVERLAY_HEADER_BUDGET: u16 = 20 + 8 + 2 + 16;
+/// Bytes every data packet spends on headers over an IPv4 underlay:
+/// the IP header, UDP, the `EtherType`, and the AES-GCM tag. See
+/// `docs/PROTOCOL.md`.
+pub const OVERLAY_HEADER_BUDGET_V4: u16 = 20 + 8 + 2 + 16;
+
+/// Bytes every data packet spends on headers over an IPv6 underlay:
+/// the larger IP header, UDP, the `EtherType`, and the AES-GCM tag.
+pub const OVERLAY_HEADER_BUDGET_V6: u16 = 40 + 8 + 2 + 16;
+
+/// The header budget of one underlay address: the IP header its family
+/// spends, plus UDP, the `EtherType`, and the AES-GCM tag.
+pub fn underlay_header_budget(addr: IpAddr) -> u16 {
+    match addr {
+        IpAddr::V4(_) => OVERLAY_HEADER_BUDGET_V4,
+        IpAddr::V6(_) => OVERLAY_HEADER_BUDGET_V6,
+    }
+}
 
 /// Sizes of the fixed parts of the wire protocol, in bytes.
 pub mod sizes {

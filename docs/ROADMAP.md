@@ -29,11 +29,8 @@ not scheduled; `docs/STATUS.md` records what is implemented.
 
 ## Transport features
 
-- **Path MTU adaptation.** Derive the overlay MTU from the underlay
-  family and the observed path MTU rather than the configured
-  assumption.
+- **Path MTU adaptation.** Derive the overlay MTU from the observed
+  path MTU rather than the configured assumption.
 - **Broadcast transport with loop avoidance.** Carry broadcast frames
   across the overlay for DHCP-style protocols without a forwarding
   loop.
-- **IPv6 underlay.** Bind the UDP socket on IPv6 and account for the
-  larger outer header in the overlay MTU.

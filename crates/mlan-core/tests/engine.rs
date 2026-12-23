@@ -20,12 +20,19 @@ const MAC_A: Mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x01];
 const MAC_B: Mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x02];
 const ADDR_A: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4700);
 const ADDR_B: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4701);
+const ADDR_A_V6: SocketAddr = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 4700);
+const ADDR_B_V6: SocketAddr = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 4701);
 const V4_A: Ipv4Addr = Ipv4Addr::new(192, 168, 77, 1);
 const V4_B: Ipv4Addr = Ipv4Addr::new(192, 168, 77, 2);
 const V6_A: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
 const V6_B: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2);
 
-fn node_config(addresses: Vec<IpNet>, port: u16, peers: Vec<PeerConfig>) -> NodeConfig {
+fn node_config(
+    binds: Vec<IpAddr>,
+    addresses: Vec<IpNet>,
+    port: u16,
+    peers: Vec<PeerConfig>,
+) -> NodeConfig {
     NodeConfig {
         interface: InterfaceConfig {
             name: "mlan0".into(),
@@ -34,7 +41,7 @@ fn node_config(addresses: Vec<IpNet>, port: u16, peers: Vec<PeerConfig>) -> Node
             addresses,
         },
         underlay: UnderlayConfig {
-            bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            bind: binds,
             port,
             mtu: 1500,
         },
@@ -72,6 +79,10 @@ fn v6_net(addr: Ipv6Addr) -> IpNet {
 struct Pair {
     a: Engine,
     b: Engine,
+    /// The underlay address A's packets arrive from, as B sees them.
+    from_a: SocketAddr,
+    /// The underlay address B's packets arrive from, as A sees them.
+    from_b: SocketAddr,
     frames_to_a: Vec<Vec<u8>>,
     frames_to_b: Vec<Vec<u8>>,
     neighbors_a: Vec<(IpAddr, Mac)>,
@@ -80,7 +91,18 @@ struct Pair {
 }
 
 impl Pair {
+    /// A pair that runs over the IPv4 loopback underlay.
     fn build() -> Pair {
+        Pair::build_over(ADDR_A, ADDR_B)
+    }
+
+    /// A pair whose engines send from `from_a` and `from_b`, over
+    /// either underlay family.
+    fn build_over(from_a: SocketAddr, from_b: SocketAddr) -> Pair {
+        let binds = match from_a.ip() {
+            IpAddr::V4(_) => vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            IpAddr::V6(_) => vec![IpAddr::V6(Ipv6Addr::LOCALHOST)],
+        };
         let secrets_a = NodeSecrets::generate();
         let secrets_b = NodeSecrets::generate();
         let id_a = secrets_a.identity();
@@ -88,13 +110,15 @@ impl Pair {
         let id_b = secrets_b.identity();
         let kem_b = secrets_b.kem_public().to_vec();
         let config_a = node_config(
+            binds.clone(),
             vec![v4_net(V4_A), v6_net(V6_A)],
-            4700,
-            vec![peer_config(id_b, kem_b, Some(ADDR_B))],
+            from_a.port(),
+            vec![peer_config(id_b, kem_b, Some(from_b))],
         );
         let config_b = node_config(
+            binds,
             vec![v4_net(V4_B), v6_net(V6_B)],
-            4701,
+            from_b.port(),
             vec![peer_config(id_a, kem_a, None)],
         );
         let a = Engine::new(config_a, secrets_a, MAC_A).expect("engine A");
@@ -102,6 +126,8 @@ impl Pair {
         Pair {
             a,
             b,
+            from_a,
+            from_b,
             frames_to_a: Vec::new(),
             frames_to_b: Vec::new(),
             neighbors_a: Vec::new(),
@@ -115,7 +141,9 @@ impl Pair {
     fn drain_a(&mut self) {
         for action in self.a.take_actions() {
             match action {
-                Action::SendPacket { bytes, .. } => self.b.on_udp_packet(self.now, ADDR_A, &bytes),
+                Action::SendPacket { bytes, .. } => {
+                    self.b.on_udp_packet(self.now, self.from_a, &bytes);
+                }
                 Action::WriteFrame { frame } => self.frames_to_a.push(frame),
                 Action::InstallNeighbor { ip, mac } => self.neighbors_a.push((ip, mac)),
             }
@@ -127,7 +155,9 @@ impl Pair {
     fn drain_b(&mut self) {
         for action in self.b.take_actions() {
             match action {
-                Action::SendPacket { bytes, .. } => self.a.on_udp_packet(self.now, ADDR_B, &bytes),
+                Action::SendPacket { bytes, .. } => {
+                    self.a.on_udp_packet(self.now, self.from_b, &bytes);
+                }
                 Action::WriteFrame { frame } => self.frames_to_b.push(frame),
                 Action::InstallNeighbor { ip, mac } => self.neighbors_b.push((ip, mac)),
             }
@@ -369,6 +399,70 @@ fn roaming_updates_the_endpoint_only_via_a_handshake() {
     assert_eq!(pair.a.endpoint_of(&pair.b.identity()), Some(new_b));
 
     // Data now travels to the new address.
+    pair.tap_a(&data_frame(MAC_B, MAC_A, b"after-roam"));
+    let packets = pair.outbound_a();
+    assert_eq!(packets.len(), 1);
+    assert_eq!(packets[0].0, new_b);
+}
+
+#[test]
+fn sessions_run_over_an_ipv6_underlay() {
+    let mut pair = Pair::build_over(ADDR_A_V6, ADDR_B_V6);
+    establish_session(&mut pair);
+
+    pair.tap_a(&data_frame(MAC_B, MAC_A, b"v6 underlay"));
+    let packets = pair.outbound_a();
+    assert_eq!(packets.len(), 1);
+    assert_eq!(
+        packets[0].0, ADDR_B_V6,
+        "the packet targets the v6 endpoint"
+    );
+    let (_, packet) = packets.into_iter().next().unwrap();
+    pair.b.on_udp_packet(pair.now, ADDR_A_V6, &packet);
+    pair.drain_b();
+    assert_eq!(pair.frames_to_b.len(), 1);
+    let view = frame::parse(&pair.frames_to_b[0]).unwrap();
+    assert_eq!(view.payload, b"v6 underlay");
+}
+
+#[test]
+fn roaming_across_families_moves_the_endpoint() {
+    let mut pair = Pair::build();
+    establish_session(&mut pair);
+
+    // B moves to an IPv6 underlay address and re-handshakes from it;
+    // A initiated the session, so A rekeys at the period and B at
+    // twice it; wait long enough for B's timer.
+    let new_b: SocketAddr = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 5999);
+    pair.now += Duration::from_secs(61);
+    pair.a.on_tick(pair.now);
+    pair.b.on_tick(pair.now);
+    pair.drain_a();
+
+    let mut initiation = None;
+    for action in pair.b.take_actions() {
+        if let Action::SendPacket { to, bytes } = action {
+            assert_eq!(to, ADDR_A);
+            initiation = Some(bytes);
+        }
+    }
+    let initiation = initiation.expect("B re-handshakes after its timer");
+    // Deliver as if it arrived from B's new IPv6 address.
+    pair.a.on_udp_packet(pair.now, new_b, &initiation);
+    let mut responses = Vec::new();
+    for action in pair.a.take_actions() {
+        if let Action::SendPacket { to, bytes } = action {
+            assert_eq!(to, new_b, "the response follows the new address");
+            responses.push(bytes);
+        }
+    }
+    for bytes in responses {
+        pair.b.on_udp_packet(pair.now, new_b, &bytes);
+    }
+    assert!(pair.a.session_established(&pair.b.identity()));
+    assert_eq!(pair.a.endpoint_of(&pair.b.identity()), Some(new_b));
+
+    // Data now travels to the address of the new family.
     pair.tap_a(&data_frame(MAC_B, MAC_A, b"after-roam"));
     let packets = pair.outbound_a();
     assert_eq!(packets.len(), 1);

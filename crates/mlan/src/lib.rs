@@ -8,3 +8,4 @@ pub mod daemon;
 pub mod keys;
 pub mod logging;
 pub mod platform;
+pub mod transport;

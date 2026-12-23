@@ -56,12 +56,34 @@ pub struct InterfaceSection {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UnderlaySection {
-    /// The local address the UDP socket binds.
-    pub bind: IpAddr,
-    /// The local UDP port.
+    /// The local addresses the sockets bind: one address for a
+    /// single-family underlay, or a list with one IPv4 and one IPv6
+    /// address for a dual-stack one.
+    pub bind: BindInput,
+    /// The local UDP port, shared by every socket of this network.
     pub port: u16,
     /// The MTU of the underlay path.
     pub mtu: u16,
+}
+
+/// The `bind` setting accepts one address or a list of them.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum BindInput {
+    /// One address: a single-family underlay.
+    One(IpAddr),
+    /// A list of addresses: one IPv4 and one IPv6 entry at most.
+    Many(Vec<IpAddr>),
+}
+
+impl BindInput {
+    /// The bind addresses in order.
+    fn addresses(self) -> Vec<IpAddr> {
+        match self {
+            BindInput::One(addr) => vec![addr],
+            BindInput::Many(addrs) => addrs,
+        }
+    }
 }
 
 /// `[keys]`.
@@ -160,6 +182,16 @@ fn build(file: FileConfig, path: &Path) -> anyhow::Result<NodeConfig> {
         .collect::<Result<Vec<_>, _>>()
         .with_context(|| format!("interface.addresses in {}", path.display()))?;
 
+    let binds = file.underlay.bind.addresses();
+    if binds.is_empty() {
+        bail!("underlay.bind names no address");
+    }
+    if binds.iter().filter(|addr| addr.is_ipv4()).count() > 1
+        || binds.iter().filter(|addr| addr.is_ipv6()).count() > 1
+    {
+        bail!("underlay.bind names more than one address of a family");
+    }
+
     let mut peers = Vec::with_capacity(file.peers.len());
     for peer in &file.peers {
         let id = hex::decode(&peer.id)
@@ -186,6 +218,15 @@ fn build(file: FileConfig, path: &Path) -> anyhow::Result<NodeConfig> {
                 anyhow::anyhow!("peer endpoint {text} is not ip:port: {error}")
             })?),
         };
+        if let Some(endpoint) = &endpoint {
+            let served = binds.iter().any(|bind| same_family(*bind, endpoint.ip()));
+            if !served {
+                bail!(
+                    "peer endpoint {endpoint} needs a bind address of its family \
+                     in underlay.bind"
+                );
+            }
+        }
         peers.push(PeerConfig {
             id: identity,
             kem,
@@ -201,7 +242,7 @@ fn build(file: FileConfig, path: &Path) -> anyhow::Result<NodeConfig> {
             addresses,
         },
         underlay: UnderlayConfig {
-            bind: file.underlay.bind,
+            bind: binds,
             port: file.underlay.port,
             mtu: file.underlay.mtu,
         },
@@ -212,6 +253,11 @@ fn build(file: FileConfig, path: &Path) -> anyhow::Result<NodeConfig> {
         },
         peers,
     })
+}
+
+/// Whether two underlay addresses belong to the same family.
+fn same_family(one: IpAddr, two: IpAddr) -> bool {
+    one.is_ipv4() == two.is_ipv4()
 }
 
 /// Parse one `address/prefix` entry.
@@ -311,5 +357,55 @@ mod tests {
         let text = "[interface]\nname = \"x\"\n[underlay]\nbind = \"0.0.0.0\"\nport = 1\nmtu = 1500\nunknown = 3\n[keys]\nfile = \"k.toml\"\n";
         let result: Result<FileConfig, _> = toml::from_str(text);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_bind_list_parses_as_a_dual_stack_underlay() {
+        let dir = std::env::temp_dir().join(format!("mlan-bind-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (config_path, _) = write_files(&dir);
+        let text = std::fs::read_to_string(&config_path)
+            .unwrap()
+            .replace("bind = \"0.0.0.0\"", "bind = [\"0.0.0.0\", \"::\"]");
+        std::fs::write(&config_path, text).unwrap();
+        let loaded = load(&config_path).unwrap();
+        assert_eq!(
+            loaded.config.underlay.bind,
+            vec![
+                "0.0.0.0".parse::<IpAddr>().unwrap(),
+                "::".parse::<IpAddr>().unwrap()
+            ]
+        );
+        assert_eq!(loaded.config.overlay_mtu(), 1500 - 66);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn two_binds_of_one_family_are_rejected() {
+        let dir = std::env::temp_dir().join(format!("mlan-bind-dup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (config_path, _) = write_files(&dir);
+        let text = std::fs::read_to_string(&config_path)
+            .unwrap()
+            .replace("bind = \"0.0.0.0\"", "bind = [\"0.0.0.0\", \"127.0.0.1\"]");
+        std::fs::write(&config_path, text).unwrap();
+        assert!(load(&config_path).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_endpoint_of_an_unbound_family_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("mlan-bind-fam-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (config_path, _) = write_files(&dir);
+        let text = std::fs::read_to_string(&config_path)
+            .unwrap()
+            .replace("endpoint = \"127.0.0.1:4701\"", "endpoint = \"[::1]:4701\"");
+        std::fs::write(&config_path, text).unwrap();
+        let error = load(&config_path).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("needs a bind address of its family"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

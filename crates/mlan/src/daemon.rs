@@ -1,14 +1,13 @@
 //! Daemon assembly: the tokio tasks that feed the engine.
 //!
-//! One UDP socket carries the whole overlay; one TAP device carries
-//! the local kernel; one timer drives the handshake schedule. The
-//! engine sits behind a channel multiplexer and never takes a lock.
-//! See `docs/ARCHITECTURE.md`.
+//! One UDP socket per underlay family carries the whole overlay; one
+//! TAP device carries the local kernel; one timer drives the handshake
+//! schedule. The engine sits behind a channel multiplexer and never
+//! takes a lock. See `docs/ARCHITECTURE.md`.
 
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
@@ -16,6 +15,7 @@ use mlan_core::crypto::NodeSecrets;
 use mlan_core::NodeConfig;
 
 use crate::platform::{self, InterfaceIo, NeighborCommand};
+use crate::transport::SocketSet;
 
 /// The events the engine loop consumes.
 enum Event {
@@ -34,13 +34,13 @@ const TICK_PERIOD: Duration = Duration::from_millis(250);
 /// margin.
 const UDP_BUFFER: usize = 65535;
 
-/// Run the daemon: open the interface, bind the socket, and drive the
-/// engine until the process is stopped.
+/// Run the daemon: open the interface, bind the underlay sockets, and
+/// drive the engine until the process is stopped.
 pub async fn run(config: NodeConfig, secrets: NodeSecrets) -> anyhow::Result<()> {
     let mtu = if config.interface.mtu > 0 {
         config.interface.mtu
     } else {
-        config.underlay.overlay_mtu()
+        config.overlay_mtu()
     };
     let io = platform::open_interface(
         &config.interface.name,
@@ -56,50 +56,55 @@ pub async fn run(config: NodeConfig, secrets: NodeSecrets) -> anyhow::Result<()>
         "overlay interface ready"
     );
 
-    let bind = SocketAddr::new(config.underlay.bind, config.underlay.port);
-    let socket = UdpSocket::bind(bind).await?;
-    info!(%bind, "underlay socket bound");
+    let port = config.underlay.port;
+    let sockets = SocketSet::bind(&config.underlay.bind, port)?;
+    for socket in sockets.sockets() {
+        if let Ok(local) = socket.local_addr() {
+            info!(%local, "underlay socket bound");
+        }
+    }
 
-    drive(config, secrets, io, socket).await
+    drive(config, secrets, io, sockets).await
 }
 
-/// Drive the engine with the interface plumbing and socket already in
+/// Drive the engine with the interface plumbing and sockets already in
 /// place. The integration test calls this with a mock interface.
 pub async fn drive(
     config: NodeConfig,
     secrets: NodeSecrets,
     io: InterfaceIo,
-    socket: UdpSocket,
+    sockets: SocketSet,
 ) -> anyhow::Result<()> {
     let mac = io.mac;
     let mut engine = mlan_core::Engine::new(config, secrets, mac)?;
 
     let (events_tx, mut events_rx) = mpsc::channel::<Event>(1024);
 
-    // Underlay receive task.
-    let socket = std::sync::Arc::new(socket);
-    let recv_socket = socket.clone();
-    let udp_events = events_tx.clone();
-    tokio::spawn(async move {
-        let mut buffer = vec![0u8; UDP_BUFFER];
-        loop {
-            match recv_socket.recv_from(&mut buffer).await {
-                Ok((count, from)) => {
-                    if udp_events
-                        .send(Event::Udp(from, buffer[..count].to_vec()))
-                        .await
-                        .is_err()
-                    {
+    // Underlay receive task, one per bound socket.
+    for socket in sockets.sockets() {
+        let socket = std::sync::Arc::clone(socket);
+        let udp_events = events_tx.clone();
+        tokio::spawn(async move {
+            let mut buffer = vec![0u8; UDP_BUFFER];
+            loop {
+                match socket.recv_from(&mut buffer).await {
+                    Ok((count, from)) => {
+                        if udp_events
+                            .send(Event::Udp(from, buffer[..count].to_vec()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        warn!(%error, "underlay receive failed");
                         break;
                     }
                 }
-                Err(error) => {
-                    warn!(%error, "underlay receive failed");
-                    break;
-                }
             }
-        }
-    });
+        });
+    }
 
     // Interface frame forwarder.
     let mut frames = io.frames;
@@ -140,7 +145,7 @@ pub async fn drive(
         for action in engine.take_actions() {
             match action {
                 mlan_core::Action::SendPacket { to, bytes } => {
-                    if let Err(error) = socket.send_to(&bytes, to).await {
+                    if let Err(error) = sockets.send_to(to, &bytes).await {
                         warn!(%error, to = %to, "underlay send failed");
                     }
                 }

@@ -21,6 +21,18 @@ The repository is a Cargo workspace with two crates:
 The dependency direction is one-way: `mlan` depends on `mlan-core`,
 never the reverse.
 
+## The underlay sockets
+
+A network binds one UDP socket per address family named in
+`underlay.bind`, all on the network's single port: `mlan::transport::
+SocketSet` builds them and keeps one IPv4 and one IPv6 socket at
+most. The IPv6 socket is IPv6-only, which is what lets it share the
+port with the IPv4 socket on Linux, Windows, and macOS. A datagram
+leaves on the socket of its destination's family, so a dual-stack
+node reaches IPv4 peers over IPv4 and IPv6 peers over IPv6 from the
+same port. The daemon refuses to start a configuration whose peer
+endpoints name a family no socket of that network serves.
+
 ## The engine
 
 `mlan_core::engine::Engine` owns every byte of protocol state: the peer
@@ -58,17 +70,19 @@ timers without sleeping.
 
 ## Daemon tasks
 
-`mlan::daemon` assembles one tokio runtime task set around the engine:
+`mlan::daemon` assembles one tokio runtime task set per network
+around the engine:
 
-- **UDP task** — owns the single UDP socket, reads datagrams, and
-  forwards `(SocketAddr, bytes)` pairs to the engine task.
+- **UDP tasks** — one per bound socket of the network's socket set,
+  reading datagrams and forwarding `(SocketAddr, bytes)` pairs to the
+  engine task.
 - **TAP task** — owns the interface file descriptor, reads Ethernet
   frames, and forwards them to the engine task.
 - **Timer task** — calls `on_tick` at a fixed interval, which is
   granular enough for the seconds-scale timers the protocol uses.
 - **Engine task** — runs the engine under a channel multiplexer, drains
-  actions, and executes them against the socket, the TAP device, and
-  the netlink connection.
+  actions, and executes them against the socket set, the TAP device,
+  and the netlink connection.
 
 The UDP and TAP tasks never share state with the engine task; the
 bound channels in between are the only coupling. A datagram costs one

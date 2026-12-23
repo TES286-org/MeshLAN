@@ -21,6 +21,10 @@ plans.
   initiation suppression.
 - One UDP port for the whole overlay; endpoint learning only from
   handshakes.
+- IPv4 and IPv6 underlays, including a dual-stack bind that reaches
+  peers of both families from one port; roaming across families;
+  the overlay MTU follows the largest per-family header budget in
+  use.
 - Unit tests over the protocol logic and an in-process integration
   test that runs two engines against each other over real UDP sockets
   and virtual interfaces.
@@ -43,5 +47,5 @@ daemon needs the platform layer.
   across the overlay.
 - 802.3 length-framed Ethernet; frames with an EtherType below
   0x0600 never enter the protocol.
-- The underlay is assumed to be IPv4 with the configured MTU for the
-  purposes of the overlay MTU; there is no path-MTU discovery.
+- The underlay path MTU is a configured assumption; there is no
+  path-MTU discovery.

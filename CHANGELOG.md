@@ -20,6 +20,12 @@ versioning.
   end-to-end test on Linux, and cross-platform build checks.
 - Documentation set: architecture, configuration reference, security
   model, status, and roadmap.
+- IPv4 and IPv6 underlays, including a dual-stack bind: one UDP socket
+  per family shares the network's port, a datagram leaves on the
+  socket of its destination's family, and roaming may cross families.
+  The overlay MTU follows the largest per-family header budget of the
+  addresses in use, and configurations whose peer endpoints name an
+  unbound family are rejected.
 
 ### Fixed
 
