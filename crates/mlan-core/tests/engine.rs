@@ -462,6 +462,34 @@ fn crossed_initiations_converge_on_the_lower_token() {
 }
 
 #[test]
+fn a_data_packet_with_a_control_first_byte_still_arrives() {
+    let mut pair = Pair::build();
+    establish_session(&mut pair);
+
+    // The ciphertext of a data packet is uniform, so keep sending
+    // packets in order until one starts with a control discriminator,
+    // keeping the receiver's counter window in step.
+    let mut colliding = None;
+    let mut sent = 0;
+    for i in 0..2000 {
+        let message = format!("collide {i}");
+        pair.tap_a(&data_frame(MAC_B, MAC_A, message.as_bytes()));
+        let packet = pair.outbound_a().remove(0).1;
+        if packet[0] == 0x01 || packet[0] == 0x02 {
+            colliding = Some(packet);
+            break;
+        }
+        pair.b.on_udp_packet(pair.now, ADDR_A, &packet);
+        pair.drain_b();
+        sent += 1;
+    }
+    let packet = colliding.expect("a colliding first byte within two thousand packets");
+    pair.b.on_udp_packet(pair.now, ADDR_A, &packet);
+    pair.drain_b();
+    assert_eq!(pair.frames_to_b.len(), sent + 1, "every packet arrives");
+}
+
+#[test]
 fn arp_questions_are_answered_from_the_cache() {
     let mut pair = Pair::build();
     establish_session(&mut pair);

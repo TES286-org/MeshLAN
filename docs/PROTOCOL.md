@@ -21,17 +21,24 @@ All multi-byte integers on the wire are big-endian.
 
 ## Packet dispatch
 
-Every UDP payload starts with a message discriminator in its first byte:
+Every control message starts with a discriminator in its first byte:
 
 - `0x01` — handshake initiation
 - `0x02` — handshake response
-- anything at or above `0x06` — a data packet
 
-A data packet discriminator is the first byte of an EtherType. EtherTypes
-of real traffic are at least 0x0600 (IANA registry), so the first byte of
-a data packet is at least 0x06. An Ethernet frame that carries a length
-instead of an EtherType (802.3 framing) never enters the protocol: the
-daemon drops such frames at the TAP device.
+A data packet carries the first byte of an EtherType instead, which is
+at least 0x06 for real traffic (IANA registry). An Ethernet frame that
+carries a length instead of an EtherType (802.3 framing) never enters
+the protocol: the daemon drops such frames at the TAP device.
+
+Because the ciphertext of a data packet is uniform, its first byte can
+collide with a control discriminator, so dispatch follows the session:
+a packet from the address a session runs with is decrypted as data
+first, and only when every counter candidate fails does it go through
+control parsing. A periodic re-handshake arrives from that same
+address, which is why the control parsing runs after the failed data
+attempt rather than instead of it. A packet from any other address goes
+straight to control parsing.
 
 Every packet that fails to parse, authenticate, or decrypt is dropped
 without a response, without a log line at the default log level, and

@@ -209,13 +209,32 @@ impl Engine {
 
     /// Handle one underlay datagram.
     pub fn on_udp_packet(&mut self, now: Instant, from: SocketAddr, bytes: &[u8]) {
-        let Some(first) = bytes.first() else {
+        // The ciphertext of a data packet is uniform, so its first byte
+        // can collide with a control discriminator. A packet from the
+        // address a session runs with is therefore decrypted as data
+        // first; a rekey initiation arrives from that same address,
+        // and only a data attempt that fails every counter candidate
+        // falls through to control parsing.
+        let Some(idx) = self
+            .peers
+            .iter()
+            .position(|p| p.endpoint == Some(from) && p.session.is_some())
+        else {
+            self.dispatch_control(now, from, bytes);
             return;
         };
-        match *first {
-            wire::MSG_INITIATION => self.on_initiation(now, from, bytes),
-            wire::MSG_RESPONSE => self.on_response(now, from, bytes),
-            _ => self.on_data_packet(from, bytes),
+        if self.try_deliver_data(idx, bytes) {
+            return;
+        }
+        self.dispatch_control(now, from, bytes);
+    }
+
+    /// Route a packet by its first byte as a control message.
+    fn dispatch_control(&mut self, now: Instant, from: SocketAddr, bytes: &[u8]) {
+        match bytes.first() {
+            Some(&wire::MSG_INITIATION) => self.on_initiation(now, from, bytes),
+            Some(&wire::MSG_RESPONSE) => self.on_response(now, from, bytes),
+            _ => trace!("drop: neither a parsable control message nor decryptable data"),
         }
     }
 
@@ -362,32 +381,31 @@ impl Engine {
         }
     }
 
-    fn on_data_packet(&mut self, from: SocketAddr, packet: &[u8]) {
-        let Some(idx) = self.peers.iter().position(|p| p.endpoint == Some(from)) else {
-            trace!("drop: data packet from an address with no session");
-            return;
-        };
+    /// Decrypt one data packet under the session of peer `idx` and
+    /// write the reconstructed frame. Returns whether the packet was
+    /// delivered.
+    fn try_deliver_data(&mut self, idx: usize, packet: &[u8]) -> bool {
         if packet.len() < 2 + sizes::AES_TAG {
             trace!("drop: data packet shorter than an EtherType and a tag");
-            return;
+            return false;
         }
         let Some(peer_mac) = self.peers[idx].neighbor.as_ref().and_then(|n| n.mac) else {
             trace!("drop: peer declared no MAC to reconstruct the frame with");
-            return;
+            return false;
         };
         let Some(session) = self.peers[idx].session.as_mut() else {
-            trace!("drop: no session for this address");
-            return;
+            return false;
         };
         let Some((ethertype, payload)) = session.open_packet(packet) else {
             debug!(
                 peer = hex::encode(self.peers[idx].keys.id),
                 "drop: data packet failed every counter candidate"
             );
-            return;
+            return false;
         };
         let frame = frame::reconstruct(ethertype, &payload, self.our_mac, peer_mac);
         self.actions.push(Action::WriteFrame { frame });
+        true
     }
 
     fn on_initiation(&mut self, now: Instant, from: SocketAddr, bytes: &[u8]) {
