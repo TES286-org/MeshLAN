@@ -22,6 +22,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: run the criterion benchmarks
         run: cargo bench -p mlan-core --bench throughput -- --quick
+      - name: run the daemon-path benchmark
+        run: cargo bench -p mlan --bench daemon_throughput
 
   throughput:
     name: overlay throughput against the baselines

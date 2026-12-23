@@ -153,7 +153,7 @@ fn bench_daemon(c: &mut Criterion) {
     let mut group = c.benchmark_group("daemon");
     group.throughput(Throughput::Bytes(PAYLOAD as u64));
     group.sample_size(10);
-    group.measurement_time(Duration::from_secs(30));
+    group.measurement_time(Duration::from_secs(10));
     let frame = frame::build(MAC_B, MAC_A, frame::ETHERTYPE_IPV4, &vec![0x5au8; PAYLOAD]);
     group.bench_function("loopback-udp", |b| {
         let rt = tokio::runtime::Builder::new_multi_thread()
