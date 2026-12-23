@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 use tracing::{info, warn, Instrument};
 
 use mlan_core::crypto::NodeSecrets;
-use mlan_core::NodeConfig;
+use mlan_core::{Mac, NodeConfig};
 
 use crate::config::Network;
 use crate::platform::{self, InterfaceIo, NeighborCommand};
@@ -24,6 +24,8 @@ enum Event {
     Udp(SocketAddr, Vec<u8>),
     /// One Ethernet frame from the local kernel.
     Tap(Vec<u8>),
+    /// The interface MAC changed under the daemon.
+    Mac(Mac),
     /// The clock tick.
     Tick(Instant),
 }
@@ -166,6 +168,17 @@ pub async fn drive(
         }
     });
 
+    // Interface MAC change forwarder.
+    let mut mac_changes = io.mac_changes;
+    let mac_events = events_tx.clone();
+    tokio::spawn(async move {
+        while let Some(mac) = mac_changes.recv().await {
+            if mac_events.send(Event::Mac(mac)).await.is_err() {
+                break;
+            }
+        }
+    });
+
     // Timer task.
     let timer_events = events_tx;
     tokio::spawn(async move {
@@ -189,6 +202,7 @@ pub async fn drive(
         match event {
             Event::Udp(from, bytes) => engine.on_udp_packet(now, from, &bytes),
             Event::Tap(frame) => engine.on_tap_frame(now, &frame),
+            Event::Mac(mac) => engine.on_mac_change(now, mac),
             Event::Tick(tick) => engine.on_tick(tick),
         }
         for action in engine.take_actions() {

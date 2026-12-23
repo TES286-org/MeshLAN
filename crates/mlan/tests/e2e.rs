@@ -56,6 +56,7 @@ struct Node {
     kernel_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     kernel_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
     neighbors: tokio::sync::mpsc::Receiver<NeighborCommand>,
+    mac_tx: tokio::sync::mpsc::Sender<Mac>,
     handle: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
 
@@ -83,6 +84,7 @@ fn start_node(
         kernel_tx: kernel.frames_tx,
         kernel_rx: kernel.written,
         neighbors: kernel.neighbors_rx,
+        mac_tx: kernel.mac_tx,
         handle,
     }
 }
@@ -345,4 +347,82 @@ async fn two_networks_run_independently_in_one_process() {
     stop(&b1);
     stop(&a2);
     stop(&b2);
+}
+
+#[tokio::test]
+async fn a_daemon_survives_an_interface_mac_change() {
+    let secrets_a = NodeSecrets::generate();
+    let secrets_b = NodeSecrets::generate();
+    let peer_of_b = PeerConfig {
+        id: secrets_b.identity(),
+        kem: secrets_b.kem_public().to_vec(),
+        endpoint: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 24761)),
+    };
+    let peer_of_a = PeerConfig {
+        id: secrets_a.identity(),
+        kem: secrets_a.kem_public().to_vec(),
+        endpoint: None,
+    };
+
+    let v4 = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    let a = start_node(&v4, 24760, V4_A, MAC_A, secrets_a, peer_of_b);
+    let mut b = start_node(&v4, 24761, V4_B, MAC_B, secrets_b, peer_of_a);
+
+    // Bring the session up the way the kernel would: frames toward
+    // B's declared MAC.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut delivered = None;
+    while Instant::now() < deadline {
+        a.kernel_tx
+            .send(frame::build(MAC_B, MAC_A, ETHERTYPE_IPV4, b"first"))
+            .await
+            .expect("feed A's interface");
+        if let Ok(Some(frame)) =
+            tokio::time::timeout(Duration::from_millis(50), b.kernel_rx.recv()).await
+        {
+            delivered = Some(frame);
+            break;
+        }
+    }
+    assert_eq!(
+        frame::parse(&delivered.expect("the session came up"))
+            .unwrap()
+            .payload,
+        b"first"
+    );
+
+    // The interface MAC of B changes under the daemon, as udev's link
+    // policy rewrites a fresh TAP address.
+    let new_mac_b: Mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x77];
+    b.mac_tx.send(new_mac_b).await.expect("feed B's MAC change");
+
+    // The daemon redeclares the new MAC with a handshake, and frames
+    // the kernel now sends to the new address are delivered.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut delivered = None;
+    while Instant::now() < deadline {
+        a.kernel_tx
+            .send(frame::build(
+                new_mac_b,
+                MAC_A,
+                ETHERTYPE_IPV4,
+                b"after change",
+            ))
+            .await
+            .expect("feed A's interface with the new destination");
+        if let Ok(Some(frame)) =
+            tokio::time::timeout(Duration::from_millis(50), b.kernel_rx.recv()).await
+        {
+            delivered = Some(frame);
+            break;
+        }
+    }
+    let frame = delivered.expect("the frame arrives after the redeclaration");
+    let view = frame::parse(&frame).expect("a well-formed frame");
+    assert_eq!(view.dst, new_mac_b);
+    assert_eq!(view.src, MAC_A);
+    assert_eq!(view.payload, b"after change");
+
+    stop(&a);
+    stop(&b);
 }

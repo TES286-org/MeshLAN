@@ -108,7 +108,12 @@ operator restarts it. See `docs/CONFIGURATION.md` for the
 `mlan::platform` gives every operating system the same interface
 plumbing, the `InterfaceIo` struct: a receiver that yields the frames
 the local kernel sends, a sender that writes frames back onto the
-device, and a sender that installs permanent neighbour entries.
+device, a sender that installs permanent neighbour entries, and a
+receiver that reports a new MAC address on the device. The platform
+layer reports a changed MAC because the address can move under the
+daemon — udev's link policy rewrites the address of a freshly created
+TAP device, and an operator may set one at any time — and the engine
+redeclares the new address to its peers with a handshake.
 `platform::open_interface` builds it once at startup.
 
 The Linux implementation creates a TAP device with the `TUNSETIFF`
@@ -116,8 +121,10 @@ ioctl (`IFF_TAP | IFF_NO_PI`), which yields one Ethernet frame per
 read and one frame per write. The daemon then brings the link up,
 assigns the configured addresses, and sets the MTU over netlink; the
 neighbour cache also writes permanent neighbour entries over netlink
-as sessions come up. `platform::mock` builds the same plumbing with
-channels only, which the integration tests use.
+as sessions come up. A dedicated thread reads the device address
+every half second and reports each change to the engine.
+`platform::mock` builds the same plumbing with channels only, which
+the integration tests use.
 
 The Windows and macOS builds compile the same daemon around the
 engine, but their `open_interface` refuses to start with an error that

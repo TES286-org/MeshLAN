@@ -27,6 +27,9 @@ plans.
   use.
 - Several networks per daemon process, each with its own TAP device,
   port, peers, and key material, from a `[[network]]` configuration.
+- A MAC that changes on the interface is redeclared with an immediate
+  handshake; the daemon watches the device address and the engine
+  announces the new one to every peer it holds a session with.
 - Unit tests over the protocol logic and an in-process integration
   test that runs two engines against each other over real UDP sockets
   and virtual interfaces.

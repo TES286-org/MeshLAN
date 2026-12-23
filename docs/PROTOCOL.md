@@ -329,6 +329,15 @@ A session lives through these events:
   the response. It retries the same token and the same ephemeral keys
   until `retry_max` retries or `retry_secs` intervals pass, then drops
   the pending handshake and waits for the next trigger.
+- **MAC redeclaration.** The MAC of a node's interface can change
+  under its daemon — udev's link policy rewrites the address of a
+  freshly created TAP device, and an operator may set one at any time.
+  The daemon watches the address and reports a change to the engine,
+  which starts a handshake with every peer that holds a session; the
+  handshake carries the new MAC, so both sides update their neighbour
+  facts. Frames in flight before the handshake lands are addressed to
+  the previous MAC and are lost; upper-layer retransmissions cover
+  them.
 - **Replacement.** The initiator installs the new session when its
   response is confirmed; the responder installs one when the
   initiation verifies. Frames in flight under the old keys at that

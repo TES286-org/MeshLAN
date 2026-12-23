@@ -26,6 +26,8 @@ pub struct InterfaceIo {
     pub writer: mpsc::Sender<Vec<u8>>,
     /// Permanent neighbour entries to install on the device.
     pub neighbors: mpsc::Sender<NeighborCommand>,
+    /// New MAC addresses the platform layer reports for the device.
+    pub mac_changes: mpsc::Receiver<Mac>,
 }
 
 /// A neighbour entry the engine wants in the kernel's cache.
@@ -45,6 +47,8 @@ mod capacity {
     pub const WRITER: usize = 1024;
     /// Neighbour entries.
     pub const NEIGHBORS: usize = 256;
+    /// MAC address changes.
+    pub const MAC_CHANGES: usize = 8;
 }
 
 /// How long a channel send may wait before the daemon gives up and
@@ -64,6 +68,8 @@ pub struct MockKernel {
     pub written: mpsc::Receiver<Vec<u8>>,
     /// Collect the neighbour entries the daemon installs.
     pub neighbors_rx: mpsc::Receiver<NeighborCommand>,
+    /// Feed MAC changes as if the device's address changed.
+    pub mac_tx: mpsc::Sender<Mac>,
 }
 
 /// Build a mock interface: the channels the daemon uses, with the
@@ -72,12 +78,14 @@ pub fn mock() -> (InterfaceIo, MockKernel) {
     let (frames_tx, frames) = mpsc::channel(capacity::FRAMES);
     let (writer, written) = mpsc::channel(capacity::WRITER);
     let (neighbors, neighbors_rx) = mpsc::channel(capacity::NEIGHBORS);
+    let (mac_tx, mac_changes) = mpsc::channel(capacity::MAC_CHANGES);
     let io = InterfaceIo {
         name: "mock0".into(),
         mac: [0x02, 0x99, 0x99, 0x99, 0x99, 0x01],
         frames,
         writer,
         neighbors,
+        mac_changes,
     };
     (
         io,
@@ -85,6 +93,7 @@ pub fn mock() -> (InterfaceIo, MockKernel) {
             frames_tx,
             written,
             neighbors_rx,
+            mac_tx,
         },
     )
 }

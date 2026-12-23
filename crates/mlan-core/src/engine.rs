@@ -283,6 +283,32 @@ impl Engine {
         self.actions.push(Action::SendPacket { to, bytes: packet });
     }
 
+    /// Handle a new MAC address on the local interface.
+    ///
+    /// The platform layer watches the interface and reports a MAC that
+    /// changed under the daemon — udev's link policy rewrites the
+    /// freshly created address of a TAP device, and an operator may
+    /// set one at any time. The new MAC must reach the peers, so the
+    /// engine declares it again by starting a handshake with every
+    /// peer that holds a session; until that handshake completes, the
+    /// peers keep reconstructing frames with the previous MAC.
+    pub fn on_mac_change(&mut self, now: Instant, mac: Mac) {
+        if mac == self.our_mac {
+            return;
+        }
+        info!(
+            old = frame::format_mac(&self.our_mac),
+            new = frame::format_mac(&mac),
+            "overlay MAC changed; redeclaring to the peers"
+        );
+        self.our_mac = mac;
+        for idx in 0..self.peers.len() {
+            if self.peers[idx].session.is_some() {
+                self.initiate(idx, now);
+            }
+        }
+    }
+
     /// Advance timers: pending retries, retry expiry, and the periodic
     /// re-handshake.
     pub fn on_tick(&mut self, now: Instant) {

@@ -38,6 +38,13 @@ versioning.
   timer tick, and the frames in flight died under stale keys. A
   missing section now takes the documented defaults, and an explicit
   zero interval or retry period is refused.
+- A MAC address that changes on the interface under the daemon no
+  longer strands the overlay: udev's link policy rewrites the address
+  of a freshly created TAP device, and peers kept reconstructing
+  frames with the previous MAC, so every frame died at the receiver.
+  The platform layer now watches the device address, and the engine
+  redeclares a change with an immediate handshake; until that lands,
+  the frames in flight are lost and upper layers retransmit them.
 - Data packets whose ciphertext collides with a control discriminator
   in their first byte are delivered instead of dropped: packets from
   an address with a session decrypt as data before control parsing.

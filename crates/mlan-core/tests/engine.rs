@@ -703,3 +703,59 @@ fn solicitation_frame(sender: &Ipv6Addr, target: &Ipv6Addr) -> Vec<u8> {
     packet.extend_from_slice(&body);
     frame::build([0xff; 6], MAC_A, ETHERTYPE_IPV6, &packet)
 }
+
+#[test]
+fn a_changed_mac_is_redeclared_and_traffic_recovers() {
+    let mut pair = Pair::build();
+    establish_session(&mut pair);
+
+    // The interface MAC changes under the daemon, as udev's link
+    // policy does to a fresh TAP device.
+    let new_mac: Mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x0f];
+    pair.a.on_mac_change(pair.now, new_mac);
+    assert_eq!(pair.a.our_mac(), new_mac);
+
+    // The engine redeclares by initiating; the peer updates its
+    // neighbour facts, and frames reconstruct with the new MAC.
+    let initiation = pair
+        .outbound_a()
+        .into_iter()
+        .map(|(_, bytes)| bytes)
+        .next()
+        .expect("a redeclaration initiation");
+    pair.b.on_udp_packet(pair.now, ADDR_A, &initiation);
+    let mut responses = Vec::new();
+    for action in pair.b.take_actions() {
+        if let Action::SendPacket { bytes, .. } = action {
+            responses.push(bytes);
+        }
+    }
+    for bytes in responses {
+        pair.a.on_udp_packet(pair.now, ADDR_B, &bytes);
+    }
+    assert_eq!(
+        pair.b.neighbor_of(&pair.a.identity()),
+        Some((Some(new_mac), vec![IpAddr::V4(V4_A), IpAddr::V6(V6_A)]))
+    );
+
+    // The frame A's kernel now sends with the new source address, and
+    // the frame B writes back, both carry the new MAC.
+    pair.tap_a(&frame::build(MAC_B, new_mac, ETHERTYPE_IPV4, b"new mac"));
+    let packets = pair.outbound_a();
+    assert_eq!(packets.len(), 1);
+    let (_, packet) = packets.into_iter().next().unwrap();
+    pair.b.on_udp_packet(pair.now, ADDR_A, &packet);
+    pair.drain_b();
+    assert_eq!(pair.frames_to_b.len(), 1);
+    let view = frame::parse(&pair.frames_to_b[0]).unwrap();
+    assert_eq!(view.dst, MAC_B);
+    assert_eq!(view.src, new_mac);
+}
+
+#[test]
+fn an_unchanged_mac_is_ignored() {
+    let mut pair = Pair::build();
+    establish_session(&mut pair);
+    pair.a.on_mac_change(pair.now, MAC_A);
+    assert!(pair.a.take_actions().is_empty());
+}
