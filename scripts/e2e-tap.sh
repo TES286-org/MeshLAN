@@ -43,8 +43,21 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Print the state a failure leaves behind: the daemon logs, the
+# interfaces, and the neighbour tables. The daemons run verbose in CI
+# so the logs carry the per-packet drop reasons.
 fail() {
     echo "scripts/e2e-tap.sh: FAIL: $*" >&2
+    for log in "$TMP"/*.log; do
+        [ -f "$log" ] || continue
+        echo "---- $log ----" >&2
+        cat "$log" >&2
+    done
+    for iface in "$IF_A" "$IF_B" "$IF_C" "$IF_D" "$IF_C2" "$IF_D2"; do
+        ip link show "$iface" 2>&1 | sed 's/^/    /' >&2
+        ip -6 addr show dev "$iface" 2>&1 | sed 's/^/    /' >&2
+        ip neigh show dev "$iface" 2>&1 | sed 's/^/    /' >&2
+    done
     exit 1
 }
 
@@ -93,9 +106,9 @@ id = "$ID_A"
 kem = "$KEM_A"
 EOF
 
-"$MLAN" run --config "$TMP/a.toml" >"$TMP/a.log" 2>&1 &
+"$MLAN" run --verbose --config "$TMP/a.toml" >"$TMP/a.log" 2>&1 &
 DAEMON_PIDS+=($!)
-"$MLAN" run --config "$TMP/b.toml" >"$TMP/b.log" 2>&1 &
+"$MLAN" run --verbose --config "$TMP/b.toml" >"$TMP/b.log" 2>&1 &
 DAEMON_PIDS+=($!)
 
 # Wait for both interfaces to exist.
@@ -257,9 +270,9 @@ id = "$ID_C2"
 kem = "$KEM_C2"
 EOF
 
-"$MLAN" run --config "$TMP/c.toml" >"$TMP/c.log" 2>&1 &
+"$MLAN" run --verbose --config "$TMP/c.toml" >"$TMP/c.log" 2>&1 &
 DAEMON_PIDS+=($!)
-"$MLAN" run --config "$TMP/d.toml" >"$TMP/d.log" 2>&1 &
+"$MLAN" run --verbose --config "$TMP/d.toml" >"$TMP/d.log" 2>&1 &
 DAEMON_PIDS+=($!)
 
 for iface in "$IF_C" "$IF_D" "$IF_C2" "$IF_D2"; do
