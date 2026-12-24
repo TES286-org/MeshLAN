@@ -278,7 +278,10 @@ pub async fn drive(
                     platform::write_frame(&writer, frame, vnet).await;
                 }
                 mlan_core::Action::InstallNeighbor { ip, mac } => {
-                    platform::install_neighbor(&neighbors, NeighborCommand { ip, mac }).await;
+                    platform::send_neighbor(&neighbors, NeighborCommand::Install { ip, mac }).await;
+                }
+                mlan_core::Action::RemoveNeighbor { ip } => {
+                    platform::send_neighbor(&neighbors, NeighborCommand::Remove { ip }).await;
                 }
             }
         }

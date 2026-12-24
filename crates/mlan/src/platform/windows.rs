@@ -181,7 +181,7 @@ fn spawn_wintun_tasks(
 
     tokio::spawn(async move {
         while let Some(command) = neighbors_rx.recv().await {
-            index.insert(command.ip, command.mac);
+            index.apply(command);
         }
     });
 

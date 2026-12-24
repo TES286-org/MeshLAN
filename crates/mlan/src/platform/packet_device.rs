@@ -32,6 +32,8 @@ use std::sync::{Arc, Mutex};
 use mlan_core::frame::{self, EthFrameView};
 use mlan_core::{IpNet, Mac};
 
+use super::NeighborCommand;
+
 /// The neighbour facts of a layer-3 platform: the overlay address of
 /// every peer, mapped to the MAC the peer declared.
 ///
@@ -49,12 +51,20 @@ impl NeighborIndex {
         Arc::new(NeighborIndex::default())
     }
 
-    /// Record or replace one neighbour fact.
-    pub fn insert(&self, ip: IpAddr, mac: Mac) {
-        self.ips
-            .lock()
-            .expect("the neighbour index")
-            .insert(ip, mac);
+    /// Apply one neighbour command: install or replace one fact, or
+    /// drop the fact an address carried.
+    pub fn apply(&self, command: NeighborCommand) {
+        match command {
+            NeighborCommand::Install { ip, mac } => {
+                self.ips
+                    .lock()
+                    .expect("the neighbour index")
+                    .insert(ip, mac);
+            }
+            NeighborCommand::Remove { ip } => {
+                self.ips.lock().expect("the neighbour index").remove(&ip);
+            }
+        }
     }
 
     /// The MAC a destination address resolves to, when the engine
@@ -183,7 +193,7 @@ mod tests {
 
     fn index_with(ip: IpAddr, mac: Mac) -> Arc<NeighborIndex> {
         let index = NeighborIndex::new();
-        index.insert(ip, mac);
+        index.apply(NeighborCommand::Install { ip, mac });
         index
     }
 
@@ -320,5 +330,15 @@ mod tests {
         assert_eq!(mac, synthetic_mac("mlan0", &addresses));
         assert_eq!(mac[0] & 0x03, 0x02);
         assert_ne!(mac, synthetic_mac("mlan1", &addresses));
+    }
+
+    #[test]
+    fn a_removed_address_leaves_the_index() {
+        let index = NeighborIndex::new();
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+        index.apply(NeighborCommand::Install { ip, mac: PEER_MAC });
+        assert_eq!(index.mac_of(ip), Some(PEER_MAC));
+        index.apply(NeighborCommand::Remove { ip });
+        assert_eq!(index.mac_of(ip), None);
     }
 }

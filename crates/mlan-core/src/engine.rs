@@ -111,6 +111,12 @@ pub enum Action {
         /// The MAC it resolves to.
         mac: Mac,
     },
+    /// Remove the kernel neighbour entry an address carried, after a
+    /// peer withdrew it in a later handshake.
+    RemoveNeighbor {
+        /// The overlay address.
+        ip: IpAddr,
+    },
 }
 
 /// The engine.
@@ -1079,8 +1085,15 @@ impl Engine {
             if let Some(old_mac) = old.mac {
                 self.mac_to_peer.remove(&old_mac);
             }
+            // A withdrawn address leaves the kernel cache with the
+            // entry this peer installed; an address another peer took
+            // over keeps its newer entry. A peer that declared no MAC
+            // installed no entries, and removes none.
             for ip in &old.addresses {
-                self.ip_to_mac.remove(ip);
+                if !addresses.contains(ip) && self.ip_to_mac.get(ip) == old.mac.as_ref() {
+                    self.ip_to_mac.remove(ip);
+                    self.actions.push(Action::RemoveNeighbor { ip: *ip });
+                }
             }
         }
         self.peers[idx].neighbor = Some(NeighborFacts {

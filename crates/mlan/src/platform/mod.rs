@@ -34,13 +34,16 @@ pub struct InterfaceIo {
     pub mac_changes: mpsc::Receiver<Mac>,
 }
 
-/// A neighbour entry the engine wants in the kernel's cache.
-#[derive(Debug, Clone, Copy)]
-pub struct NeighborCommand {
-    /// The overlay address.
-    pub ip: IpAddr,
-    /// The MAC it resolves to.
-    pub mac: Mac,
+/// A neighbour entry the engine wants the kernel cache to hold or
+/// drop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NeighborCommand {
+    /// Install or replace a permanent entry: the overlay address
+    /// resolves to the MAC.
+    Install { ip: IpAddr, mac: Mac },
+    /// Remove the entry an address carried, after the peer that
+    /// declared it withdrew the address.
+    Remove { ip: IpAddr },
 }
 
 /// Channel capacities for the interface plumbing.
@@ -202,7 +205,7 @@ pub async fn write_frame(
 }
 
 /// Send one neighbour command with a bound wait.
-pub async fn install_neighbor(neighbors: &mpsc::Sender<NeighborCommand>, command: NeighborCommand) {
+pub async fn send_neighbor(neighbors: &mpsc::Sender<NeighborCommand>, command: NeighborCommand) {
     use tokio::time::timeout;
     if timeout(SEND_TIMEOUT, neighbors.send(command))
         .await

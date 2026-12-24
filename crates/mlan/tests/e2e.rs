@@ -149,8 +149,13 @@ async fn two_daemons_exchange_frames_over_udp() {
         .await
         .expect("neighbour entry within the deadline")
         .expect("a neighbour entry was installed");
-    assert_eq!(neighbor.ip, IpAddr::V4(V4_B));
-    assert_eq!(neighbor.mac, MAC_B);
+    assert_eq!(
+        neighbor,
+        NeighborCommand::Install {
+            ip: IpAddr::V4(V4_B),
+            mac: MAC_B,
+        }
+    );
 
     // And the reply travels back through the real socket.
     b.kernel_tx

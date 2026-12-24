@@ -14,6 +14,7 @@
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::Read;
+use std::net::IpAddr;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::time::Duration;
@@ -478,8 +479,14 @@ fn spawn_tap_tasks(
 
     tokio::spawn(async move {
         while let Some(command) = neighbors_rx.recv().await {
-            if let Err(error) = install_neighbor(&handle, ifindex, command).await {
-                debug!(%error, ip = %command.ip, "neighbour entry rejected");
+            let result = match command {
+                NeighborCommand::Install { ip, mac } => {
+                    install_neighbor(&handle, ifindex, ip, mac).await
+                }
+                NeighborCommand::Remove { ip } => remove_neighbor(&handle, ifindex, ip).await,
+            };
+            if let Err(error) = result {
+                debug!(%error, command = ?command, "neighbour entry rejected");
             }
         }
     });
@@ -567,14 +574,45 @@ fn watch_mac_address(name: &str, mut last: Mac, mac_tx: &mpsc::Sender<Mac>) {
 async fn install_neighbor(
     handle: &rtnetlink::Handle,
     ifindex: u32,
-    command: NeighborCommand,
+    ip: IpAddr,
+    mac: Mac,
 ) -> anyhow::Result<()> {
     handle
         .neighbours()
-        .add(ifindex, command.ip)
-        .link_local_address(&command.mac)
+        .add(ifindex, ip)
+        .link_local_address(&mac)
         .replace()
         .execute()
         .await
         .map_err(|error| anyhow!("netlink neighbour replacement failed: {error}"))
+}
+
+/// Remove one neighbour entry over netlink. An entry the daemon never
+/// installed is gone either way, and the kernel answers `ENOENT` with
+/// no other effect, so the error is only logged.
+async fn remove_neighbor(
+    handle: &rtnetlink::Handle,
+    ifindex: u32,
+    ip: IpAddr,
+) -> anyhow::Result<()> {
+    use netlink_packet_route::neighbour::{NeighbourAddress, NeighbourAttribute, NeighbourMessage};
+    use netlink_packet_route::AddressFamily;
+    let mut message = NeighbourMessage::default();
+    message.header.family = match ip {
+        IpAddr::V4(_) => AddressFamily::Inet,
+        IpAddr::V6(_) => AddressFamily::Inet6,
+    };
+    message.header.ifindex = ifindex;
+    message
+        .attributes
+        .push(NeighbourAttribute::Destination(match ip {
+            IpAddr::V4(v4) => NeighbourAddress::Inet(v4),
+            IpAddr::V6(v6) => NeighbourAddress::Inet6(v6),
+        }));
+    handle
+        .neighbours()
+        .del(message)
+        .execute()
+        .await
+        .map_err(|error| anyhow!("netlink neighbour removal failed: {error}"))
 }

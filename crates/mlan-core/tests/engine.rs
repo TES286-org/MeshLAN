@@ -154,6 +154,7 @@ impl Pair {
                 }
                 Action::WriteFrame { frame, .. } => self.frames_to_a.push(frame),
                 Action::InstallNeighbor { ip, mac } => self.neighbors_a.push((ip, mac)),
+                Action::RemoveNeighbor { .. } => {}
             }
         }
     }
@@ -168,6 +169,7 @@ impl Pair {
                 }
                 Action::WriteFrame { frame, .. } => self.frames_to_b.push(frame),
                 Action::InstallNeighbor { ip, mac } => self.neighbors_b.push((ip, mac)),
+                Action::RemoveNeighbor { .. } => {}
             }
         }
     }
@@ -1244,6 +1246,107 @@ fn a_forged_cookie_reply_fails_its_tag() {
     };
     pair.a.on_udp_packet(pair.now, ADDR_B, &forged.encode());
     assert!(pair.a.take_actions().is_empty());
+}
+
+#[test]
+fn a_withdrawn_address_leaves_the_kernel_cache() {
+    // A pair built by hand: B's key material stays in the test's
+    // hands, so B redeclares a shorter address list in a later
+    // handshake than in the first.
+    let binds = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    let secrets_a = NodeSecrets::generate();
+    let secrets_b = NodeSecrets::generate();
+    let id_a = secrets_a.identity();
+    let kem_a = secrets_a.kem_public().to_vec();
+    let id_b = secrets_b.identity();
+    let kem_b = secrets_b.kem_public().to_vec();
+    let b_seeds = (
+        secrets_b.signing_seed().to_vec(),
+        secrets_b.kem_seed().to_vec(),
+    );
+
+    // First round: B declares both its addresses.
+    let config_a = node_config(
+        binds.clone(),
+        vec![v4_net(V4_A)],
+        ADDR_A.port(),
+        vec![peer_config(id_b, kem_b, Some(ADDR_B))],
+    );
+    let config_b = node_config(
+        binds,
+        vec![v4_net(V4_B), v6_net(V6_B)],
+        ADDR_B.port(),
+        vec![peer_config(id_a, kem_a.clone(), None)],
+    );
+    let mut a = Engine::new(config_a, secrets_a, MAC_A).expect("engine A");
+    let mut b = Engine::new(config_b, secrets_b, MAC_B).expect("engine B");
+
+    // The handshake: A initiates, B answers with both addresses.
+    let now = Instant::now();
+    a.on_tap_frame(now, &data_frame(MAC_B, MAC_A, b"start"), VNET_ZERO);
+    let mut installed = Vec::new();
+    let mut removed = Vec::new();
+    drain_pair(&mut a, &mut b, now, &mut installed, &mut removed);
+    assert!(a.session_established(&id_b));
+    assert!(installed.contains(&(IpAddr::V4(V4_B), MAC_B)));
+    assert!(installed.contains(&(IpAddr::V6(V6_B), MAC_B)));
+    assert_eq!(removed, Vec::<IpAddr>::new());
+
+    // Second round: B restarts with only the IPv4 address, A's MAC
+    // change starts the re-handshake, and B's shorter list withdraws
+    // the IPv6 one.
+    let secrets_b = NodeSecrets::from_seeds(&b_seeds.0, &b_seeds.1).expect("B's key material");
+    let config_b = node_config(
+        vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        vec![v4_net(V4_B)],
+        ADDR_B.port(),
+        vec![peer_config(id_a, kem_a, None)],
+    );
+    let mut b = Engine::new(config_b, secrets_b, MAC_B).expect("engine B restarted");
+    let now = now + Duration::from_secs(1);
+    a.on_mac_change(now, [0x02, 0x11, 0x22, 0x33, 0x44, 0x0f]);
+    drain_pair(&mut a, &mut b, now, &mut installed, &mut removed);
+    assert!(a.session_established(&id_b));
+
+    assert_eq!(
+        removed,
+        vec![IpAddr::V6(V6_B)],
+        "the withdrawn address leaves the kernel cache"
+    );
+    assert!(installed.contains(&(IpAddr::V4(V4_B), MAC_B)));
+    assert_eq!(
+        a.neighbor_of(&id_b),
+        Some((Some(MAC_B), vec![IpAddr::V4(V4_B)]))
+    );
+}
+
+/// Wire two engines together until neither buffers anything more,
+/// collecting the neighbour commands A issues.
+fn drain_pair(
+    a: &mut Engine,
+    b: &mut Engine,
+    now: Instant,
+    installed: &mut Vec<(IpAddr, Mac)>,
+    removed: &mut Vec<IpAddr>,
+) {
+    for _ in 0..4 {
+        for action in a.take_actions() {
+            match action {
+                Action::SendPacket { to, bytes } => {
+                    assert_eq!(to, ADDR_B);
+                    b.on_udp_packet(now, ADDR_A, &bytes);
+                }
+                Action::InstallNeighbor { ip, mac } => installed.push((ip, mac)),
+                Action::RemoveNeighbor { ip } => removed.push(ip),
+                Action::WriteFrame { .. } => {}
+            }
+        }
+        for action in b.take_actions() {
+            if let Action::SendPacket { bytes, .. } = action {
+                a.on_udp_packet(now, ADDR_B, &bytes);
+            }
+        }
+    }
 }
 
 #[test]
