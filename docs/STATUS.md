@@ -79,14 +79,14 @@ plans.
 | macOS | runs, packet device | utun device, Ethernet synthesis, IPv4 and IPv6 addresses |
 
 The pure protocol crate and its tests run on all three platforms.
-Neither macOS nor Windows exposes a layer-2 device the daemon could
-open, so their layers adapt the packet device to the engine's
-frames: the overlay between peers stays layer 2, and the Ethernet
-header is synthesized at the local edge — on the way in from the
-neighbour facts, and stripped on the way out. The interface MAC is
-synthetic. Both carry no offloads, and Windows assigns IPv4
-addresses only; see `docs/CONFIGURATION.md` for the Wintun library
-the Windows layer loads.
+macOS exposes no layer-2 device the daemon could open, and the
+supported Windows tunnel adapter, Wintun, is layer 3, so their layers
+adapt the packet device to the engine's frames: the overlay between
+peers stays layer 2, and the Ethernet header is synthesized at the
+local edge — on the way in from the neighbour facts, and stripped on
+the way out. The interface MAC is synthetic. Both carry no offloads,
+and Windows assigns IPv4 addresses only; see `docs/CONFIGURATION.md`
+for the Wintun library the Windows layer loads.
 
 ## Not carried over the overlay
 

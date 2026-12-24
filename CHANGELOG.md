@@ -27,7 +27,9 @@ versioning.
 - A saturated underlay could lose a whole send group to `ENOBUFS` and
   a gap past the counter window silenced the session until the next
   rekey. The send retries a refused group a bounded number of times,
-  and the sockets carry deeper buffers.
+  and the sockets carry deeper buffers, which the Linux bind raises
+  past the kernel's per-socket clamp under the capability the daemon
+  holds anyway.
 
 ### Added
 
@@ -94,6 +96,21 @@ versioning.
   workflow runs it and the criterion micro benchmarks of the seal and
   open paths. The candidate walk of the receive window no longer
   allocates the candidate vector per packet.
+- The macOS and Windows interface layers. Neither system exposes a
+  layer-2 device the daemon could open — macOS carries its `utun`
+  kernel-control packets as IP datagrams behind a family header, and
+  the Windows standard is the Wintun adapter, a layer-3 TUN driver —
+  so the layers bridge the gap at the local edge through
+  `mlan::platform::packet_device`: the Ethernet header is synthesized
+  around every packet from the neighbour facts the engine installs
+  and stripped on the way back, the interface MAC is synthetic, and
+  the overlay between peers stays layer 2. The layers carry smoke
+  tests that run on their targets in the cross-platform CI job, and
+  Windows assigns IPv4 addresses only.
+- A criterion benchmark of the daemon path: two drive loops over
+  loopback UDP sockets and mock interfaces measure the payload rate
+  without the platform device. A run that loses datagrams ends at a
+  bounded silence, and the rate covers the frames that crossed.
 
 ### Fixed
 
@@ -129,5 +146,17 @@ versioning.
   the new stack (`rust-version` in `Cargo.toml`).
 - Updated the GitHub Actions used by the workflows to their current
   major versions.
+- The engine takes one event per underlay receive burst and one per
+  interface drain, keeps its outgoing datagram group across events,
+  and dispatches each datagram from an endpoint map whose entries the
+  roaming paths keep current. The interface forwarder batches the
+  frames the reader queued into one engine event, so a burst of
+  overlay traffic costs one channel hop and one clock reading per
+  batch instead of per frame.
+- The traffic key keeps its AES-256 key schedule from handshake time.
+  The seal encrypts in place with the tag in the reserved tail, and
+  the open decrypts one copy of the packet in place across the
+  candidate counters, so the data path builds no cipher schedule per
+  packet and copies the ciphertext once.
 
 [Keep a Changelog]: https://keepachangelog.com/en/1.1.0/
