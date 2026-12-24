@@ -590,6 +590,30 @@ mod tests {
     }
 
     #[test]
+    fn an_initiation_with_ten_ipv6_addresses_fits_the_datagram() {
+        let mut initiation = sample_initiation();
+        initiation.addresses = AddressList(vec![
+            IpAddr::from([
+                0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+            ]);
+            10
+        ]);
+        let bytes = initiation.encode(&sample_responder(), None);
+        assert_eq!(bytes.len(), 1291 + 17 * 10);
+        // The IPv4 underlay datagram budget of a 1500-byte path.
+        assert!(bytes.len() + 20 + 8 <= 1500);
+        // The eleventh address leaves it: the engine caps the declared
+        // list at ten for exactly this reason.
+        let mut eleven = initiation.addresses;
+        eleven.0.push(IpAddr::from([
+            0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+        ]));
+        initiation.addresses = eleven;
+        let bytes = initiation.encode(&sample_responder(), None);
+        assert!(bytes.len() + 20 + 8 > 1500);
+    }
+
+    #[test]
     fn cookie_reply_round_trips() {
         let reply = CookieReply {
             token: [7u8; sizes::TOKEN],
