@@ -192,9 +192,19 @@ if command -v wireguard-go >/dev/null 2>&1; then
     wggo_names_ready() {
         [ -S "/var/run/wireguard/$1.sock" ]
     }
-    in_a wireguard-go "$WG_NAME_A" >"$TMP/wireguard-go-a.log" 2>&1 &
+    # Foreground: the daemon stays the process this script launched, so
+    # the cleanup kill reaches it and the captured log keeps its
+    # words. The default mode daemonizes instead — the parent forks a
+    # child, hands it the TUN and the uapi socket, redirects the
+    # child's output to /dev/null, and exits — and the kill then
+    # reaches nobody.
+    WG_PROCESS_FOREGROUND=1 LOG_LEVEL=verbose \
+        ip netns exec "$NS_A" wireguard-go "$WG_NAME_A" \
+        >"$TMP/wireguard-go-a.log" 2>&1 &
     SERVER_PIDS="$SERVER_PIDS $!"
-    in_b wireguard-go "$WG_NAME_B" >"$TMP/wireguard-go-b.log" 2>&1 &
+    WG_PROCESS_FOREGROUND=1 LOG_LEVEL=verbose \
+        ip netns exec "$NS_B" wireguard-go "$WG_NAME_B" \
+        >"$TMP/wireguard-go-b.log" 2>&1 &
     SERVER_PIDS="$SERVER_PIDS $!"
     for _ in $(seq 30); do
         if wggo_names_ready "$WG_NAME_A" && wggo_names_ready "$WG_NAME_B"; then
@@ -286,9 +296,18 @@ file = "keys-y.toml"
 id = "$ID_X"
 kem = "$KEM_X"
 EOF
-    in_a "$MLAN" run --config "$TMP/x.toml" >"$TMP/daemon-x.log" 2>&1 &
+    # The daemons launch through `ip netns exec` directly, not through
+    # the namespace helpers: a backgrounded function call keeps the
+    # subshell between this script and the daemon, a kill then reaches
+    # the subshell only, and the orphaned daemon holds its TAP name and
+    # its port until the machine reaps it — the next pair dies at
+    # TUNSETIFF with the name busy. The direct call makes `$!` the
+    # daemon itself.
+    ip netns exec "$NS_A" "$MLAN" run --config "$TMP/x.toml" \
+        >"$TMP/daemon-x.log" 2>&1 &
     MLAN_PIDS="$!"
-    in_b "$MLAN" run --config "$TMP/y.toml" >"$TMP/daemon-y.log" 2>&1 &
+    ip netns exec "$NS_B" "$MLAN" run --config "$TMP/y.toml" \
+        >"$TMP/daemon-y.log" 2>&1 &
     MLAN_PIDS="$MLAN_PIDS $!"
     started=1
     for _ in $(seq 50); do
