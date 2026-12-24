@@ -8,6 +8,16 @@ versioning.
 
 ### Changed
 
+- The receive path decrypts the datagram where it arrived. The open
+  copied the packet into a session scratch buffer per candidate and
+  the decompressed form owned a copy of the payload, so a delivered
+  packet paid three copies and two allocations beyond the cipher. The
+  cipher verifies the tag before it applies the keystream — a
+  rejected candidate touches nothing — so the candidates now share
+  the datagram's own bytes, the decompressed form borrows the
+  plaintext, and the reconstructed frame is the one copy the receive
+  path makes. The micro benchmark of the open drops by a quarter on
+  a full-MTU packet.
 - The receive window tries the counters nearest the expected one
   first. A reordered packet used to walk the whole forward window
   before the backward one — a duplicate of the highest accepted

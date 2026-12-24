@@ -524,30 +524,20 @@ pub const MARK_GROUP: u8 = 0x01;
 pub const MARK_VNET: u8 = 0x02;
 
 /// A decompressed data packet: the fields the receiver needs to
-/// reconstruct a full frame and its offload metadata.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Decompressed {
-    /// A frame addressed to one MAC: the fields of the unicast form.
-    Unicast {
-        /// The `EtherType`.
-        ethertype: u16,
-        /// The payload after the Ethernet header.
-        payload: Vec<u8>,
-        /// The virtio net header, when the sender carried one.
-        vnet: Option<VnetHeader>,
-    },
-    /// A frame addressed to a group MAC: the destination travels in
-    /// the packet because the receiver cannot reconstruct it.
-    Group {
-        /// The destination MAC: broadcast or multicast.
-        dst: Mac,
-        /// The `EtherType`.
-        ethertype: u16,
-        /// The payload after the Ethernet header.
-        payload: Vec<u8>,
-        /// The virtio net header, when the sender carried one.
-        vnet: Option<VnetHeader>,
-    },
+/// reconstruct a full frame and its offload metadata, borrowed from
+/// the decrypted plaintext the view parses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecompressedView<'a> {
+    /// The destination MAC, when the group form carried it. The
+    /// unicast form reconstructs with the receiver's own, so the
+    /// packet carries none.
+    pub dst: Option<Mac>,
+    /// The `EtherType`.
+    pub ethertype: u16,
+    /// The payload after the Ethernet header.
+    pub payload: &'a [u8],
+    /// The virtio net header, when the sender carried one.
+    pub vnet: Option<VnetHeader>,
 }
 
 /// Split a compressed packet back into the fields the receiver
@@ -555,8 +545,10 @@ pub enum Decompressed {
 /// form nor a marker-prefixed one, or when a marked form is
 /// truncated.
 ///
-/// The input is plaintext, so the caller decrypts first.
-pub fn parse_decompressed(data: &[u8]) -> Option<Decompressed> {
+/// The input is plaintext, so the caller decrypts first. The view
+/// borrows the plaintext, so the receiver copies once, into the
+/// reconstructed frame.
+pub fn parse_decompressed(data: &[u8]) -> Option<DecompressedView<'_>> {
     if data.is_empty() {
         return None;
     }
@@ -564,9 +556,11 @@ pub fn parse_decompressed(data: &[u8]) -> Option<Decompressed> {
     let marker = data[0];
     if marker >= ethertype_bound {
         // The unicast form without a marker: an `EtherType` first.
-        return split_uncompressed(data).map(|(ethertype, payload)| Decompressed::Unicast {
+        let (ethertype, payload) = split_uncompressed(data)?;
+        return Some(DecompressedView {
+            dst: None,
             ethertype,
-            payload: payload.to_vec(),
+            payload,
             vnet: None,
         });
     }
@@ -600,21 +594,13 @@ pub fn parse_decompressed(data: &[u8]) -> Option<Decompressed> {
     }
     let ethertype = u16::from_be_bytes([data[offset], data[offset + 1]]);
     offset += 2;
-    let payload = data[offset..].to_vec();
-    if group {
-        Some(Decompressed::Group {
-            dst,
-            ethertype,
-            payload,
-            vnet,
-        })
-    } else {
-        Some(Decompressed::Unicast {
-            ethertype,
-            payload,
-            vnet,
-        })
-    }
+    let payload = &data[offset..];
+    Some(DecompressedView {
+        dst: group.then_some(dst),
+        ethertype,
+        payload,
+        vnet,
+    })
 }
 
 /// Split a compressed unicast packet back into `EtherType` and
@@ -673,50 +659,34 @@ mod tests {
         let dst: Mac = [0x01, 0x00, 0x5e, 0x00, 0x00, 0xfb];
         let compressed = compress_group(dst, ETHERTYPE_IPV6, b"multicast payload", None);
         let decompressed = parse_decompressed(&compressed).expect("the group form parses");
-        assert_eq!(
-            decompressed,
-            Decompressed::Group {
-                dst,
-                ethertype: ETHERTYPE_IPV6,
-                payload: b"multicast payload".to_vec(),
-                vnet: None,
-            }
-        );
+        assert_eq!(decompressed.dst, Some(dst));
+        assert_eq!(decompressed.ethertype, ETHERTYPE_IPV6);
+        assert_eq!(decompressed.payload, b"multicast payload");
+        assert_eq!(decompressed.vnet, None);
     }
 
     #[test]
     fn a_unicast_form_round_trips() {
         let compressed = compress(ETHERTYPE_IPV4, b"unicast payload");
-        assert_eq!(
-            parse_decompressed(&compressed),
-            Some(Decompressed::Unicast {
-                ethertype: ETHERTYPE_IPV4,
-                payload: b"unicast payload".to_vec(),
-                vnet: None,
-            })
-        );
+        let decompressed = parse_decompressed(&compressed).expect("the unicast form parses");
+        assert_eq!(decompressed.dst, None);
+        assert_eq!(decompressed.ethertype, ETHERTYPE_IPV4);
+        assert_eq!(decompressed.payload, b"unicast payload");
+        assert_eq!(decompressed.vnet, None);
     }
 
     #[test]
     fn an_empty_payload_parses() {
-        assert_eq!(
-            parse_decompressed(&compress(ETHERTYPE_ARP, b"")),
-            Some(Decompressed::Unicast {
-                ethertype: ETHERTYPE_ARP,
-                payload: Vec::new(),
-                vnet: None,
-            })
-        );
+        let compressed = compress(ETHERTYPE_ARP, b"");
+        let decompressed = parse_decompressed(&compressed).expect("an empty payload parses");
+        assert_eq!(decompressed.ethertype, ETHERTYPE_ARP);
+        assert_eq!(decompressed.payload, b"");
         let dst: Mac = [0xff; 6];
-        assert_eq!(
-            parse_decompressed(&compress_group(dst, ETHERTYPE_ARP, b"", None)),
-            Some(Decompressed::Group {
-                dst,
-                ethertype: ETHERTYPE_ARP,
-                payload: Vec::new(),
-                vnet: None,
-            })
-        );
+        let compressed = compress_group(dst, ETHERTYPE_ARP, b"", None);
+        let decompressed = parse_decompressed(&compressed).expect("an empty group payload parses");
+        assert_eq!(decompressed.dst, Some(dst));
+        assert_eq!(decompressed.ethertype, ETHERTYPE_ARP);
+        assert_eq!(decompressed.payload, b"");
     }
 
     #[test]

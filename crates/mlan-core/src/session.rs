@@ -7,7 +7,7 @@
 use std::time::Instant;
 
 use crate::crypto::{self, SessionKeys, TrafficKey};
-use crate::frame::{self, Decompressed};
+use crate::frame::{self, DecompressedView};
 use crate::Mac;
 
 /// How many counters past the expected one the receiver accepts, to
@@ -124,14 +124,25 @@ impl Session {
         packet
     }
 
-    /// Decrypt one data packet into its decompressed form. Returns
-    /// `None` when every candidate in the window fails the tag.
+    /// Decrypt one data packet and hand its decompressed form to
+    /// `deliver`. Returns `None` when every candidate in the window
+    /// fails the tag, and the value `deliver` returned when one
+    /// accepts.
     ///
-    /// The packet is copied once into the window's scratch buffer,
-    /// and the candidate counters decrypt it in place: a candidate
-    /// whose tag rejects leaves the buffer untouched for the next.
-    pub fn open_packet(&mut self, packet: &[u8]) -> Option<Decompressed> {
-        self.recv.try_open(self.role.recv_key(&self.keys), packet)
+    /// The decryption runs in place over the packet's own bytes: the
+    /// cipher leaves them untouched while a candidate's tag rejects
+    /// and applies the keystream once a candidate accepts, so the
+    /// candidates share one copy of the packet and no other copy
+    /// exists. The view the decrypt returns borrows the plaintext, so
+    /// it lives inside `deliver`: the caller copies what it keeps,
+    /// once, into the frame it reconstructs.
+    pub fn open_packet<T>(
+        &mut self,
+        packet: &mut [u8],
+        deliver: impl FnMut(frame::DecompressedView<'_>) -> T,
+    ) -> Option<T> {
+        self.recv
+            .try_open(self.role.recv_key(&self.keys), packet, deliver)
     }
 
     /// The highest counter this session has decrypted, for tests and
@@ -166,19 +177,25 @@ impl std::fmt::Debug for Session {
 #[derive(Debug, Default)]
 struct RecvWindow {
     highest: Option<u64>,
-    scratch: Vec<u8>,
 }
 
 impl RecvWindow {
-    fn try_open(&mut self, key: &TrafficKey, packet: &[u8]) -> Option<Decompressed> {
+    /// Decrypt the packet with the first candidate whose tag accepts
+    /// it, in place, and hand the plaintext to `deliver`. A rejected
+    /// candidate leaves the packet untouched for the next, so the
+    /// candidates share the packet's one copy.
+    fn try_open<T>(
+        &mut self,
+        key: &TrafficKey,
+        packet: &mut [u8],
+        mut deliver: impl FnMut(DecompressedView<'_>) -> T,
+    ) -> Option<T> {
         for counter in self.candidates() {
-            self.scratch.clear();
-            self.scratch.extend_from_slice(packet);
-            if let Some(opened) = crypto::open_data(key, counter, &mut self.scratch) {
+            if let Some(opened) = crypto::open_data(key, counter, packet) {
                 if self.highest.is_none_or(|highest| counter > highest) {
                     self.highest = Some(counter);
                 }
-                return Some(opened);
+                return Some(deliver(opened));
             }
         }
         None
@@ -260,20 +277,44 @@ mod tests {
         crypto::seal_group_data(key, counter, dst, 0x0800, &[1, 2, 3, 4], None)
     }
 
+    /// Feed one sealed packet to a window the way the engine hands a
+    /// received datagram over: in place, over the packet's own bytes.
+    /// The view the window hands over borrows the packet, so the
+    /// tests inspect it through the closure the same way the engine
+    /// does.
+    fn open_sealed(
+        window: &mut RecvWindow,
+        key: &TrafficKey,
+        packet: &mut Vec<u8>,
+        mut inspect: impl FnMut(DecompressedView<'_>),
+    ) {
+        let slice = packet.as_mut_slice();
+        window
+            .try_open(key, slice, |view| {
+                inspect(view);
+            })
+            .expect("the packet opens");
+    }
+
+    /// The same handover without an inspection: whether the packet
+    /// opened.
+    fn open_sealed_bool(window: &mut RecvWindow, key: &TrafficKey, packet: &mut Vec<u8>) -> bool {
+        let slice = packet.as_mut_slice();
+        window.try_open(key, slice, |_| ()).is_some()
+    }
+
     #[test]
     fn in_order_packets_take_the_first_candidate() {
         let key = key();
         let mut window = RecvWindow::default();
         for counter in 0..8 {
-            let opened = window.try_open(&key, &sealed(&key, counter)).unwrap();
-            assert_eq!(
-                opened,
-                Decompressed::Unicast {
-                    ethertype: 0x0800,
-                    payload: vec![1, 2, 3, 4],
-                    vnet: None
-                }
-            );
+            let mut packet = sealed(&key, counter);
+            open_sealed(&mut window, &key, &mut packet, |opened| {
+                assert_eq!(opened.dst, None);
+                assert_eq!(opened.ethertype, 0x0800);
+                assert_eq!(opened.payload, &[1, 2, 3, 4]);
+                assert_eq!(opened.vnet, None);
+            });
         }
         assert_eq!(window.highest, Some(7));
     }
@@ -298,16 +339,15 @@ mod tests {
             [0u8; crate::sizes::TOKEN],
             Instant::now(),
         );
-        let packet = session.seal_frame(0x0800, &[7; 100], Some(vnet));
-        let opened = session.open_packet(&packet).expect("the packet opens");
-        assert_eq!(
-            opened,
-            Decompressed::Unicast {
-                ethertype: 0x0800,
-                payload: vec![7; 100],
-                vnet: Some(vnet)
-            }
-        );
+        let mut packet = session.seal_frame(0x0800, &[7; 100], Some(vnet));
+        session
+            .open_packet(&mut packet, |opened| {
+                assert_eq!(opened.dst, None);
+                assert_eq!(opened.ethertype, 0x0800);
+                assert_eq!(opened.payload, &[7; 100]);
+                assert_eq!(opened.vnet, Some(vnet));
+            })
+            .expect("the packet opens");
     }
 
     #[test]
@@ -315,27 +355,24 @@ mod tests {
         let key = key();
         let dst: Mac = [0x01, 0x00, 0x5e, 0x00, 0x00, 0xfb];
         let mut window = RecvWindow::default();
-        let opened = window
-            .try_open(&key, &sealed_group(&key, 0, dst))
-            .expect("the group packet opens");
-        assert_eq!(
-            opened,
-            Decompressed::Group {
-                dst,
-                ethertype: 0x0800,
-                payload: vec![1, 2, 3, 4],
-                vnet: None
-            }
-        );
+        let mut packet = sealed_group(&key, 0, dst);
+        open_sealed(&mut window, &key, &mut packet, |opened| {
+            assert_eq!(opened.dst, Some(dst));
+            assert_eq!(opened.ethertype, 0x0800);
+            assert_eq!(opened.payload, &[1, 2, 3, 4]);
+            assert_eq!(opened.vnet, None);
+        });
     }
 
     #[test]
     fn loss_is_covered_by_the_forward_window() {
         let key = key();
         let mut window = RecvWindow::default();
-        window.try_open(&key, &sealed(&key, 0)).unwrap();
+        let mut first = sealed(&key, 0);
+        open_sealed(&mut window, &key, &mut first, |_| ());
         // Counters 1 through 9 are lost; 10 arrives.
-        window.try_open(&key, &sealed(&key, 10)).unwrap();
+        let mut tenth = sealed(&key, 10);
+        open_sealed(&mut window, &key, &mut tenth, |_| ());
         assert_eq!(window.highest, Some(10));
     }
 
@@ -343,9 +380,11 @@ mod tests {
     fn beyond_the_forward_window_is_dropped() {
         let key = key();
         let mut window = RecvWindow::default();
-        window.try_open(&key, &sealed(&key, 0)).unwrap();
+        let mut first = sealed(&key, 0);
+        open_sealed(&mut window, &key, &mut first, |_| ());
         let far = RECV_WINDOW_FORWARD + 1;
-        assert!(window.try_open(&key, &sealed(&key, far)).is_none());
+        let mut beyond = sealed(&key, far);
+        assert!(!open_sealed_bool(&mut window, &key, &mut beyond));
         assert_eq!(window.highest, Some(0));
     }
 
@@ -353,8 +392,10 @@ mod tests {
     fn duplicates_are_accepted_below_the_highest() {
         let key = key();
         let mut window = RecvWindow::default();
-        window.try_open(&key, &sealed(&key, 5)).unwrap();
-        assert!(window.try_open(&key, &sealed(&key, 5)).is_some());
+        let mut first = sealed(&key, 5);
+        open_sealed(&mut window, &key, &mut first, |_| ());
+        let mut duplicate = sealed(&key, 5);
+        assert!(open_sealed_bool(&mut window, &key, &mut duplicate));
         assert_eq!(window.highest, Some(5));
     }
 
@@ -362,8 +403,10 @@ mod tests {
     fn duplicates_do_not_lower_the_highest() {
         let key = key();
         let mut window = RecvWindow::default();
-        window.try_open(&key, &sealed(&key, 5)).unwrap();
-        window.try_open(&key, &sealed(&key, 4)).unwrap();
+        let mut first = sealed(&key, 5);
+        open_sealed(&mut window, &key, &mut first, |_| ());
+        let mut earlier = sealed(&key, 4);
+        open_sealed(&mut window, &key, &mut earlier, |_| ());
         assert_eq!(window.highest, Some(5));
     }
 
@@ -371,9 +414,11 @@ mod tests {
     fn a_packet_below_the_backward_window_is_dropped() {
         let key = key();
         let mut window = RecvWindow::default();
-        window.try_open(&key, &sealed(&key, 50)).unwrap();
+        let mut first = sealed(&key, 50);
+        open_sealed(&mut window, &key, &mut first, |_| ());
         let old = 50 - RECV_WINDOW_BACKWARD;
-        assert!(window.try_open(&key, &sealed(&key, old)).is_none());
+        let mut below = sealed(&key, old);
+        assert!(!open_sealed_bool(&mut window, &key, &mut below));
     }
 
     #[test]
@@ -381,7 +426,8 @@ mod tests {
         let one = key();
         let two = TrafficKey::new(&[0x00u8; 32]);
         let mut window = RecvWindow::default();
-        assert!(window.try_open(&one, &sealed(&two, 0)).is_none());
+        let mut foreign = sealed(&two, 0);
+        assert!(!open_sealed_bool(&mut window, &one, &mut foreign));
         assert_eq!(window.highest, None);
     }
 
@@ -389,7 +435,8 @@ mod tests {
     fn a_first_packet_needs_no_prior_highest() {
         let key = key();
         let mut window = RecvWindow::default();
-        assert!(window.try_open(&key, &sealed(&key, 0)).is_some());
+        let mut first = sealed(&key, 0);
+        assert!(open_sealed_bool(&mut window, &key, &mut first));
         assert_eq!(window.highest, Some(0));
     }
 
@@ -400,10 +447,7 @@ mod tests {
         // the expected one, then one forward and one backward,
         // alternating. The backward window, the smaller, ends first
         // and the forward walk continues alone.
-        let window = RecvWindow {
-            highest: Some(100),
-            scratch: Vec::new(),
-        };
+        let window = RecvWindow { highest: Some(100) };
         let candidates: Vec<u64> = window.candidates().collect();
         assert_eq!(candidates[0], 101, "the expected counter first");
         assert_eq!(candidates[1], 102);

@@ -258,8 +258,8 @@ pub async fn drive(
     while let Some(event) = events_rx.recv().await {
         let now = Instant::now();
         match event {
-            Event::Udp(datagrams) => {
-                for (from, bytes) in &datagrams {
+            Event::Udp(mut datagrams) => {
+                for (from, bytes) in &mut datagrams {
                     engine.on_udp_packet(now, *from, bytes);
                 }
             }

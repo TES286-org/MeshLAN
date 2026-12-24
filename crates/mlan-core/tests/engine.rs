@@ -149,8 +149,8 @@ impl Pair {
     fn drain_a(&mut self) {
         for action in self.a.take_actions() {
             match action {
-                Action::SendPacket { bytes, .. } => {
-                    self.b.on_udp_packet(self.now, self.from_a, &bytes);
+                Action::SendPacket { mut bytes, .. } => {
+                    self.b.on_udp_packet(self.now, self.from_a, &mut bytes);
                 }
                 Action::WriteFrame { frame, .. } => self.frames_to_a.push(frame),
                 Action::InstallNeighbor { ip, mac } => self.neighbors_a.push((ip, mac)),
@@ -164,8 +164,8 @@ impl Pair {
     fn drain_b(&mut self) {
         for action in self.b.take_actions() {
             match action {
-                Action::SendPacket { bytes, .. } => {
-                    self.a.on_udp_packet(self.now, self.from_b, &bytes);
+                Action::SendPacket { mut bytes, .. } => {
+                    self.a.on_udp_packet(self.now, self.from_b, &mut bytes);
                 }
                 Action::WriteFrame { frame, .. } => self.frames_to_b.push(frame),
                 Action::InstallNeighbor { ip, mac } => self.neighbors_b.push((ip, mac)),
@@ -261,8 +261,8 @@ fn lazy_establishment_and_frame_exchange() {
     let packets = pair.outbound_a();
     assert_eq!(packets.len(), 1);
     assert_eq!(packets[0].0, ADDR_B);
-    let (_, packet) = packets.into_iter().next().unwrap();
-    pair.b.on_udp_packet(pair.now, ADDR_A, &packet);
+    let (_, mut packet) = packets.into_iter().next().unwrap();
+    pair.b.on_udp_packet(pair.now, ADDR_A, &mut packet);
     pair.drain_b();
 
     assert_eq!(pair.frames_to_b.len(), 1);
@@ -290,19 +290,19 @@ fn tampered_and_foreign_packets_are_dropped() {
 
     pair.tap_a(&data_frame(MAC_B, MAC_A, b"hello"));
     let packets = pair.outbound_a();
-    let (_, packet) = packets.into_iter().next().unwrap();
+    let (_, mut packet) = packets.into_iter().next().unwrap();
 
     // Flip one payload byte: the tag rejects it, nothing is written.
     let mut corrupted = packet.clone();
     let last = corrupted.len() - 1;
     corrupted[last] ^= 0x01;
-    pair.b.on_udp_packet(pair.now, ADDR_A, &corrupted);
+    pair.b.on_udp_packet(pair.now, ADDR_A, &mut corrupted);
     pair.drain_b();
     assert!(pair.b.take_actions().is_empty());
     assert_eq!(pair.frames_to_b.len(), 0, "no frame crossed yet");
 
     // The intact packet still delivers.
-    pair.b.on_udp_packet(pair.now, ADDR_A, &packet);
+    pair.b.on_udp_packet(pair.now, ADDR_A, &mut packet);
     pair.drain_b();
     assert_eq!(pair.frames_to_b.len(), 1);
 }
@@ -320,10 +320,14 @@ fn reordered_packets_arrive_and_replays_deliver_again() {
         packets.push(pair.outbound_a().remove(0).1);
     }
 
-    // Deliver them in the order 1, 0, 2.
-    pair.b.on_udp_packet(pair.now, ADDR_A, &packets[1]);
-    pair.b.on_udp_packet(pair.now, ADDR_A, &packets[0]);
-    pair.b.on_udp_packet(pair.now, ADDR_A, &packets[2]);
+    // Deliver them in the order 1, 0, 2. The in-place decrypt
+    // consumes the buffer it accepts: keep a pristine copy of the
+    // ciphertext for the replay below, the way the wire delivers a
+    // duplicate.
+    let mut replay = packets[0].clone();
+    pair.b.on_udp_packet(pair.now, ADDR_A, &mut packets[1]);
+    pair.b.on_udp_packet(pair.now, ADDR_A, &mut packets[0]);
+    pair.b.on_udp_packet(pair.now, ADDR_A, &mut packets[2]);
     pair.drain_b();
 
     let payloads: Vec<&[u8]> = pair
@@ -341,7 +345,7 @@ fn reordered_packets_arrive_and_replays_deliver_again() {
     );
 
     // A replayed packet is delivered again by design.
-    pair.b.on_udp_packet(pair.now, ADDR_A, &packets[0]);
+    pair.b.on_udp_packet(pair.now, ADDR_A, &mut replay);
     pair.drain_b();
     assert_eq!(pair.frames_to_b.len(), 4);
 }
@@ -364,9 +368,9 @@ fn a_gap_beyond_the_window_drops_the_packet() {
             last = Some(packet);
         }
     }
-    pair.b.on_udp_packet(pair.now, ADDR_A, &first.unwrap());
+    pair.b.on_udp_packet(pair.now, ADDR_A, &mut first.unwrap());
     pair.drain_b();
-    pair.b.on_udp_packet(pair.now, ADDR_A, &last.unwrap());
+    pair.b.on_udp_packet(pair.now, ADDR_A, &mut last.unwrap());
     pair.drain_b();
     // The last packet is 69 counters ahead: beyond the forward window.
     assert_eq!(pair.frames_to_b.len(), 1);
@@ -395,9 +399,9 @@ fn roaming_updates_the_endpoint_only_via_a_handshake() {
             initiation = Some(bytes);
         }
     }
-    let initiation = initiation.expect("B re-handshakes after its timer");
+    let mut initiation = initiation.expect("B re-handshakes after its timer");
     // Deliver as if it arrived from B's new address.
-    pair.a.on_udp_packet(pair.now, new_b, &initiation);
+    pair.a.on_udp_packet(pair.now, new_b, &mut initiation);
     let mut responses = Vec::new();
     for action in pair.a.take_actions() {
         if let Action::SendPacket { to, bytes } = action {
@@ -407,8 +411,8 @@ fn roaming_updates_the_endpoint_only_via_a_handshake() {
     }
     // Deliver the response to B as if from its new address; B matches
     // it by token.
-    for bytes in responses {
-        pair.b.on_udp_packet(pair.now, new_b, &bytes);
+    for mut bytes in responses {
+        pair.b.on_udp_packet(pair.now, new_b, &mut bytes);
     }
     assert!(pair.a.session_established(&pair.b.identity()));
     assert_eq!(pair.a.endpoint_of(&pair.b.identity()), Some(new_b));
@@ -432,8 +436,8 @@ fn sessions_run_over_an_ipv6_underlay() {
         packets[0].0, ADDR_B_V6,
         "the packet targets the v6 endpoint"
     );
-    let (_, packet) = packets.into_iter().next().unwrap();
-    pair.b.on_udp_packet(pair.now, ADDR_A_V6, &packet);
+    let (_, mut packet) = packets.into_iter().next().unwrap();
+    pair.b.on_udp_packet(pair.now, ADDR_A_V6, &mut packet);
     pair.drain_b();
     assert_eq!(pair.frames_to_b.len(), 1);
     let view = frame::parse(&pair.frames_to_b[0]).unwrap();
@@ -461,9 +465,9 @@ fn roaming_across_families_moves_the_endpoint() {
             initiation = Some(bytes);
         }
     }
-    let initiation = initiation.expect("B re-handshakes after its timer");
+    let mut initiation = initiation.expect("B re-handshakes after its timer");
     // Deliver as if it arrived from B's new IPv6 address.
-    pair.a.on_udp_packet(pair.now, new_b, &initiation);
+    pair.a.on_udp_packet(pair.now, new_b, &mut initiation);
     let mut responses = Vec::new();
     for action in pair.a.take_actions() {
         if let Action::SendPacket { to, bytes } = action {
@@ -471,8 +475,8 @@ fn roaming_across_families_moves_the_endpoint() {
             responses.push(bytes);
         }
     }
-    for bytes in responses {
-        pair.b.on_udp_packet(pair.now, new_b, &bytes);
+    for mut bytes in responses {
+        pair.b.on_udp_packet(pair.now, new_b, &mut bytes);
     }
     assert!(pair.a.session_established(&pair.b.identity()));
     assert_eq!(pair.a.endpoint_of(&pair.b.identity()), Some(new_b));
@@ -492,25 +496,25 @@ fn a_replayed_initiation_is_suppressed() {
     // Capture an initiation by starting a rekey.
     pair.now += Duration::from_secs(31);
     pair.a.on_tick(pair.now);
-    let initiation = pair
+    let mut initiation = pair
         .outbound_a()
         .into_iter()
         .find_map(|(_, bytes)| (bytes[0] == 0x01).then_some(bytes))
         .expect("rekey initiation");
 
     // Deliver it, and let the handshake finish.
-    pair.b.on_udp_packet(pair.now, ADDR_A, &initiation);
+    pair.b.on_udp_packet(pair.now, ADDR_A, &mut initiation);
     let mut responses = 0;
     for action in pair.b.take_actions() {
-        if let Action::SendPacket { bytes, .. } = action {
+        if let Action::SendPacket { mut bytes, .. } = action {
             responses += 1;
-            pair.a.on_udp_packet(pair.now, ADDR_B, &bytes);
+            pair.a.on_udp_packet(pair.now, ADDR_B, &mut bytes);
         }
     }
     assert_eq!(responses, 1);
 
     // Replay the same initiation: the token cache drops it.
-    pair.b.on_udp_packet(pair.now, ADDR_A, &initiation);
+    pair.b.on_udp_packet(pair.now, ADDR_A, &mut initiation);
     assert!(pair.b.take_actions().is_empty());
 }
 
@@ -525,13 +529,13 @@ fn crossed_initiations_converge_on_the_lower_token() {
     pair.a.on_tick(pair.now);
     pair.b.on_tick(pair.now);
 
-    let init_a = pair
+    let mut init_a = pair
         .outbound_a()
         .into_iter()
         .map(|(_, bytes)| bytes)
         .next()
         .expect("A initiates");
-    let init_b = pair
+    let mut init_b = pair
         .b
         .take_actions()
         .into_iter()
@@ -542,8 +546,8 @@ fn crossed_initiations_converge_on_the_lower_token() {
         .expect("B initiates");
 
     // Cross them.
-    pair.b.on_udp_packet(pair.now, ADDR_A, &init_a);
-    pair.a.on_udp_packet(pair.now, ADDR_B, &init_b);
+    pair.b.on_udp_packet(pair.now, ADDR_A, &mut init_a);
+    pair.a.on_udp_packet(pair.now, ADDR_B, &mut init_b);
 
     // Deliver whatever responses and follow-ups were produced.
     for _ in 0..4 {
@@ -564,8 +568,8 @@ fn crossed_initiations_converge_on_the_lower_token() {
     pair.tap_a(&data_frame(MAC_B, MAC_A, b"crossed"));
     let packets = pair.outbound_a();
     assert_eq!(packets.len(), 1);
-    let (_, packet) = packets.into_iter().next().unwrap();
-    pair.b.on_udp_packet(pair.now, ADDR_A, &packet);
+    let (_, mut packet) = packets.into_iter().next().unwrap();
+    pair.b.on_udp_packet(pair.now, ADDR_A, &mut packet);
     pair.drain_b();
     assert_eq!(pair.frames_to_b.len(), 1);
 }
@@ -583,17 +587,17 @@ fn a_data_packet_with_a_control_first_byte_still_arrives() {
     for i in 0..2000 {
         let message = format!("collide {i}");
         pair.tap_a(&data_frame(MAC_B, MAC_A, message.as_bytes()));
-        let packet = pair.outbound_a().remove(0).1;
+        let mut packet = pair.outbound_a().remove(0).1;
         if packet[0] == 0x01 || packet[0] == 0x02 {
             colliding = Some(packet);
             break;
         }
-        pair.b.on_udp_packet(pair.now, ADDR_A, &packet);
+        pair.b.on_udp_packet(pair.now, ADDR_A, &mut packet);
         pair.drain_b();
         sent += 1;
     }
-    let packet = colliding.expect("a colliding first byte within two thousand packets");
-    pair.b.on_udp_packet(pair.now, ADDR_A, &packet);
+    let mut packet = colliding.expect("a colliding first byte within two thousand packets");
+    pair.b.on_udp_packet(pair.now, ADDR_A, &mut packet);
     pair.drain_b();
     assert_eq!(pair.frames_to_b.len(), sent + 1, "every packet arrives");
 }
@@ -687,8 +691,8 @@ fn broadcast_frames_without_resolution_travel_the_group_form() {
     pair.tap_a(&data_frame([0xff; 6], MAC_A, b"multicast-ish"));
     let packets = pair.outbound_a();
     assert_eq!(packets.len(), 1, "one group packet per session");
-    let (_, packet) = packets.into_iter().next().unwrap();
-    pair.b.on_udp_packet(pair.now, ADDR_A, &packet);
+    let (_, mut packet) = packets.into_iter().next().unwrap();
+    pair.b.on_udp_packet(pair.now, ADDR_A, &mut packet);
     pair.drain_b();
     // The destination MAC survived the crossing, and the source is
     // the MAC the peer declared.
@@ -756,18 +760,18 @@ fn a_group_frame_floods_every_session_and_reflections_die() {
     a.on_tap_frame(now, &data_frame(MAC_B, MAC_A, b"hello"), VNET_ZERO);
     for _ in 0..16 {
         for action in a.take_actions() {
-            if let Action::SendPacket { to, bytes } = action {
+            if let Action::SendPacket { to, mut bytes } = action {
                 match to {
-                    ADDR_B => b.on_udp_packet(now, ADDR_A, &bytes),
-                    ADDR_C => c.on_udp_packet(now, ADDR_A, &bytes),
+                    ADDR_B => b.on_udp_packet(now, ADDR_A, &mut bytes),
+                    ADDR_C => c.on_udp_packet(now, ADDR_A, &mut bytes),
                     other => panic!("unexpected destination {other}"),
                 }
             }
         }
         for (engine, from) in [(&mut b, ADDR_B), (&mut c, ADDR_C)] {
             for action in engine.take_actions() {
-                if let Action::SendPacket { bytes, .. } = action {
-                    a.on_udp_packet(now, from, &bytes);
+                if let Action::SendPacket { mut bytes, .. } = action {
+                    a.on_udp_packet(now, from, &mut bytes);
                 }
             }
         }
@@ -808,8 +812,8 @@ fn offload_metadata_round_trips() {
     pair.tap_a_vnet(&data_frame(MAC_B, MAC_A, b"partial checksum"), vnet);
     let packets = pair.outbound_a();
     assert_eq!(packets.len(), 1);
-    let (_, packet) = packets.into_iter().next().unwrap();
-    pair.b.on_udp_packet(pair.now, ADDR_A, &packet);
+    let (_, mut packet) = packets.into_iter().next().unwrap();
+    pair.b.on_udp_packet(pair.now, ADDR_A, &mut packet);
     pair.drain_b();
     assert_eq!(pair.frames_to_b.len(), 1);
     let written = frame::parse(&pair.frames_to_b[0]).unwrap();
@@ -838,12 +842,13 @@ fn a_gso_super_frame_splits_without_the_giant_path() {
     pair.tap_a_vnet(&super_frame, vnet);
 
     let packets = pair.outbound_a();
-    assert!(packets.len() > 1, "the super-frame splits");
-    for (_, packet) in &packets {
-        pair.b.on_udp_packet(pair.now, ADDR_A, packet);
+    let sub_packet_count = packets.len();
+    assert!(sub_packet_count > 1, "the super-frame splits");
+    for (_, mut packet) in packets {
+        pair.b.on_udp_packet(pair.now, ADDR_A, &mut packet);
     }
     pair.drain_b();
-    assert_eq!(pair.frames_to_b.len(), packets.len());
+    assert_eq!(pair.frames_to_b.len(), sub_packet_count);
 
     // Every sub-frame is a plain frame with the header prefix the
     // kernel GSO segmentation replicates, an IP length of its own,
@@ -959,15 +964,15 @@ fn a_giant_frame_travels_whole_on_the_giant_path() {
     let mut frames_to_b = Vec::new();
     for _ in 0..16 {
         for action in a.take_actions() {
-            if let Action::SendPacket { to, bytes } = action {
+            if let Action::SendPacket { to, mut bytes } = action {
                 assert_eq!(to, ADDR_B);
-                b.on_udp_packet(now, ADDR_A, &bytes);
+                b.on_udp_packet(now, ADDR_A, &mut bytes);
             }
         }
         for action in b.take_actions() {
-            if let Action::SendPacket { to, bytes } = action {
+            if let Action::SendPacket { to, mut bytes } = action {
                 assert_eq!(to, ADDR_A);
-                a.on_udp_packet(now, ADDR_B, &bytes);
+                a.on_udp_packet(now, ADDR_B, &mut bytes);
             } else if let Action::WriteFrame { frame, .. } = action {
                 frames_to_b.push(frame);
             }
@@ -986,8 +991,8 @@ fn a_giant_frame_travels_whole_on_the_giant_path() {
         })
         .collect::<Vec<_>>();
     assert_eq!(packets.len(), 1, "the jumbo frame travels whole");
-    for packet in &packets {
-        b.on_udp_packet(now, ADDR_A, packet);
+    for mut packet in packets {
+        b.on_udp_packet(now, ADDR_A, &mut packet);
     }
     let frames = b
         .take_actions()
@@ -1036,21 +1041,21 @@ fn a_changed_mac_is_redeclared_and_traffic_recovers() {
 
     // The engine redeclares by initiating; the peer updates its
     // neighbour facts, and frames reconstruct with the new MAC.
-    let initiation = pair
+    let mut initiation = pair
         .outbound_a()
         .into_iter()
         .map(|(_, bytes)| bytes)
         .next()
         .expect("a redeclaration initiation");
-    pair.b.on_udp_packet(pair.now, ADDR_A, &initiation);
+    pair.b.on_udp_packet(pair.now, ADDR_A, &mut initiation);
     let mut responses = Vec::new();
     for action in pair.b.take_actions() {
         if let Action::SendPacket { bytes, .. } = action {
             responses.push(bytes);
         }
     }
-    for bytes in responses {
-        pair.a.on_udp_packet(pair.now, ADDR_B, &bytes);
+    for mut bytes in responses {
+        pair.a.on_udp_packet(pair.now, ADDR_B, &mut bytes);
     }
     assert_eq!(
         pair.b.neighbor_of(&pair.a.identity()),
@@ -1062,8 +1067,8 @@ fn a_changed_mac_is_redeclared_and_traffic_recovers() {
     pair.tap_a(&frame::build(MAC_B, new_mac, ETHERTYPE_IPV4, b"new mac"));
     let packets = pair.outbound_a();
     assert_eq!(packets.len(), 1);
-    let (_, packet) = packets.into_iter().next().unwrap();
-    pair.b.on_udp_packet(pair.now, ADDR_A, &packet);
+    let (_, mut packet) = packets.into_iter().next().unwrap();
+    pair.b.on_udp_packet(pair.now, ADDR_A, &mut packet);
     pair.drain_b();
     assert_eq!(pair.frames_to_b.len(), 1);
     let view = frame::parse(&pair.frames_to_b[0]).unwrap();
@@ -1085,18 +1090,18 @@ fn an_initiation_with_a_wrong_address_tag_is_dropped_silently() {
     pair.tap_a(&data_frame(MAC_B, MAC_A, b"hello"));
     let packets = pair.outbound_a();
     assert_eq!(packets.len(), 1);
-    let intact = packets.into_iter().next().unwrap().1;
+    let mut intact = packets.into_iter().next().unwrap().1;
 
     // One flipped body byte leaves the address tag stale, and the
     // responder drops the message before any cryptographic work.
     let mut tampered = intact.clone();
     tampered[5] ^= 1;
-    pair.b.on_udp_packet(pair.now, ADDR_A, &tampered);
+    pair.b.on_udp_packet(pair.now, ADDR_A, &mut tampered);
     assert!(pair.b.take_actions().is_empty());
     assert!(!pair.b.session_established(&pair.a.identity()));
 
     // The intact message still completes the handshake.
-    pair.b.on_udp_packet(pair.now, ADDR_A, &intact);
+    pair.b.on_udp_packet(pair.now, ADDR_A, &mut intact);
     pair.drain_b();
     pair.drain_a();
     assert!(pair.b.session_established(&pair.a.identity()));
@@ -1110,8 +1115,8 @@ fn flood_allowance(pair: &mut Pair, sample: &[u8], count: u8) {
         let mut bogus = mlan_core::wire::Initiation::decode(sample).expect("the sample decodes");
         bogus.token = [index; 32];
         bogus.signature[0] ^= 1;
-        let bytes = bogus.encode(&pair.b.identity(), None);
-        pair.b.on_udp_packet(pair.now, ADDR_A, &bytes);
+        let mut bytes = bogus.encode(&pair.b.identity(), None);
+        pair.b.on_udp_packet(pair.now, ADDR_A, &mut bytes);
     }
 }
 
@@ -1122,8 +1127,8 @@ fn a_flood_demands_return_routability_and_the_cookie_completes_it() {
     // One real initiation, recorded for the flood to mutate.
     pair.tap_a(&data_frame(MAC_B, MAC_A, b"hello"));
     let packets = pair.outbound_a();
-    let sample = packets.into_iter().next().unwrap().1;
-    pair.b.on_udp_packet(pair.now, ADDR_A, &sample);
+    let mut sample = packets.into_iter().next().unwrap().1;
+    pair.b.on_udp_packet(pair.now, ADDR_A, &mut sample);
     pair.drain_b();
     pair.drain_a();
     assert!(pair.b.session_established(&pair.a.identity()));
@@ -1157,13 +1162,13 @@ fn a_flood_demands_return_routability_and_the_cookie_completes_it() {
     // flooded source receives a cookie reply rather than a response.
     let new_mac: Mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x0f];
     pair.a.on_mac_change(pair.now, new_mac);
-    let initiation = pair
+    let mut initiation = pair
         .outbound_a()
         .into_iter()
         .map(|(_, bytes)| bytes)
         .next()
         .expect("a redeclaration initiation");
-    pair.b.on_udp_packet(pair.now, ADDR_A, &initiation);
+    pair.b.on_udp_packet(pair.now, ADDR_A, &mut initiation);
     let answers = pair
         .b
         .take_actions()
@@ -1184,9 +1189,9 @@ fn a_flood_demands_return_routability_and_the_cookie_completes_it() {
     // The initiator opens the cookie, fills the cookie tag, and resends
     // the same signed message; the responder verifies the tag, bypasses
     // the allowance, and answers the handshake.
-    let reply = answers.into_iter().next().unwrap();
-    pair.a.on_udp_packet(pair.now, ADDR_B, &reply);
-    let resent = pair
+    let mut reply = answers.into_iter().next().unwrap();
+    pair.a.on_udp_packet(pair.now, ADDR_B, &mut reply);
+    let mut resent = pair
         .outbound_a()
         .into_iter()
         .map(|(_, bytes)| bytes)
@@ -1194,7 +1199,7 @@ fn a_flood_demands_return_routability_and_the_cookie_completes_it() {
         .expect("the initiation resent with its cookie tag");
     let decoded = mlan_core::wire::Initiation::decode(&resent).expect("the resend decodes");
     assert_ne!(decoded.mac2, [0u8; mlan_core::sizes::HANDSHAKE_MAC]);
-    pair.b.on_udp_packet(pair.now, ADDR_A, &resent);
+    pair.b.on_udp_packet(pair.now, ADDR_A, &mut resent);
     pair.drain_b();
     pair.drain_a();
     assert!(pair.a.session_established(&pair.b.identity()));
@@ -1208,7 +1213,7 @@ fn a_flood_demands_return_routability_and_the_cookie_completes_it() {
     // fresh initiation carries a valid cookie tag and needs no round.
     let fresh_mac: Mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x1f];
     pair.a.on_mac_change(pair.now, fresh_mac);
-    let again = pair
+    let mut again = pair
         .outbound_a()
         .into_iter()
         .map(|(_, bytes)| bytes)
@@ -1216,7 +1221,7 @@ fn a_flood_demands_return_routability_and_the_cookie_completes_it() {
         .expect("another redeclaration initiation");
     let decoded = mlan_core::wire::Initiation::decode(&again).expect("the initiation decodes");
     assert_ne!(decoded.mac2, [0u8; mlan_core::sizes::HANDSHAKE_MAC]);
-    pair.b.on_udp_packet(pair.now, ADDR_A, &again);
+    pair.b.on_udp_packet(pair.now, ADDR_A, &mut again);
     pair.drain_b();
     pair.drain_a();
     assert_eq!(
@@ -1237,7 +1242,8 @@ fn a_cookie_reply_that_matches_no_pending_handshake_is_dropped() {
         nonce: [0x33u8; 12],
         sealed: [0x11u8; 32],
     };
-    pair.a.on_udp_packet(pair.now, ADDR_B, &reply.encode());
+    let mut reply = reply.encode();
+    pair.a.on_udp_packet(pair.now, ADDR_B, &mut reply);
     assert!(pair.a.take_actions().is_empty());
 }
 
@@ -1262,7 +1268,8 @@ fn a_forged_cookie_reply_fails_its_tag() {
         nonce: [0x33u8; 12],
         sealed: [0x11u8; 32],
     };
-    pair.a.on_udp_packet(pair.now, ADDR_B, &forged.encode());
+    let mut forged = forged.encode();
+    pair.a.on_udp_packet(pair.now, ADDR_B, &mut forged);
     assert!(pair.a.take_actions().is_empty());
 }
 
@@ -1350,9 +1357,9 @@ fn drain_pair(
     for _ in 0..4 {
         for action in a.take_actions() {
             match action {
-                Action::SendPacket { to, bytes } => {
+                Action::SendPacket { to, mut bytes } => {
                     assert_eq!(to, ADDR_B);
-                    b.on_udp_packet(now, ADDR_A, &bytes);
+                    b.on_udp_packet(now, ADDR_A, &mut bytes);
                 }
                 Action::InstallNeighbor { ip, mac } => installed.push((ip, mac)),
                 Action::RemoveNeighbor { ip } => removed.push(ip),
@@ -1360,8 +1367,8 @@ fn drain_pair(
             }
         }
         for action in b.take_actions() {
-            if let Action::SendPacket { bytes, .. } = action {
-                a.on_udp_packet(now, ADDR_B, &bytes);
+            if let Action::SendPacket { mut bytes, .. } = action {
+                a.on_udp_packet(now, ADDR_B, &mut bytes);
             }
         }
     }
@@ -1374,23 +1381,23 @@ fn failed_data_attempts_engage_a_penalty_on_their_endpoint() {
 
     // A real frame crosses to advance the counters.
     pair.tap_a(&data_frame(MAC_B, MAC_A, b"hello"));
-    let (_, packet) = pair.outbound_a().into_iter().next().expect("a data packet");
-    pair.b.on_udp_packet(pair.now, ADDR_A, &packet);
+    let (_, mut packet) = pair.outbound_a().into_iter().next().expect("a data packet");
+    pair.b.on_udp_packet(pair.now, ADDR_A, &mut packet);
     pair.drain_b();
     assert_eq!(pair.frames_to_b.len(), 1);
 
     // Spoofed-source garbage from the session's endpoint: no candidate
     // counter opens it and no control message parses from it.
-    let garbage = [0x04u8; 64];
+    let mut garbage = [0x04u8; 64];
     for _ in 0..64 {
-        pair.b.on_udp_packet(pair.now, ADDR_A, &garbage);
+        pair.b.on_udp_packet(pair.now, ADDR_A, &mut garbage);
     }
 
     // The endpoint sits out its penalty window: even the session's real
     // traffic drops without an attempt.
     pair.tap_a(&data_frame(MAC_B, MAC_A, b"real"));
-    let (_, packet) = pair.outbound_a().into_iter().next().expect("a data packet");
-    pair.b.on_udp_packet(pair.now, ADDR_A, &packet);
+    let (_, mut packet) = pair.outbound_a().into_iter().next().expect("a data packet");
+    pair.b.on_udp_packet(pair.now, ADDR_A, &mut packet);
     assert_eq!(
         pair.frames_to_b.len(),
         1,
@@ -1400,8 +1407,8 @@ fn failed_data_attempts_engage_a_penalty_on_their_endpoint() {
     // The window passes and the traffic flows again.
     pair.now += Duration::from_secs(2);
     pair.tap_a(&data_frame(MAC_B, MAC_A, b"after"));
-    let (_, packet) = pair.outbound_a().into_iter().next().expect("a data packet");
-    pair.b.on_udp_packet(pair.now, ADDR_A, &packet);
+    let (_, mut packet) = pair.outbound_a().into_iter().next().expect("a data packet");
+    pair.b.on_udp_packet(pair.now, ADDR_A, &mut packet);
     pair.drain_b();
     assert_eq!(pair.frames_to_b.len(), 2);
 }
@@ -1412,9 +1419,9 @@ fn a_fresh_handshake_clears_the_penalty_at_once() {
     establish_session(&mut pair);
 
     // Engage the penalty on the endpoint.
-    let garbage = [0x04u8; 64];
+    let mut garbage = [0x04u8; 64];
     for _ in 0..64 {
-        pair.b.on_udp_packet(pair.now, ADDR_A, &garbage);
+        pair.b.on_udp_packet(pair.now, ADDR_A, &mut garbage);
     }
 
     // A redeclaration handshake lands while the penalty holds: the
@@ -1422,13 +1429,13 @@ fn a_fresh_handshake_clears_the_penalty_at_once() {
     // penalty clears with the fresh counters — no window to wait out.
     let new_mac: Mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x0f];
     pair.a.on_mac_change(pair.now, new_mac);
-    let initiation = pair
+    let mut initiation = pair
         .outbound_a()
         .into_iter()
         .map(|(_, bytes)| bytes)
         .next()
         .expect("a redeclaration initiation");
-    pair.b.on_udp_packet(pair.now, ADDR_A, &initiation);
+    pair.b.on_udp_packet(pair.now, ADDR_A, &mut initiation);
     pair.drain_b();
     pair.drain_a();
     assert_eq!(
@@ -1438,8 +1445,8 @@ fn a_fresh_handshake_clears_the_penalty_at_once() {
 
     // The same instant, the real traffic crosses.
     pair.tap_a(&frame::build(MAC_B, new_mac, ETHERTYPE_IPV4, b"after"));
-    let (_, packet) = pair.outbound_a().into_iter().next().expect("a data packet");
-    pair.b.on_udp_packet(pair.now, ADDR_A, &packet);
+    let (_, mut packet) = pair.outbound_a().into_iter().next().expect("a data packet");
+    pair.b.on_udp_packet(pair.now, ADDR_A, &mut packet);
     pair.drain_b();
     assert_eq!(
         pair.frames_to_b.len(),

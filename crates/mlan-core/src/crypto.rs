@@ -25,7 +25,7 @@ use rand_core::{OsRng, TryRngCore};
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey as XPublicKey, StaticSecret as XSecret};
 
-use crate::frame::{self, Decompressed};
+use crate::frame::{self, DecompressedView};
 use crate::{sizes, Error, Mac, PeerId, Token};
 
 /// Labels used in the HKDF expansion and the confirmation MAC.
@@ -410,12 +410,22 @@ fn seal(key: &TrafficKey, counter: u64, mut buffer: Vec<u8>) -> Vec<u8> {
     buffer
 }
 
-/// Decrypt one data packet in place: the message part of `buffer`
-/// holds the plaintext when the tag of the candidate counter accepts
-/// it, and stays untouched when it does not, so the caller can try
-/// the next candidate over the same buffer. Returns the decompressed
-/// packet, or `None` when the tag rejects it.
-pub(crate) fn open_data(key: &TrafficKey, counter: u64, buffer: &mut [u8]) -> Option<Decompressed> {
+/// Decrypt one data packet in place over the candidate counter: the
+/// message part of `buffer` holds the plaintext when the tag of the
+/// candidate accepts it, and the whole buffer stays untouched when
+/// the tag rejects it, so the caller can try the next candidate over
+/// the same bytes. Returns the decompressed packet as a view that
+/// borrows the plaintext, or `None` when the tag rejects it.
+///
+/// The cipher verifies the tag over the ciphertext before it applies
+/// the keystream — the aes-gcm construction computes the tag first
+/// and decrypts only on a match — so a rejected candidate costs one
+/// authentication pass and no keystream over the message.
+pub(crate) fn open_data<'b>(
+    key: &TrafficKey,
+    counter: u64,
+    buffer: &'b mut [u8],
+) -> Option<DecompressedView<'b>> {
     if buffer.len() < 2 + sizes::AES_TAG {
         return None;
     }

@@ -88,9 +88,13 @@ decide where tuning pays:
   per second of payload — while the daemon-path benchmark delivers
   single-digit gigabits on the same host. The GHASH of the open
   dominates it: the key schedule no longer runs per packet, the seal
-  appends its tag without a copy, and the open decrypts one copy of
-  the packet in place across the candidate counters, so what remains
-  of the layer is the cipher itself.
+  appends its tag without a copy, and the open decrypts the datagram
+  in place over the candidate counters — a rejected candidate costs
+  one authentication pass and no keystream, because the cipher
+  verifies the tag before it applies one — so what remains of the
+  layer is the cipher itself. A reordered packet costs the passes of
+  the candidates before its own, which is why the candidate walk
+  tries the counters nearest the expected one first.
 - **The IO layer takes the rest.** The daemon path spends its
   per-packet time on the syscalls of the underlay and the interface,
   the channel hops between the tasks, and the allocations of the
@@ -98,10 +102,14 @@ decide where tuning pays:
   event carries a whole receive burst or a whole queue of interface
   frames, one send group carries the datagrams of one engine turn,
   and the writer takes a frame without a timer when it has room. The
-  underlay sockets carry deep buffers, and a send group the output
-  queue refuses retries before it drops, because a gap wider than
-  the counter window silences the session's receive side until the
-  next rekey.
+  copies are the next cost: the receive path decrypts the datagram
+  where it arrived and the decompressed form borrows the plaintext,
+  so the frame the receiver writes is the one copy the path makes;
+  the transmit path still copies once, into the sealed packet that
+  leaves. The underlay sockets carry deep buffers, and a send group
+  the output queue refuses retries before it drops, because a gap
+  wider than the counter window silences the session's receive side
+  until the next rekey.
 
 The platform device sets the floor the daemon path cannot reach: the
 TAP device of Linux costs one read and one write per frame, and the
