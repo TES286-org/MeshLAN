@@ -783,6 +783,12 @@ fn parse_bpf_frames(buffer: &[u8]) -> Vec<Vec<u8>> {
             usize::try_from(datalen).expect("the data length fits a usize"),
             usize::from(hdrlen),
         );
+        // A header that names less than the fixed fields cannot hold
+        // a record; the walk refuses it rather than spin in place.
+        if hdrlen < 18 {
+            trace!(hdrlen, "drop: a BPF header shorter than its own fields");
+            break;
+        }
         let start = offset + hdrlen;
         if start + caplen > buffer.len() {
             // The record ends past the read: the rest is not a frame.
@@ -909,9 +915,11 @@ mod tests {
         assert_ne!(unit_of("mlan0"), unit_of("mlan00"));
     }
 
-    /// The capture record the kernel writes: a 20-byte header, the
-    /// frame, and padding to the next four-byte boundary; one read
-    /// walks the whole store.
+    /// The capture record the kernel writes: the timestamp, the
+    /// capture length, the data length, the header's own length, the
+    /// two bytes that round the header to the boundary, the frame, and
+    /// padding to the next four-byte boundary; one read walks the
+    /// whole store.
     fn bpf_read(frames: &[&[u8]]) -> Vec<u8> {
         let mut buffer = Vec::new();
         for frame in frames {
@@ -919,6 +927,7 @@ mod tests {
             buffer.extend_from_slice(&u32::try_from(frame.len()).unwrap().to_ne_bytes());
             buffer.extend_from_slice(&u32::try_from(frame.len()).unwrap().to_ne_bytes());
             buffer.extend_from_slice(&20u16.to_ne_bytes());
+            buffer.extend_from_slice(&[0, 0]);
             buffer.extend_from_slice(frame);
             while buffer.len() % 4 != 0 {
                 buffer.push(0);
@@ -947,13 +956,14 @@ mod tests {
     #[test]
     fn a_truncated_frame_is_skipped_not_parsed() {
         // The capture length falls short of the data length: the
-        // frame is corrupt, and the walk still reaches the next one.
+        // frame is corrupt, the walk skips it, and an intact record
+        // still parses.
         let whole: Vec<u8> = vec![0x33; 30];
         let mut buffer = bpf_read(&[&whole]);
         let short = bpf_read(&[&whole]);
         // Rewrite the first record's capture length to 10.
         buffer[8..12].copy_from_slice(&10u32.to_ne_bytes());
-        assert_eq!(parse_bpf_frames(&buffer), vec![whole]);
+        assert_eq!(parse_bpf_frames(&buffer).len(), 0);
         assert_eq!(parse_bpf_frames(&short).len(), 1);
     }
 
