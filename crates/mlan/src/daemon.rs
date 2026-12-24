@@ -16,7 +16,7 @@ use mlan_core::{Mac, NodeConfig};
 
 use crate::config::Network;
 use crate::platform::{self, InterfaceIo, NeighborCommand};
-use crate::transport::{ReceiveBatch, SocketSet};
+use crate::transport::{DatagramPool, ReceiveBatch, SocketSet};
 
 /// The events the engine loop consumes.
 ///
@@ -181,12 +181,16 @@ pub async fn drive(
 
     // Underlay receive task, one per bound socket. Each task keeps
     // one receive batch, so a burst of datagrams costs one batched
-    // call and one event to the engine loop.
+    // call and one event to the engine loop; the slots a burst hands
+    // over come back through the pool once the engine has processed
+    // the event.
+    let slot_pool = DatagramPool::new();
     for socket in sockets.sockets() {
         let socket = std::sync::Arc::clone(socket);
         let udp_events = events_tx.clone();
+        let pool = slot_pool.clone();
         tokio::spawn(async move {
-            let mut batch = ReceiveBatch::new();
+            let mut batch = ReceiveBatch::new(pool);
             loop {
                 match socket.receive_burst(&mut batch).await {
                     Ok(items) => {
@@ -261,6 +265,11 @@ pub async fn drive(
             Event::Udp(mut datagrams) => {
                 for (from, bytes) in &mut datagrams {
                     engine.on_udp_packet(now, *from, bytes);
+                }
+                // The datagrams are consumed: their buffers go back
+                // to the pool the next burst fills from.
+                for (_, bytes) in datagrams {
+                    slot_pool.return_buffer(bytes);
                 }
             }
             Event::Tap(frames) => {

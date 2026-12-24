@@ -8,6 +8,16 @@ versioning.
 
 ### Changed
 
+- The Linux receive path hands the datagrams over in the slots they
+  arrived in. The batched receive copied every datagram out of its
+  fixed buffer — one allocation and one copy per datagram — because
+  the buffer had to serve the next burst. The slots now come from a
+  pool: the slot a datagram landed in crosses to the engine loop as
+  the datagram's own storage, and the loop returns it once the event
+  is processed. The pool caps how many slots exist and a receive
+  task at the cap waits for a return, which keeps a queue backlog
+  from holding unbounded memory. The other platforms keep their
+  per-datagram copy.
 - The receive path decrypts the datagram where it arrived. The open
   copied the packet into a session scratch buffer per candidate and
   the decompressed form owned a copy of the payload, so a delivered
