@@ -464,7 +464,7 @@ fn apply_mac(adapter: &TapAdapter, device: &mut TapDevice, wanted: Mac) -> anyho
     *device = TapDevice::closed();
     let class =
         RegKey::open(ADAPTER_KEY)?.ok_or_else(|| anyhow!("the network class key is missing"))?;
-    let Some(instance) = RegKey::open_subkey(&class, &adapter.class_subkey)? else {
+    let Some(instance) = RegKey::open_writable_subkey(&class, &adapter.class_subkey)? else {
         bail!("the adapter's class subkey disappeared");
     };
     let value: Vec<u16> = wanted
@@ -836,17 +836,44 @@ struct RegKey {
     handle: HKEY,
 }
 
+/// The read access the enumeration needs. The class keys of the
+/// network stack are world-readable, so a process without
+/// administrator rights walks them clean; only the write path of the
+/// MAC keyword needs more.
+const KEY_READ: u32 = KEY_QUERY_VALUE;
+
 impl RegKey {
-    /// Open one registry key under the local machine: `None` when the
-    /// key does not exist.
+    /// Open one registry key under the local machine for reading:
+    /// `None` when the key does not exist.
     fn open(path: &str) -> anyhow::Result<Option<RegKey>> {
+        RegKey::open_with_access(path, KEY_READ)
+    }
+
+    /// Open one subkey of an open key for reading: `None` when the
+    /// subkey does not exist.
+    fn open_subkey(parent: &RegKey, subkey: &str) -> anyhow::Result<Option<RegKey>> {
+        RegKey::open_subkey_with_access(parent, subkey, KEY_READ)
+    }
+
+    /// Open one subkey of an open key for the MAC keyword's write:
+    /// `None` when the subkey does not exist. The access covers both
+    /// the read that finds the subkey and the write that lands the
+    /// keyword, and it needs the administrator rights the change
+    /// needs anyway.
+    fn open_writable_subkey(parent: &RegKey, subkey: &str) -> anyhow::Result<Option<RegKey>> {
+        RegKey::open_subkey_with_access(parent, subkey, KEY_READ | KEY_SET_VALUE)
+    }
+
+    /// Open one registry key with the given access: `None` when the
+    /// key does not exist.
+    fn open_with_access(path: &str, access: u32) -> anyhow::Result<Option<RegKey>> {
         let mut handle = std::ptr::null_mut();
         let status = unsafe {
             RegOpenKeyExW(
                 HKEY_LOCAL_MACHINE,
                 wide(path).as_ptr(),
                 0,
-                KEY_ACCESS,
+                access,
                 std::ptr::from_mut(&mut handle),
             )
         };
@@ -859,16 +886,20 @@ impl RegKey {
         Ok(Some(RegKey { handle }))
     }
 
-    /// Open one subkey of an open key: `None` when the subkey does not
-    /// exist.
-    fn open_subkey(parent: &RegKey, subkey: &str) -> anyhow::Result<Option<RegKey>> {
+    /// Open one subkey of an open key with the given access: `None`
+    /// when the subkey does not exist.
+    fn open_subkey_with_access(
+        parent: &RegKey,
+        subkey: &str,
+        access: u32,
+    ) -> anyhow::Result<Option<RegKey>> {
         let mut handle = std::ptr::null_mut();
         let status = unsafe {
             RegOpenKeyExW(
                 parent.handle,
                 wide(subkey).as_ptr(),
                 0,
-                KEY_ACCESS,
+                access,
                 std::ptr::from_mut(&mut handle),
             )
         };
@@ -975,10 +1006,6 @@ impl Drop for RegKey {
     }
 }
 
-/// The access the layer's registry work needs: read the enumeration
-/// and the values, write the MAC keyword.
-const KEY_ACCESS: u32 = KEY_QUERY_VALUE | KEY_SET_VALUE;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1004,12 +1031,15 @@ mod tests {
         );
     }
 
-    /// A machine without the driver enumerates no adapter and reports
-    /// no error: the registry holds the class key with no matching
-    /// component id, and the walk reads it clean.
+    /// A machine without the driver reports no error and no adapter
+    /// under the configuration's name: the class keys of the network
+    /// stack are world-readable, so the walk reads clean without
+    /// administrator rights, and no component id of the machine's
+    /// adapters names the driver.
     #[test]
     fn a_machine_without_the_driver_finds_no_adapter() {
-        assert!(tap_instance_guids().is_ok());
+        let found = find_adapter("mlan0").expect("the registry walk stays clean");
+        assert!(found.is_none());
     }
 
     /// The netmask of a prefix length, packed: 24 bits hold
