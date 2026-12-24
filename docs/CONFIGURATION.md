@@ -108,11 +108,24 @@ endpoint = "198.51.100.7:4700"
 
 ### `[interface]`
 
-- `name` — the TAP device name. The daemon creates it on start and it
-  disappears when the daemon stops.
+- `name` — the interface name. Linux creates the TAP device with it;
+  the daemon creates it on start and it disappears when the daemon
+  stops. Windows names the adapter's connection: the daemon finds
+  the TAP adapter by it, creates one under it when the driver is
+  installed, and passes it to the Wintun fallback otherwise. macOS
+  hashes the name into the unit of the feth pair the kernel numbers
+  on its own — the daemon logs the interface it received — so an
+  unchanged configuration owns the same pair across restarts.
 - `mac` — the overlay MAC address in colon-separated hex. Empty means
-  the kernel picks one; a value is useful when a peer pins neighbour
-  entries or when the name implies the role.
+  the kernel picks one on Linux, the Wintun fallback derives one
+  from the interface name and the first declared address — stable
+  for an unchanged configuration, locally administered, and declared
+  in the handshakes — and the Windows TAP driver generates one from
+  the adapter's GUID. A value is useful when a peer pins neighbour
+  entries or when the name implies the role. The Windows TAP driver
+  applies a configured value through its registry keyword and one
+  adapter restart, and it accepts a locally administered unicast
+  address only.
 - `mtu` — the overlay interface MTU. `0` computes it from the
   underlay MTU and the families in use, as `docs/PROTOCOL.md`
   describes. A value above the computed one enables the giant mode:
@@ -129,10 +142,14 @@ endpoint = "198.51.100.7:4700"
   computes checksums in software and every frame travels in the
   unmarked form. The setting must match across a network, because a
   node without the virtio mode cannot write a frame that carries
-  offload metadata.
+  offload metadata. A Linux-only setting: the devices of macOS and
+  Windows carry no offloads, and the daemon refuses the setting on
+  them.
 - `addresses` — the overlay addresses, with prefix length, that the
   daemon assigns to the interface and declares to peers in every
-  handshake.
+  handshake. The initiation carries them all, so the daemon refuses
+  more than ten: an address list beyond that exceeds a 1500-byte
+  underlay datagram.
 
 ### `[underlay]`
 
@@ -180,3 +197,24 @@ endpoint = "198.51.100.7:4700"
 
 Every peer in the list must be reachable at least one way: either this
 node knows its `endpoint`, or the peer knows this node's.
+
+## The Windows devices
+
+The Windows layer prefers the TAP adapter of the `tap-windows6`
+driver — the `tap0901` NDIS device of the `OpenVPN` project, a real
+Ethernet adapter — and it needs no extra library: the daemon finds the
+adapter by the connection name the configuration asks for, creates
+one through the setup API when the driver is installed and no adapter
+carries the name, and applies a configured MAC through the driver's
+registry keyword and one adapter restart. The driver arrives with the
+`OpenVPN` installer or the standalone tap-windows6 installer of its
+releases; a machine without it falls back to the layer below.
+
+Without the driver, the layer falls back to the Wintun adapter — the
+layer-3 tunnel device of the `WireGuard` project — through the
+`wintun.dll` library. The daemon loads it from the `MLAN_WINTUN_DLL`
+path, from a `wintun.dll` beside its own executable, or from the
+process's library search path; a daemon that finds none refuses to
+start with an error that names the search. The fallback assigns IPv4
+addresses to the adapter; a declared IPv6 address is skipped with a
+warning.

@@ -16,12 +16,16 @@ pub const MSG_INITIATION: u8 = 0x01;
 /// Message discriminator: handshake response.
 pub const MSG_RESPONSE: u8 = 0x02;
 
+/// Message discriminator: cookie reply.
+pub const MSG_COOKIE_REPLY: u8 = 0x03;
+
 /// The protocol version of this implementation.
 ///
 /// Version 2 added the marker-prefixed data forms: the group form
-/// and the offload form. A handshake of one version refuses the
-/// other, so no session mixes them.
-pub const PROTOCOL_VERSION: u16 = 2;
+/// and the offload form. Version 3 added the two authentication tags
+/// of an initiation and the cookie reply that answers one. A handshake
+/// of one version refuses the other, so no session mixes them.
+pub const PROTOCOL_VERSION: u16 = 3;
 
 /// The address list of one side of a handshake.
 ///
@@ -74,6 +78,13 @@ pub struct Initiation {
     pub addresses: AddressList,
     /// The signature over the initiation transcript.
     pub signature: [u8; sizes::ED_SIG],
+    /// The address tag: HMAC of the message keyed by the responder's
+    /// identity; see `crypto::initiation_mac1`.
+    pub mac1: [u8; sizes::HANDSHAKE_MAC],
+    /// The cookie tag: HMAC of the message keyed by a cookie the
+    /// responder handed this initiator; zero while it holds none.
+    /// See `crypto::initiation_mac2`.
+    pub mac2: [u8; sizes::HANDSHAKE_MAC],
 }
 
 impl Initiation {
@@ -93,6 +104,8 @@ impl Initiation {
             mac,
             addresses,
             signature: [0u8; sizes::ED_SIG],
+            mac1: [0u8; sizes::HANDSHAKE_MAC],
+            mac2: [0u8; sizes::HANDSHAKE_MAC],
         }
     }
 
@@ -123,9 +136,19 @@ impl Initiation {
         self.signature = secrets.sign(&transcript).to_bytes();
     }
 
-    /// Encode the message for the wire.
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(sizes::MLKEM_CT + 64 + self.addresses.0.len() * 17);
+    /// Encode the message for the wire, with the authentication tags
+    /// computed over it.
+    ///
+    /// `responder` is the peer the initiation addresses; it keys the
+    /// address tag. `cookie` is the return-routability cookie the
+    /// responder handed this node, when it holds one; it keys the
+    /// cookie tag. The signature covers neither tag, so a retry after
+    /// a cookie reply resends the same signed bytes with the cookie
+    /// tag filled in.
+    pub fn encode(&self, responder: &PeerId, cookie: Option<&[u8; sizes::COOKIE]>) -> Vec<u8> {
+        let mut out = Vec::with_capacity(
+            sizes::MLKEM_CT + 96 + self.addresses.0.len() * 17 + 2 * sizes::HANDSHAKE_MAC,
+        );
         out.push(MSG_INITIATION);
         out.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
         out.extend_from_slice(&self.token);
@@ -135,6 +158,14 @@ impl Initiation {
         encode_mac(&mut out, self.mac);
         self.addresses.encode(&mut out);
         out.extend_from_slice(&self.signature);
+        out.extend_from_slice(&[0u8; 2 * sizes::HANDSHAKE_MAC]);
+        let tail = out.len() - 2 * sizes::HANDSHAKE_MAC;
+        let mac1 = crypto::initiation_mac1(responder, &out);
+        out[tail..tail + sizes::HANDSHAKE_MAC].copy_from_slice(&mac1);
+        if let Some(cookie) = cookie {
+            let mac2 = crypto::initiation_mac2(cookie, &out);
+            out[tail + sizes::HANDSHAKE_MAC..].copy_from_slice(&mac2);
+        }
         out
     }
 
@@ -153,6 +184,8 @@ impl Initiation {
         let mac = cursor.opt_mac("MAC")?;
         let addresses = cursor.addresses("address list")?;
         let signature = cursor.signature("signature")?;
+        let mac1 = cursor.handshake_mac("address tag")?;
+        let mac2 = cursor.handshake_mac("cookie tag")?;
         cursor.expect_end()?;
         Ok(Initiation {
             token,
@@ -162,6 +195,8 @@ impl Initiation {
             mac,
             addresses,
             signature,
+            mac1,
+            mac2,
         })
     }
 }
@@ -246,6 +281,57 @@ impl Response {
             addresses,
             signature,
             confirmation,
+        })
+    }
+}
+
+/// A cookie reply: the answer that asks an initiator to prove its
+/// source address receives the responder's traffic.
+///
+/// The reply is not signed. It is sealed under the key the address
+/// tag of the initiation it answers names, which the sender of that
+/// initiation knows and a party that never saw it does not; see
+/// `crypto::seal_cookie_reply`. The token echoes the initiation's,
+/// so the initiator matches the reply to the attempt in flight.
+#[derive(Debug, Clone)]
+pub struct CookieReply {
+    /// The token of the initiation this reply answers.
+    pub token: Token,
+    /// The nonce that seals the cookie.
+    pub nonce: [u8; sizes::COOKIE_NONCE],
+    /// The sealed cookie: 16 bytes of ciphertext plus the 16-byte tag.
+    pub sealed: [u8; sizes::COOKIE + sizes::AES_TAG],
+}
+
+impl CookieReply {
+    /// Encode the message for the wire.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out =
+            Vec::with_capacity(3 + sizes::TOKEN + sizes::COOKIE_NONCE + self.sealed.len());
+        out.push(MSG_COOKIE_REPLY);
+        out.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
+        out.extend_from_slice(&self.token);
+        out.extend_from_slice(&self.nonce);
+        out.extend_from_slice(&self.sealed);
+        out
+    }
+
+    /// Decode a cookie reply from the wire.
+    pub fn decode(bytes: &[u8]) -> Result<CookieReply, Error> {
+        let mut cursor = Cursor::new(bytes);
+        cursor.expect_u8(MSG_COOKIE_REPLY, "message discriminator")?;
+        let version = cursor.u16("version")?;
+        if version != PROTOCOL_VERSION {
+            return Err(Error::malformed("protocol version"));
+        }
+        let token = cursor.token("token")?;
+        let nonce = cursor.cookie_nonce("nonce")?;
+        let sealed = cursor.sealed_cookie("sealed cookie")?;
+        cursor.expect_end()?;
+        Ok(CookieReply {
+            token,
+            nonce,
+            sealed,
         })
     }
 }
@@ -363,6 +449,30 @@ impl<'a> Cursor<'a> {
         }
     }
 
+    fn handshake_mac(&mut self, what: &'static str) -> Result<[u8; sizes::HANDSHAKE_MAC], Error> {
+        let slice = self.take(sizes::HANDSHAKE_MAC, what)?;
+        let mut out = [0u8; sizes::HANDSHAKE_MAC];
+        out.copy_from_slice(slice);
+        Ok(out)
+    }
+
+    fn cookie_nonce(&mut self, what: &'static str) -> Result<[u8; sizes::COOKIE_NONCE], Error> {
+        let slice = self.take(sizes::COOKIE_NONCE, what)?;
+        let mut out = [0u8; sizes::COOKIE_NONCE];
+        out.copy_from_slice(slice);
+        Ok(out)
+    }
+
+    fn sealed_cookie(
+        &mut self,
+        what: &'static str,
+    ) -> Result<[u8; sizes::COOKIE + sizes::AES_TAG], Error> {
+        let slice = self.take(sizes::COOKIE + sizes::AES_TAG, what)?;
+        let mut out = [0u8; sizes::COOKIE + sizes::AES_TAG];
+        out.copy_from_slice(slice);
+        Ok(out)
+    }
+
     fn addresses(&mut self, what: &'static str) -> Result<AddressList, Error> {
         let count = self.take(1, what)?[0] as usize;
         let mut addresses = Vec::with_capacity(count);
@@ -417,13 +527,19 @@ mod tests {
                 IpAddr::from([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
             ]),
             signature: [1u8; sizes::ED_SIG],
+            mac1: [0u8; sizes::HANDSHAKE_MAC],
+            mac2: [0u8; sizes::HANDSHAKE_MAC],
         }
+    }
+
+    fn sample_responder() -> PeerId {
+        [8u8; sizes::ED_PUB]
     }
 
     #[test]
     fn initiation_round_trips() {
         let initiation = sample_initiation();
-        let bytes = initiation.encode();
+        let bytes = initiation.encode(&sample_responder(), None);
         let decoded = Initiation::decode(&bytes).unwrap();
         assert_eq!(decoded.token, initiation.token);
         assert_eq!(decoded.initiator, initiation.initiator);
@@ -434,10 +550,93 @@ mod tests {
     }
 
     #[test]
+    fn the_address_tag_covers_the_whole_message() {
+        let responder = sample_responder();
+        let mut bytes = sample_initiation().encode(&responder, None);
+        // Flip one byte inside the message body; the tag the responder
+        // recomputes over the tampered bytes no longer matches the tag
+        // the message still carries.
+        bytes[10] ^= 1;
+        let tampered = Initiation::decode(&bytes).unwrap();
+        assert_ne!(tampered.mac1, crypto::initiation_mac1(&responder, &bytes));
+    }
+
+    #[test]
+    fn the_cookie_tag_follows_the_cookie() {
+        let responder = sample_responder();
+        let cookie = [0x42u8; sizes::COOKIE];
+        let bytes = sample_initiation().encode(&responder, Some(&cookie));
+        let decoded = Initiation::decode(&bytes).unwrap();
+        assert_eq!(
+            decoded.mac2,
+            crypto::initiation_mac2(&cookie, &bytes),
+            "the cookie tag is the HMAC of the message under the cookie"
+        );
+    }
+
+    #[test]
     fn initiation_rejects_trailing_bytes() {
-        let mut bytes = sample_initiation().encode();
+        let mut bytes = sample_initiation().encode(&sample_responder(), None);
         bytes.push(0);
         assert!(Initiation::decode(&bytes).is_err());
+    }
+
+    #[test]
+    fn initiation_rejects_the_previous_version() {
+        let mut bytes = sample_initiation().encode(&sample_responder(), None);
+        let version = 2u16.to_be_bytes();
+        bytes[1..3].copy_from_slice(&version);
+        assert!(Initiation::decode(&bytes).is_err());
+    }
+
+    #[test]
+    fn an_initiation_with_ten_ipv6_addresses_fits_the_datagram() {
+        let mut initiation = sample_initiation();
+        initiation.addresses = AddressList(vec![
+            IpAddr::from([
+                0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+            ]);
+            10
+        ]);
+        let bytes = initiation.encode(&sample_responder(), None);
+        assert_eq!(bytes.len(), 1291 + 17 * 10);
+        // The IPv4 underlay datagram budget of a 1500-byte path.
+        assert!(bytes.len() + 20 + 8 <= 1500);
+        // The eleventh address leaves it: the engine caps the declared
+        // list at ten for exactly this reason.
+        let mut eleven = initiation.addresses;
+        eleven.0.push(IpAddr::from([
+            0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+        ]));
+        initiation.addresses = eleven;
+        let bytes = initiation.encode(&sample_responder(), None);
+        assert!(bytes.len() + 20 + 8 > 1500);
+    }
+
+    #[test]
+    fn cookie_reply_round_trips() {
+        let reply = CookieReply {
+            token: [7u8; sizes::TOKEN],
+            nonce: [9u8; sizes::COOKIE_NONCE],
+            sealed: [3u8; sizes::COOKIE + sizes::AES_TAG],
+        };
+        let bytes = reply.encode();
+        let decoded = CookieReply::decode(&bytes).unwrap();
+        assert_eq!(decoded.token, reply.token);
+        assert_eq!(decoded.nonce, reply.nonce);
+        assert_eq!(decoded.sealed, reply.sealed);
+    }
+
+    #[test]
+    fn cookie_reply_rejects_trailing_bytes() {
+        let reply = CookieReply {
+            token: [7u8; sizes::TOKEN],
+            nonce: [9u8; sizes::COOKIE_NONCE],
+            sealed: [3u8; sizes::COOKIE + sizes::AES_TAG],
+        };
+        let mut bytes = reply.encode();
+        bytes.push(0);
+        assert!(CookieReply::decode(&bytes).is_err());
     }
 
     #[test]

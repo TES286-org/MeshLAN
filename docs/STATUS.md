@@ -30,8 +30,40 @@ plans.
   does not. A jumbo frame without GSO metadata on a path without the
   merge is dropped, never fragmented.
 - Lazy session establishment with rate-limited discovery triggers.
+- The per-datagram peer dispatch from an endpoint map whose entries
+  the roaming paths keep current, with the walk as the fallback.
+- Batched engine events: the datagrams of one receive burst and the
+  frames of one interface drain arrive as one event each, the
+  outgoing datagram group survives across events, and the underlay
+  send retries a group the output queue refuses before it drops it.
+- The traffic key holds the AES-256 key schedule built at handshake
+  time; the seal encrypts in place with the tag in the reserved tail,
+  and the open decrypts one copy of the packet in place across the
+  candidate counters.
+- The Linux TAP reader's buffer covers the largest frame the kernel
+  hands over — a TSO super-frame plus its virtio net header — and
+  the daemon caps the device's GSO size at the largest frame one
+  giant data packet carries, turning TSO off when the kernel refuses
+  the cap.
+- The macOS feth reader: one BPF read drains every frame the store
+  holds — the 128 KiB buffer carries dozens of full-size frames —
+  and one `AF_NDRV` write injects each frame the engine queued in
+  one pass.
+- A correct GSO split for the paths without the merge: every
+  sub-frame stands alone with its own IP length and transport
+  checksum, following RFC 793 and RFC 8200 section 8.1.
 - Periodic re-handshake, crossed-initiation tie-break, duplicate
   initiation suppression.
+- Return routability for initiations: every initiation ends with an
+  address tag the responder checks for one HMAC, a source that
+  presents no cookie spends a per-address allowance and a global
+  budget, and a source past either receives a cookie reply it must
+  answer before the handshake proceeds. See `docs/PROTOCOL.md`.
+- A source penalty after failed data decryptions: thirty-two
+  undecryptable, unparsable packets from one session endpoint skip
+  the data attempt for one second; a fresh handshake clears it.
+- Neighbour entry reconciliation: a peer that withdraws an address in
+  a later handshake takes its kernel neighbour entry with it.
 - One UDP port for the whole overlay; endpoint learning only from
   handshakes.
 - IPv4 and IPv6 underlays, including a dual-stack bind that reaches
@@ -48,18 +80,31 @@ plans.
   and virtual interfaces.
 - A local overlay benchmark against the kernel tunnels, WireGuard, and
   the copy baseline (`scripts/bench.sh`), criterion micro benchmarks
-  of the seal and open paths, and the daily workflow that runs both.
+  of the seal and open paths, a criterion benchmark of the daemon path
+  over loopback UDP sockets and mock interfaces, and the daily
+  workflow that runs the first two.
 
 ## Platform support
 
 | Platform | Runtime support | Notes |
 | --- | --- | --- |
-| Linux | yes | TAP device, netlink setup, neighbour entries |
-| Windows | compiles, refuses to start | interface layer returns `Unsupported` |
-| macOS | compiles, refuses to start | interface layer returns `Unsupported` |
+| Linux | full | TAP device, offloads, netlink setup, neighbour entries |
+| Windows | full with the TAP driver, layer-3 without it | tap-windows6 adapter, both address families; the Wintun fallback |
+| macOS | layer 2, no offloads | feth pair device, BPF and NDRV I/O, both address families |
 
-The pure protocol crate and its tests run on all three platforms; the
-daemon needs the platform layer.
+The pure protocol crate and its tests run on all three platforms.
+Every platform opens a real Ethernet device: Linux its TAP, macOS a
+pair of the kernel's fake Ethernet interfaces, Windows the
+`tap-windows6` adapter — the kernel runs the whole Ethernet stack on
+each, so ARP and NDP requests reach the daemon as frames and the
+engine answers them from the neighbour facts the handshakes
+declared. The Windows driver arrives with the `OpenVPN` installer;
+without it the Windows layer falls back to the Wintun adapter, a
+layer-3 device whose edge synthesizes the Ethernet header with the
+frame's destination resolved from the route's next hop — see
+`docs/ARCHITECTURE.md`. Neither macOS nor the Windows devices carry
+offloads, and the driver accepts a locally administered unicast
+`interface.mac` only; see `docs/CONFIGURATION.md` for both installs.
 
 ## Not carried over the overlay
 

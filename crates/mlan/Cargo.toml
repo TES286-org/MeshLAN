@@ -20,9 +20,35 @@ bytes = "1"
 futures = "0.3"
 socket2 = "0.6.7"
 
+[dev-dependencies]
+criterion = "0.5"
+
+[[bench]]
+name = "daemon_throughput"
+harness = false
+
 [target.'cfg(target_os = "linux")'.dependencies]
 rtnetlink = "0.14"
+netlink-packet-route = "0.19"
 libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+socket2 = "0.6.7"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wintun = "0.5"
+windows-sys = { version = "0.59", features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Registry",
+] }
 
 [lints]
 workspace = true

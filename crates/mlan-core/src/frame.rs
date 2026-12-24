@@ -88,8 +88,9 @@ pub fn compress_group(
     vnet: Option<VnetHeader>,
 ) -> Vec<u8> {
     let vnet = vnet.filter(|header| !header.is_trivial());
-    let mut out =
-        Vec::with_capacity(1 + 6 + 2 + payload.len() + vnet.map_or(0, |_| VNET_HEADER_LEN));
+    let mut out = Vec::with_capacity(
+        1 + 6 + 2 + payload.len() + vnet.map_or(0, |_| VNET_HEADER_LEN) + crate::sizes::AES_TAG,
+    );
     let marker = MARK_GROUP | if vnet.is_some() { MARK_VNET } else { 0 };
     out.push(marker);
     out.extend_from_slice(&dst);
@@ -106,7 +107,8 @@ pub fn compress_group(
 /// unmarked unicast form stays `EtherType` plus payload, so frames
 /// without metadata spend nothing on it.
 pub fn compress_vnet(ethertype: u16, payload: &[u8], vnet: VnetHeader) -> Vec<u8> {
-    let mut out = Vec::with_capacity(1 + VNET_HEADER_LEN + 2 + payload.len());
+    let mut out =
+        Vec::with_capacity(1 + VNET_HEADER_LEN + 2 + payload.len() + crate::sizes::AES_TAG);
     out.push(MARK_VNET);
     out.extend_from_slice(&vnet.serialize());
     out.extend_from_slice(&ethertype.to_be_bytes());
@@ -115,21 +117,45 @@ pub fn compress_vnet(ethertype: u16, payload: &[u8], vnet: VnetHeader) -> Vec<u8
 }
 
 /// Split one GSO super-frame into sub-frames of at most `max_frame`
-/// bytes, each carrying the header prefix that GSO segmentation
-/// replicates and the GSO metadata of its own payload length.
+/// bytes that stand on the wire as complete frames in their own
+/// right.
 ///
-/// The sender calls this when the underlay path carries no merged
-/// datagrams, so a super-frame the kernel hands over in one read
-/// cannot travel as one data packet. Every sub-frame is a frame in
-/// its own right: the receiving kernel writes each as one GSO
-/// segment, and its receive offload merges them back into the
-/// super-frame.
+/// The path budget cannot carry the super-frame whole, so the split
+/// builds what the kernel's own GSO segmentation would: every
+/// sub-frame carries the header prefix GSO replicates — the Ethernet,
+/// IP, and TCP headers — plus a slice of the body, with the IP
+/// length, the IPv4 header checksum, and the TCP checksum rewritten
+/// for the sub-frame's own body. The sub-frame's offload metadata
+/// describes a plain frame with a full checksum, so the receiving
+/// kernel needs no offload to accept it.
+///
+/// Only TCP GSO splits: the cut points of a byte-stream protocol are
+/// free, while a datagram protocol such as UDP L4 GSO needs one
+/// transport header per segment. A header that does not parse — a
+/// prefix that is not Ethernet plus IP plus TCP, or a GSO type other
+/// than TCP — does not split, and the caller drops the frame rather
+/// than fragment it into sub-frames no receiver would accept.
 pub fn split_gso_frame(
     frame: &[u8],
     vnet: &VnetHeader,
     max_frame: usize,
 ) -> Vec<(Vec<u8>, VnetHeader)> {
-    let prefix_len = vnet.hdr_len as usize;
+    let gso_type = vnet.gso_type & !VNET_GSO_ECN;
+    let expected_ethertype = match gso_type {
+        VNET_GSO_TCPV4 => ETHERTYPE_IPV4,
+        VNET_GSO_TCPV6 => ETHERTYPE_IPV6,
+        _ => return Vec::new(),
+    };
+    let Some(headers) = SegmentHeaders::parse(frame, expected_ethertype) else {
+        return Vec::new();
+    };
+    let prefix_len = usize::from(vnet.hdr_len);
+    if prefix_len != headers.l4_offset() + headers.tcp_header_len {
+        // The replicated prefix is not exactly the headers; the
+        // kernel never hands such a combination over, and a frame
+        // with an invented prefix does not split.
+        return Vec::new();
+    }
     if prefix_len == 0 || prefix_len >= frame.len() || prefix_len + 1 > max_frame {
         return Vec::new();
     }
@@ -141,15 +167,171 @@ pub fn split_gso_frame(
     while offset < body.len() {
         let end = (offset + chunk).min(body.len());
         let sub_len = end - offset;
-        let mut sub_vnet = *vnet;
-        sub_vnet.gso_size = u16::try_from(sub_len).unwrap_or(u16::MAX);
         let mut sub_frame = Vec::with_capacity(prefix_len + sub_len);
         sub_frame.extend_from_slice(prefix);
         sub_frame.extend_from_slice(&body[offset..end]);
-        out.push((sub_frame, sub_vnet));
+        headers.rewrite_lengths(&mut sub_frame);
+        headers.write_tcp_checksum(&mut sub_frame);
+        out.push((sub_frame, VnetHeader::ZERO));
         offset = end;
     }
     out
+}
+
+/// The header layout of one GSO super-frame, which the split rewrites
+/// per sub-frame: the Ethernet header, the IP header of one family,
+/// and the TCP header the GSO segmentation replicates.
+struct SegmentHeaders {
+    /// The IP version the frame carries: `4` or `6`.
+    version: u8,
+    /// The byte length of the IP header, from the IPv4 `IHL` or the
+    /// fixed IPv6 size.
+    ip_header_len: usize,
+    /// The byte length of the TCP header, from the data offset.
+    tcp_header_len: usize,
+}
+
+impl SegmentHeaders {
+    /// The frame offset the TCP header starts at.
+    const fn l4_offset(&self) -> usize {
+        ETH_HEADER_LEN + self.ip_header_len
+    }
+
+    /// Parse the header layout of a super-frame of the given
+    /// `ethertype`. Returns `None` for anything but an IPv4 or IPv6
+    /// frame whose TCP header fits in the frame.
+    fn parse(frame: &[u8], ethertype: u16) -> Option<SegmentHeaders> {
+        if ethertype != ETHERTYPE_IPV4 && ethertype != ETHERTYPE_IPV6 {
+            return None;
+        }
+        let view = parse(frame)?;
+        if view.ethertype != ethertype {
+            return None;
+        }
+        let version = match ethertype {
+            ETHERTYPE_IPV4 => 4,
+            _ => 6,
+        };
+        let ip_header_len = match ethertype {
+            ETHERTYPE_IPV4 => {
+                let version_ihl = frame.get(ETH_HEADER_LEN)?;
+                if version_ihl >> 4 != version {
+                    // The version nibble disagrees with the EtherType.
+                    return None;
+                }
+                (usize::from(version_ihl & 0x0f)) * 4
+            }
+            _ => 40,
+        };
+        if ip_header_len < 20 {
+            return None;
+        }
+        let l4_offset = ETH_HEADER_LEN + ip_header_len;
+        let data_offset_byte = frame.get(l4_offset + 12)?;
+        let tcp_header_len = (usize::from(data_offset_byte >> 4)) * 4;
+        if tcp_header_len < 20 || l4_offset + tcp_header_len > frame.len() {
+            return None;
+        }
+        Some(SegmentHeaders {
+            version,
+            ip_header_len,
+            tcp_header_len,
+        })
+    }
+
+    /// The byte offset of the IP total length field.
+    fn length_offset(&self) -> usize {
+        match self.version {
+            4 => ETH_HEADER_LEN + 2,
+            _ => ETH_HEADER_LEN + 4,
+        }
+    }
+
+    /// Rewrite the IP length of one sub-frame: the IPv4 total length
+    /// and its header checksum, or the IPv6 payload length.
+    fn rewrite_lengths(&self, sub_frame: &mut [u8]) {
+        let ip_bytes = sub_frame.len() - ETH_HEADER_LEN;
+        if self.version == 4 {
+            let total = u16::try_from(ip_bytes).expect("a sub-frame fits an IPv4 datagram");
+            sub_frame[self.length_offset()..self.length_offset() + 2]
+                .copy_from_slice(&total.to_be_bytes());
+            // The header checksum covers the header with the
+            // checksum field itself read as zero.
+            let checksum_offset = ETH_HEADER_LEN + 10;
+            sub_frame[checksum_offset..checksum_offset + 2].fill(0);
+            let checksum = !fold_ones_complement(ones_complement_sum(
+                &sub_frame[ETH_HEADER_LEN..ETH_HEADER_LEN + self.ip_header_len],
+            ));
+            sub_frame[checksum_offset..checksum_offset + 2]
+                .copy_from_slice(&checksum.to_be_bytes());
+        } else {
+            let payload = u16::try_from(ip_bytes - 40).expect("a sub-frame fits an IPv6 datagram");
+            sub_frame[self.length_offset()..self.length_offset() + 2]
+                .copy_from_slice(&payload.to_be_bytes());
+        }
+    }
+
+    /// Write the full TCP checksum of one sub-frame over its
+    /// pseudo-header and TCP bytes, replacing whatever partial
+    /// checksum the GSO frame carried.
+    fn write_tcp_checksum(&self, sub_frame: &mut [u8]) {
+        let l4_offset = self.l4_offset();
+        let l4_len = sub_frame.len() - l4_offset;
+        let mut sum = if self.version == 4 {
+            // RFC 793: source address, destination address, zero,
+            // protocol, and the TCP length.
+            let src = &sub_frame[ETH_HEADER_LEN + 12..ETH_HEADER_LEN + 16];
+            let dst = &sub_frame[ETH_HEADER_LEN + 16..ETH_HEADER_LEN + 20];
+            let protocol = sub_frame[ETH_HEADER_LEN + 9];
+            let tcp_len = u16::try_from(l4_len).expect("a sub-frame fits a u16 length");
+            let mut sum = ones_complement_sum(src);
+            sum = sum.wrapping_add(ones_complement_sum(dst));
+            sum = sum.wrapping_add(u32::from(protocol));
+            sum = sum.wrapping_add(u32::from(tcp_len));
+            sum
+        } else {
+            // RFC 8200 section 8.1: both addresses, the upper-layer
+            // packet length, the 24 zero bits, and the next header.
+            let src = &sub_frame[ETH_HEADER_LEN + 8..ETH_HEADER_LEN + 24];
+            let dst = &sub_frame[ETH_HEADER_LEN + 24..ETH_HEADER_LEN + 40];
+            let next_header = sub_frame[ETH_HEADER_LEN + 6];
+            let tcp_len = u32::try_from(l4_len).expect("a sub-frame fits a u32 length");
+            let mut sum = ones_complement_sum(src);
+            sum = sum.wrapping_add(ones_complement_sum(dst));
+            sum = sum.wrapping_add(ones_complement_sum(&tcp_len.to_be_bytes()));
+            sum = sum.wrapping_add(u32::from(next_header));
+            sum
+        };
+        // The TCP bytes with the checksum field itself read as zero.
+        let field = l4_offset + 16;
+        sum = sum.wrapping_add(ones_complement_sum(&sub_frame[l4_offset..field]));
+        sum = sum.wrapping_add(ones_complement_sum(&sub_frame[field + 2..]));
+        let checksum = !fold_ones_complement(sum);
+        sub_frame[field..field + 2].copy_from_slice(&checksum.to_be_bytes());
+    }
+}
+
+/// The one's complement sum of a byte slice, unfolded: the 16-bit
+/// words summed big-endian, an odd trailing byte counted as the high
+/// byte of one word.
+fn ones_complement_sum(bytes: &[u8]) -> u32 {
+    let mut sum: u32 = 0;
+    let (chunks, remainder) = bytes.as_chunks::<2>();
+    for chunk in chunks {
+        sum = sum.wrapping_add(u32::from(u16::from_be_bytes(*chunk)));
+    }
+    if let Some(last) = remainder.first() {
+        sum = sum.wrapping_add(u32::from(*last) << 8);
+    }
+    sum
+}
+
+/// Fold an unfolded one's complement sum into one 16-bit value.
+fn fold_ones_complement(mut sum: u32) -> u16 {
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    u16::try_from(sum).expect("a folded sum fits a u16")
 }
 
 /// The virtio net header: the offload metadata a TAP device in the
@@ -189,6 +371,12 @@ pub const VNET_F_NEEDS_CSUM: u8 = 1;
 
 /// `VIRTIO_NET_HDR_GSO_NONE`.
 pub const VNET_GSO_NONE: u8 = 0;
+
+/// `VIRTIO_NET_HDR_GSO_TCPV4`.
+pub const VNET_GSO_TCPV4: u8 = 1;
+
+/// `VIRTIO_NET_HDR_GSO_TCPV6`.
+pub const VNET_GSO_TCPV6: u8 = 4;
 
 /// `VIRTIO_NET_HDR_GSO_ECN`, `OR`ed into a TCP GSO type.
 pub const VNET_GSO_ECN: u8 = 0x80;
@@ -481,5 +669,200 @@ mod tests {
     #[test]
     fn an_empty_buffer_is_rejected() {
         assert!(parse_decompressed(&[]).is_none());
+    }
+
+    /// Build one TSO-style super-frame: Ethernet, IP, and TCP headers
+    /// over `body` bytes, the way the kernel hands a GSO frame over.
+    /// The IP and TCP checksums stay zero, as partial-checksum frames
+    /// do.
+    fn tcp_super_frame(ethertype: u16, body: &[u8]) -> Vec<u8> {
+        let mut frame = Vec::with_capacity(ETH_HEADER_LEN + 40 + body.len());
+        frame.extend_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
+        frame.extend_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
+        frame.extend_from_slice(&ethertype.to_be_bytes());
+        // IPv4 carries a 20-byte header — version and IHL, DSCP, a
+        // total length the split rewrites, identification, flags,
+        // TTL, protocol 6, a checksum the split rewrites, and the
+        // addresses of the reference frame — and IPv6 a 40-byte one:
+        // version and flow label, a payload length the split
+        // rewrites, next header 6, and the addresses.
+        let ip = if ethertype == ETHERTYPE_IPV4 {
+            let mut ip = vec![0x45, 0, 0, 0, 0, 1, 0, 0, 64, 6, 0, 0];
+            ip.extend_from_slice(&[198, 51, 100, 1]);
+            ip.extend_from_slice(&[198, 51, 100, 2]);
+            ip
+        } else {
+            let mut ip = vec![0x60, 0, 0, 0, 0, 0, 6, 64];
+            ip.extend_from_slice(&[0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+            ip.extend_from_slice(&[0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+            ip
+        };
+        frame.extend_from_slice(&ip);
+        // Source port, destination port, sequence, acknowledgment,
+        // data offset 5, flags SYN, window, checksum, urgent.
+        frame.extend_from_slice(&1234u16.to_be_bytes());
+        frame.extend_from_slice(&80u16.to_be_bytes());
+        frame.extend_from_slice(&1000u32.to_be_bytes());
+        frame.extend_from_slice(&2000u32.to_be_bytes());
+        frame.push(5 << 4);
+        frame.push(0x02);
+        frame.extend_from_slice(&1024u16.to_be_bytes());
+        frame.extend_from_slice(&[0, 0]);
+        frame.extend_from_slice(&[0, 0]);
+        frame.extend_from_slice(body);
+        frame
+    }
+
+    /// The super-frame offload metadata of a TCP GSO frame: the
+    /// header prefix of Ethernet, IP, and TCP, and the segment size.
+    fn tcp_vnet(ethertype: u16) -> VnetHeader {
+        let (prefix_len, gso_type) = if ethertype == ETHERTYPE_IPV4 {
+            (14 + 20 + 20, VNET_GSO_TCPV4)
+        } else {
+            (14 + 40 + 20, VNET_GSO_TCPV6)
+        };
+        VnetHeader {
+            flags: VNET_F_NEEDS_CSUM,
+            gso_type,
+            hdr_len: u16::try_from(prefix_len).expect("the prefix fits a u16"),
+            gso_size: 1460,
+            csum_start: u16::try_from(prefix_len - 20).expect("fits a u16"),
+            csum_offset: 16,
+        }
+    }
+
+    #[test]
+    fn an_ipv4_gso_frame_splits_into_standalone_sub_frames() {
+        let body: Vec<u8> = (0..3000usize)
+            .map(|index| u8::try_from((index * 7 + 3) % 256).expect("fits a u8"))
+            .collect();
+        let frame = tcp_super_frame(ETHERTYPE_IPV4, &body);
+        let vnet = tcp_vnet(ETHERTYPE_IPV4);
+        let sub_frames = split_gso_frame(&frame, &vnet, 500);
+        assert_eq!(sub_frames.len(), 7, "3000 bytes in 446-byte chunks");
+        // The checksums of every sub-frame, from a reference
+        // implementation of RFC 793 and RFC 8200 section 8.1.
+        let expected: [([u8; 2], [u8; 2]); 7] = [
+            ([0x24, 0xa7], [0x8c, 0x0d]),
+            ([0x24, 0xa7], [0xfd, 0x7e]),
+            ([0x24, 0xa7], [0x6e, 0xf0]),
+            ([0x24, 0xa7], [0xe0, 0x61]),
+            ([0x24, 0xa7], [0x50, 0xd3]),
+            ([0x24, 0xa7], [0xc6, 0x46]),
+            ([0x25, 0x21], [0x07, 0xae]),
+        ];
+        let mut rebuilt = Vec::new();
+        for ((sub_frame, sub_vnet), (ip_checksum, tcp_checksum)) in
+            sub_frames.into_iter().zip(&expected)
+        {
+            assert!(sub_frame.len() <= 500, "the sub-frame fits the budget");
+            assert_eq!(sub_vnet, VnetHeader::ZERO, "the sub-frame is plain");
+            let view = parse(&sub_frame).expect("the sub-frame parses");
+            // The IPv4 total length covers exactly the sub-frame.
+            let total = u16::from_be_bytes([sub_frame[16], sub_frame[17]]);
+            assert_eq!(usize::from(total), sub_frame.len() - 14);
+            assert_eq!(&sub_frame[24..26], ip_checksum, "the IPv4 header checksum");
+            assert_eq!(sub_frame[23], 6, "the protocol is TCP");
+            assert_eq!(
+                sub_frame[34 + 12] >> 4,
+                5,
+                "the TCP data offset survives the split"
+            );
+            assert_eq!(
+                &sub_frame[34 + 16..34 + 18],
+                tcp_checksum,
+                "the TCP checksum"
+            );
+            rebuilt.extend_from_slice(&view.payload[40..]);
+        }
+        assert_eq!(rebuilt, body, "the bodies rebuild the super-frame body");
+    }
+
+    #[test]
+    fn an_ipv6_gso_frame_splits_into_standalone_sub_frames() {
+        let body: Vec<u8> = (0..3000usize)
+            .map(|index| u8::try_from((index * 7 + 3) % 256).expect("fits a u8"))
+            .collect();
+        let frame = tcp_super_frame(ETHERTYPE_IPV6, &body);
+        let vnet = tcp_vnet(ETHERTYPE_IPV6);
+        let sub_frames = split_gso_frame(&frame, &vnet, 500);
+        assert_eq!(sub_frames.len(), 8, "3000 bytes in 426-byte chunks");
+        // The TCP checksums of every sub-frame, from a reference
+        // implementation of RFC 8200 section 8.1.
+        let expected: [[u8; 2]; 8] = [
+            [0xf8, 0xe3],
+            [0xd9, 0xc2],
+            [0xb9, 0xa4],
+            [0x9e, 0x89],
+            [0x7f, 0x68],
+            [0x60, 0x4b],
+            [0x44, 0x2f],
+            [0xaa, 0xbf],
+        ];
+        let mut rebuilt = Vec::new();
+        for ((sub_frame, sub_vnet), tcp_checksum) in sub_frames.into_iter().zip(&expected) {
+            assert!(sub_frame.len() <= 500);
+            assert_eq!(sub_vnet, VnetHeader::ZERO);
+            // The IPv6 payload length covers exactly the sub-frame.
+            let payload = u16::from_be_bytes([sub_frame[18], sub_frame[19]]);
+            assert_eq!(usize::from(payload), sub_frame.len() - 54);
+            assert_eq!(
+                &sub_frame[54 + 16..54 + 18],
+                tcp_checksum,
+                "the TCP checksum"
+            );
+            rebuilt.extend_from_slice(&parse(&sub_frame).expect("parses").payload[60..]);
+        }
+        assert_eq!(rebuilt, body);
+    }
+
+    #[test]
+    fn an_ecn_marked_gso_frame_still_splits() {
+        let body = vec![0x11u8; 1000];
+        let frame = tcp_super_frame(ETHERTYPE_IPV4, &body);
+        let mut vnet = tcp_vnet(ETHERTYPE_IPV4);
+        vnet.gso_type |= VNET_GSO_ECN;
+        assert_eq!(split_gso_frame(&frame, &vnet, 500).len(), 3);
+    }
+
+    #[test]
+    fn a_udp_l4_gso_frame_does_not_split() {
+        let body = vec![0x11u8; 1000];
+        let frame = tcp_super_frame(ETHERTYPE_IPV4, &body);
+        let mut vnet = tcp_vnet(ETHERTYPE_IPV4);
+        vnet.gso_type = 5;
+        assert_eq!(split_gso_frame(&frame, &vnet, 500).len(), 0);
+    }
+
+    #[test]
+    fn a_prefix_shorter_than_the_headers_does_not_split() {
+        let body = vec![0x11u8; 1000];
+        let frame = tcp_super_frame(ETHERTYPE_IPV4, &body);
+        let mut vnet = tcp_vnet(ETHERTYPE_IPV4);
+        vnet.hdr_len = 40;
+        assert_eq!(split_gso_frame(&frame, &vnet, 500).len(), 0);
+    }
+
+    #[test]
+    fn a_frame_shorter_than_the_prefix_does_not_split() {
+        let frame = tcp_super_frame(ETHERTYPE_IPV4, &[]);
+        let vnet = tcp_vnet(ETHERTYPE_IPV4);
+        assert_eq!(split_gso_frame(&frame, &vnet, 500).len(), 0);
+    }
+
+    #[test]
+    fn a_sub_frame_budget_above_the_frame_returns_one_frame() {
+        let body = vec![0x11u8; 100];
+        let frame = tcp_super_frame(ETHERTYPE_IPV4, &body);
+        let vnet = tcp_vnet(ETHERTYPE_IPV4);
+        let sub_frames = split_gso_frame(&frame, &vnet, 2000);
+        assert_eq!(sub_frames.len(), 1);
+        let (sub_frame, sub_vnet) = &sub_frames[0];
+        assert_eq!(sub_frame.len(), frame.len());
+        assert_eq!(*sub_vnet, VnetHeader::ZERO);
+        // Even a frame that needs no split leaves with the standalone
+        // headers: one segment is a plain frame, not a GSO one.
+        let total = u16::from_be_bytes([sub_frame[16], sub_frame[17]]);
+        assert_eq!(usize::from(total), sub_frame.len() - 14);
     }
 }

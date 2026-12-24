@@ -10,8 +10,8 @@
 //!
 //! - [`frame`] parses and builds Ethernet frames and their compressed
 //!   form.
-//! - [`resolution`] answers ARP and NDP questions from the neighbour
-//!   cache.
+//! - [`arp`] and [`ndp`] answer ARP and NDP questions from the
+//!   neighbour cache.
 //! - [`wire`] encodes and decodes the two handshake messages.
 //! - [`crypto`] holds the key material, the key derivation, and the
 //!   AES-GCM data protection.
@@ -119,4 +119,11 @@ pub mod sizes {
     pub const CONFIRM: usize = 16;
     /// Handshake token.
     pub const TOKEN: usize = 32;
+    /// One of the two authentication tags an initiation carries: the
+    /// address tag and the cookie tag.
+    pub const HANDSHAKE_MAC: usize = 16;
+    /// The return-routability cookie a responder hands an initiator.
+    pub const COOKIE: usize = 16;
+    /// The nonce that seals one cookie reply.
+    pub const COOKIE_NONCE: usize = 12;
 }

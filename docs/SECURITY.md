@@ -44,11 +44,15 @@ into the overlay.
   and skips the bytes an anti-replay window would cost.
 - **Traffic analysis resistance.** Packet sizes and timing are
   visible on the underlay; only the payload is hidden.
-- **Denial-of-service resistance beyond the cryptography.** Nothing
-  here rate-limits a flooding attacker. Group frames widen the effect:
-  a whitelisted peer that floods broadcast or multicast traffic makes
-  every peer of the network decrypt one packet per frame, where
-  unicast traffic costs one peer. The whitelist is the boundary.
+- **Denial-of-service resistance beyond the handshake path.** The
+  address tag, the allowance, the cookie exchange, and the source
+  penalty bound what a spoofed-source flood costs the receiver —
+  see "Deliberate design consequences". Nothing here rate-limits a
+  peer that holds a whitelist entry and a working address: group
+  frames widen the effect — a whitelisted peer that floods broadcast
+  or multicast traffic makes every peer of the network decrypt one
+  packet per frame, where unicast traffic costs one peer. The
+  whitelist is the boundary.
 
 ## Deliberate design consequences
 
@@ -59,7 +63,15 @@ properties:
   session costs the receiver up to `W_f + W_b` AES-GCM attempts —
   eighty with the default windows — before the tag fails. This
   per-packet work is bounded and constant; it is the price of the
-  headerless nonce.
+  headerless nonce. Thirty-two such packets from one endpoint
+  engage a one-second penalty that skips the data attempt, a fresh
+  handshake ends the penalty at once, and one delivered packet
+  clears the count.
+- An initiation from a source that names no valid cookie costs the
+  responder one HMAC (the address tag), and past the source's
+  allowance buys a cookie reply instead of a signature check, an
+  ML-KEM decapsulation, and a signed response. A spoofed source
+  never receives the reply it needs to continue.
 - A replayed initiation older than the token cache reinstalls a
   session whose keys the attacker does not hold. Traffic between the
   pair drops until the next periodic handshake re-establishes keys
@@ -69,7 +81,8 @@ properties:
   pending token is gone, so the response is dropped.
 - The whitelist accepts a peer from any source address, which is what
   makes roaming work. Authentication therefore rests on the
-  signature, never on the address.
+  signature, never on the address; the cookie proves return
+  routability under load, nothing more.
 
 ## Key material
 

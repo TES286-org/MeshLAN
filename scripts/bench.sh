@@ -61,7 +61,6 @@ ip link set ub-a netns "$NS_A"
 ip link set ub-b netns "$NS_B"
 in_a() { ip netns exec "$NS_A" "$@"; }
 in_b() { ip netns exec "$NS_B" "$@"; }
-in_ns() { ip netns exec "$1" "${@:2}"; }
 in_a ip addr add 198.18.0.1/30 dev ub-a
 in_b ip addr add 198.18.0.2/30 dev ub-b
 in_a ip link set ub-a up
@@ -75,16 +74,27 @@ SERVER_PIDS=""
 # `connect`; the server listens on `listen_port` inside the namespace
 # `server_ns` names. Prints the sender bandwidth in gigabits per
 # second.
+#
+# Both sides run under `timeout`: a tunnel that loses its traffic
+# stalls the client in its writes and the server in its listen, and
+# the run then reports zero instead of hanging the whole benchmark.
+# `timeout` executes its argument, and a shell function is not an
+# executable, so both calls run `ip netns exec` — the executor the
+# namespace helpers wrap — in its place.
 run_iperf() {
     name=$1
     connect=$2
     listen_port=$3
     server_ns=$4
-    in_ns "$server_ns" iperf3 -s -1 -p "$listen_port" >/dev/null 2>&1 &
+    client_budget=$((SECONDS_PER_TEST * 12 + 30))
+    server_budget=$((SECONDS_PER_TEST + 30))
+    timeout "$server_budget" ip netns exec "$server_ns" \
+        iperf3 -s -1 -p "$listen_port" >/dev/null 2>&1 &
     server=$!
     SERVER_PIDS="$SERVER_PIDS $server"
     sleep 0.2
-    output=$(in_a iperf3 -c "$connect" -p "$listen_port" -t "$SECONDS_PER_TEST" \
+    output=$(timeout "$client_budget" ip netns exec "$NS_A" \
+        iperf3 -c "$connect" -p "$listen_port" -t "$SECONDS_PER_TEST" \
         2>&1 || true)
     wait "$server" 2>/dev/null || true
     # The sender summary line: "... sec <size> GBytes <rate> Gbits/sec
@@ -97,6 +107,18 @@ run_iperf() {
         gbits=0
     fi
     printf '%-12s %s\n' "$name" "$gbits" | tee -a "$RESULTS"
+    if [ "$gbits" = "0" ]; then
+        # A zero row hides its cause in the discarded streams: the
+        # client output and the logs of the participants follow, so a
+        # failure needs no rerun to diagnose.
+        echo "--- $name: no throughput. The client said:" >&2
+        printf '%s\n' "$output" | tail -n 8 >&2
+        for log in "$TMP"/*.log; do
+            [ -e "$log" ] || continue
+            echo "--- $name: last words of $log:" >&2
+            tail -n 8 "$log" >&2
+        done
+    fi
 }
 
 # 1. The copy baseline: TCP over the loopback of one namespace, which
@@ -151,21 +173,81 @@ in_b ip link set wg0 up
 run_iperf wireguard 10.90.0.2 5205 "$NS_B"
 
 # 6. Userspace WireGuard, when the binary is installed.
+#
+# `wireguard-go` builds its own TUN under the name it is given
+# (`tun.CreateTUN` of `tun/tun_linux.go`), so a kernel interface of
+# the same name must not exist beforehand: the two would fight over
+# the name and the userspace one dies. Each side takes its own name,
+# because the uapi socket of wireguard-go is named after the
+# interface and one mount namespace serves both network namespaces.
+# The `wg` tool reaches the daemon through that socket, so the
+# configuration waits for it to appear; a daemon that never opens it
+# skips its row with its last words printed, and the rest of the
+# benchmark runs on.
 if command -v wireguard-go >/dev/null 2>&1; then
     in_a ip link del wg0 2>/dev/null || true
     in_b ip link del wg0 2>/dev/null || true
-    in_a ip link add wg1 type wireguard
-    in_b ip link add wg1 type wireguard
-    in_a wg setconf wg1 <(printf '[Interface]\nListenPort = 5310\nPrivateKey = %s\n[Peer]\nPublicKey = %s\nEndpoint = 198.18.0.2:5311\nAllowedIPs = 10.91.0.2/32\n' "$PRIV_A" "$PUB_B")
-    in_b wg setconf wg1 <(printf '[Interface]\nListenPort = 5311\nPrivateKey = %s\n[Peer]\nPublicKey = %s\nEndpoint = 198.18.0.1:5310\nAllowedIPs = 10.91.0.1/32\n' "$PRIV_B" "$PUB_A")
-    in_a wireguard-go wg1 >/dev/null 2>&1 &
+    WG_NAME_A=wg1a
+    WG_NAME_B=wg1b
+    wggo_names_ready() {
+        [ -S "/var/run/wireguard/$1.sock" ]
+    }
+    # Foreground: the daemon stays the process this script launched, so
+    # the cleanup kill reaches it and the captured log keeps its
+    # words. The default mode daemonizes instead — the parent forks a
+    # child, hands it the TUN and the uapi socket, redirects the
+    # child's output to /dev/null, and exits — and the kill then
+    # reaches nobody.
+    WG_PROCESS_FOREGROUND=1 LOG_LEVEL=verbose \
+        ip netns exec "$NS_A" wireguard-go "$WG_NAME_A" \
+        >"$TMP/wireguard-go-a.log" 2>&1 &
     SERVER_PIDS="$SERVER_PIDS $!"
-    in_b wireguard-go wg1 >/dev/null 2>&1 &
+    WG_PROCESS_FOREGROUND=1 LOG_LEVEL=verbose \
+        ip netns exec "$NS_B" wireguard-go "$WG_NAME_B" \
+        >"$TMP/wireguard-go-b.log" 2>&1 &
     SERVER_PIDS="$SERVER_PIDS $!"
-    sleep 1
-    in_a ip addr add 10.91.0.1/30 dev wg1
-    in_b ip addr add 10.91.0.2/30 dev wg1
-    run_iperf wireguard-go 10.91.0.2 5206 "$NS_B"
+    for _ in $(seq 30); do
+        if wggo_names_ready "$WG_NAME_A" && wggo_names_ready "$WG_NAME_B"; then
+            break
+        fi
+        sleep 0.1
+    done
+    wggo_failed=0
+    in_a wg setconf "$WG_NAME_A" <(printf '[Interface]\nListenPort = 5310\nPrivateKey = %s\n[Peer]\nPublicKey = %s\nEndpoint = 198.18.0.2:5311\nAllowedIPs = 10.91.0.2/32\n' "$PRIV_A" "$PUB_B") \
+        || wggo_failed=1
+    in_b wg setconf "$WG_NAME_B" <(printf '[Interface]\nListenPort = 5311\nPrivateKey = %s\n[Peer]\nPublicKey = %s\nEndpoint = 198.18.0.1:5310\nAllowedIPs = 10.91.0.1/32\n' "$PRIV_B" "$PUB_A") \
+        || wggo_failed=1
+    in_a ip addr add 10.91.0.1/30 dev "$WG_NAME_A"
+    in_b ip addr add 10.91.0.2/30 dev "$WG_NAME_B"
+    in_a ip link set "$WG_NAME_A" up
+    in_b ip link set "$WG_NAME_B" up
+    if [ "$wggo_failed" -ne 0 ]; then
+        echo "--- wireguard-go: a side refused its configuration. The daemons said:" >&2
+        tail -n 12 "$TMP"/wireguard-go-*.log >&2
+        echo "--- wireguard-go: the socket paths, as the host sees them:" >&2
+        ls -la /var/run/wireguard /run/wireguard 2>&1 | sed 's/^/  /' >&2
+        echo "--- wireguard-go: the socket paths, as namespace $NS_A sees them:" >&2
+        ip netns exec "$NS_A" sh -c 'ls -la /var/run/wireguard /run/wireguard' \
+            2>&1 | sed 's/^/  /' >&2
+        echo "--- wireguard-go: a raw connect probe from inside namespace $NS_A:" >&2
+        ip netns exec "$NS_A" python3 - <<'PYEOF' 2>&1 | sed 's/^/  /' >&2
+import socket
+
+for path in ("/var/run/wireguard/wg1a.sock", "/run/wireguard/wg1a.sock"):
+    s = socket.socket(socket.AF_UNIX)
+    try:
+        s.connect(path)
+        print(path, "connects")
+        s.close()
+    except OSError as error:
+        print(path, "refuses:", error)
+PYEOF
+        printf '%-12s %s\n' wireguard-go "skipped: the configuration was refused" \
+            | tee -a "$RESULTS"
+    else
+        run_iperf wireguard-go 10.91.0.2 5206 "$NS_B"
+    fi
+    rm -f "$TMP"/wireguard-go-*.log
 else
     printf '%-12s %s\n' wireguard-go "skipped: not installed" | tee -a "$RESULTS"
 fi
@@ -179,6 +261,16 @@ mlan_pair() {
     port_a=$3
     port_b=$4
     extra=$5
+    # The previous pair's TAP must be gone before TUNSETIFF may take
+    # the name again: the unregister that follows the daemon's death
+    # can lag the kill.
+    for _ in $(seq 30); do
+        if ! in_a ip link show mlanx >/dev/null 2>&1 \
+            && ! in_b ip link show mlany >/dev/null 2>&1; then
+            break
+        fi
+        sleep 0.1
+    done
     "$MLAN" genkey --output "$TMP/keys-x.toml" >"$TMP/peer-x.txt"
     "$MLAN" genkey --output "$TMP/keys-y.toml" >"$TMP/peer-y.txt"
     ID_X=$(sed -n 's/^id = "\(.*\)"$/\1/p' "$TMP/peer-x.txt")
@@ -222,17 +314,31 @@ file = "keys-y.toml"
 id = "$ID_X"
 kem = "$KEM_X"
 EOF
-    in_a "$MLAN" run --config "$TMP/x.toml" >/dev/null 2>&1 &
+    # The daemons launch through `ip netns exec` directly, not through
+    # the namespace helpers: a backgrounded function call keeps the
+    # subshell between this script and the daemon, a kill then reaches
+    # the subshell only, and the orphaned daemon holds its TAP name and
+    # its port until the machine reaps it — the next pair dies at
+    # TUNSETIFF with the name busy. The direct call makes `$!` the
+    # daemon itself.
+    ip netns exec "$NS_A" "$MLAN" run --config "$TMP/x.toml" \
+        >"$TMP/daemon-x.log" 2>&1 &
     MLAN_PIDS="$!"
-    in_b "$MLAN" run --config "$TMP/y.toml" >/dev/null 2>&1 &
+    ip netns exec "$NS_B" "$MLAN" run --config "$TMP/y.toml" \
+        >"$TMP/daemon-y.log" 2>&1 &
     MLAN_PIDS="$MLAN_PIDS $!"
+    started=1
     for _ in $(seq 50); do
         if in_a ip link show mlanx >/dev/null 2>&1 \
             && in_b ip link show mlany >/dev/null 2>&1; then
+            started=0
             break
         fi
         sleep 0.1
     done
+    if [ "$started" -ne 0 ]; then
+        echo "mlan_pair: the daemons brought no interfaces up in 5s" >&2
+    fi
     sleep 0.3
 }
 
@@ -242,6 +348,7 @@ mlan_stop() {
     done
     wait ${MLAN_PIDS:-} 2>/dev/null || true
     MLAN_PIDS=""
+    rm -f "$TMP"/daemon-*.log
 }
 
 mlan_pair 198.22.1.1 198.22.1.2 5400 5401 ''

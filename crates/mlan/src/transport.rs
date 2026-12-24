@@ -23,6 +23,62 @@ use socket2::{Domain, Protocol, Socket, Type};
 /// engine buffers far fewer actions per event than that.
 pub const DATAGRAM_BATCH: usize = 32;
 
+/// The requested depth of one underlay socket's buffers, in bytes.
+const SOCKET_BUFFER: usize = 4 * 1024 * 1024;
+
+/// How many times one send group retries after the output queue
+/// refuses it before the group is dropped.
+#[cfg(target_os = "linux")]
+const SEND_RETRIES: usize = 8;
+
+/// Whether an underlay send error is transient: the queue refused the
+/// group and a retry can carry it. `EAGAIN` covers a full send buffer
+/// and `ENOBUFS` a full output queue — the loopback path reports the
+/// second under saturation.
+#[cfg(target_os = "linux")]
+fn is_transient(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::WouldBlock || error.raw_os_error() == Some(libc::ENOBUFS)
+}
+
+/// Raise one socket's buffers past the kernel's per-socket clamp,
+/// Linux only.
+///
+/// `net.core.rmem_max` caps `SO_RCVBUF` and `net.core.wmem_max` caps
+/// `SO_SNDBUF` — 208KB each on a default system, a fraction of the
+/// depth a batched receive needs, and the kernel clamps the plain
+/// requests above without a word. The force variants skip the clamp
+/// and require `CAP_NET_ADMIN`, which the daemon holds on Linux for
+/// the interface anyway. A process without the capability — one that
+/// runs only the socket tests — keeps the clamped sizes.
+#[cfg(target_os = "linux")]
+fn force_deep_buffers(socket: &Socket) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let fd = socket.as_raw_fd();
+    for option in [libc::SO_RCVBUFFORCE, libc::SO_SNDBUFFORCE] {
+        let size: libc::c_int =
+            i32::try_from(SOCKET_BUFFER).expect("the socket buffer size fits an int");
+        // SAFETY: the value outlives the call.
+        let result = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                option,
+                std::ptr::from_ref(&size).cast(),
+                u32::try_from(std::mem::size_of_val(&size)).expect("a socklen_t"),
+            )
+        };
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            // Without `CAP_NET_ADMIN` the force variants refuse; the
+            // clamped sizes the plain requests left stay in place.
+            if error.raw_os_error() != Some(libc::EPERM) {
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The sockets of one network, by address family.
 #[derive(Debug, Clone)]
 pub struct SocketSet {
@@ -150,7 +206,9 @@ impl Default for ReceiveBatch {
 pub struct FamilySocket {
     io: SocketIo,
     /// The largest datagram payload this socket sends as one datagram
-    /// on the path; larger ones segment with UDP GSO.
+    /// on the path; larger ones segment with UDP GSO. The send path
+    /// of the platforms without the batched calls reads it not.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     wire_budget: usize,
     /// Whether the probe at bind time proved the path merges the
     /// segments of a UDP-GSO datagram back into one.
@@ -183,6 +241,14 @@ impl FamilySocket {
         };
         let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
         socket.set_nonblocking(true)?;
+        // Deep socket buffers keep a burst from costing the receiver a
+        // gap wider than the counter window. The kernel clamps each
+        // request to the system maximum; on Linux, the force variants
+        // raise the clamp under the daemon's capability.
+        socket.set_recv_buffer_size(SOCKET_BUFFER)?;
+        socket.set_send_buffer_size(SOCKET_BUFFER)?;
+        #[cfg(target_os = "linux")]
+        force_deep_buffers(&socket)?;
         if only_v6 {
             // Sharing the port with the IPv4 socket of the same network
             // requires this socket to refuse IPv4-mapped traffic.
@@ -268,6 +334,7 @@ impl FamilySocket {
                     let take = (packets.len() - sent).min(DATAGRAM_BATCH);
                     let slice = &packets[sent..sent + take];
                     let mut guard = fd.writable().await?;
+                    let mut transient = 0;
                     let advanced = loop {
                         match guard.try_io(|inner| {
                             // SAFETY: the batch lives for the duration of the
@@ -276,7 +343,27 @@ impl FamilySocket {
                         }) {
                             Ok(result) => match result {
                                 Ok(count) => break count,
-                                Err(error) => return Err(error),
+                                // A full output queue refused the group: the
+                                // queue drains on its own, so a yield and a
+                                // retry let the group through instead of
+                                // dropping it. A group the queue keeps
+                                // refusing is dropped after a bounded number
+                                // of retries — a gap the counter window
+                                // covers, not a lost batch.
+                                Err(error) if is_transient(&error) && transient < SEND_RETRIES => {
+                                    transient += 1;
+                                    tokio::task::yield_now().await;
+                                }
+                                Err(error) => {
+                                    if is_transient(&error) {
+                                        tracing::debug!(
+                                            %error,
+                                            "drop: the underlay queue stayed full"
+                                        );
+                                        break slice.len();
+                                    }
+                                    return Err(error);
+                                }
                             },
                             Err(_would_block) => {
                                 guard = fd.writable().await?;

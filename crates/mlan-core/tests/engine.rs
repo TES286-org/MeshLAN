@@ -154,6 +154,7 @@ impl Pair {
                 }
                 Action::WriteFrame { frame, .. } => self.frames_to_a.push(frame),
                 Action::InstallNeighbor { ip, mac } => self.neighbors_a.push((ip, mac)),
+                Action::RemoveNeighbor { .. } => {}
             }
         }
     }
@@ -168,6 +169,7 @@ impl Pair {
                 }
                 Action::WriteFrame { frame, .. } => self.frames_to_b.push(frame),
                 Action::InstallNeighbor { ip, mac } => self.neighbors_b.push((ip, mac)),
+                Action::RemoveNeighbor { .. } => {}
             }
         }
     }
@@ -815,27 +817,22 @@ fn offload_metadata_round_trips() {
 }
 
 /// A GSO super-frame on a path without the giant budget travels as
-/// sub-frames the receiving kernel merges back.
+/// sub-frames that stand on the wire as complete frames.
 #[test]
 fn a_gso_super_frame_splits_without_the_giant_path() {
     let mut pair = Pair::build();
     establish_session(&mut pair);
 
-    // One TSO-style super-frame: 54 header bytes and 4000 payload
-    // bytes, far beyond the 1500-byte underlay budget.
-    let header_len = 54;
-    let ip_len = header_len - frame::ETH_HEADER_LEN;
+    // One TSO-style super-frame: Ethernet, IPv4, and TCP headers over
+    // 4000 body bytes, far beyond the 1500-byte underlay budget.
     let body = vec![0xa5u8; 4000];
-    let mut super_frame = data_frame(MAC_B, MAC_A, &[]);
-    super_frame.truncate(frame::ETH_HEADER_LEN);
-    super_frame.extend_from_slice(&vec![0x45u8; ip_len]);
-    super_frame.extend_from_slice(&body);
+    let super_frame = tcp_super_frame(MAC_B, MAC_A, &body);
     let vnet = VnetHeader {
         flags: VNET_F_NEEDS_CSUM,
-        gso_type: 1,
-        hdr_len: u16::try_from(header_len).expect("fits a u16"),
-        gso_size: 1440,
-        csum_start: 20,
+        gso_type: frame::VNET_GSO_TCPV4,
+        hdr_len: 54,
+        gso_size: 1460,
+        csum_start: 34,
         csum_offset: 16,
     };
     pair.tap_a_vnet(&super_frame, vnet);
@@ -848,17 +845,49 @@ fn a_gso_super_frame_splits_without_the_giant_path() {
     pair.drain_b();
     assert_eq!(pair.frames_to_b.len(), packets.len());
 
-    // Every sub-frame carries the header prefix the kernel GSO
-    // segmentation replicates, and the bodies rebuild the super-frame.
+    // Every sub-frame is a plain frame with the header prefix the
+    // kernel GSO segmentation replicates, an IP length of its own,
+    // and a TCP checksum of its own; the bodies rebuild the
+    // super-frame's.
     let mut rebuilt = Vec::new();
-    for frame in &pair.frames_to_b {
-        let view = frame::parse(frame).unwrap();
+    for sub_frame in &pair.frames_to_b {
+        let view = frame::parse(sub_frame).unwrap();
         assert_eq!(view.dst, MAC_B);
         assert_eq!(view.src, MAC_A);
-        assert_eq!(&view.payload[..ip_len], &vec![0x45u8; ip_len]);
-        rebuilt.extend_from_slice(&view.payload[ip_len..]);
+        assert_eq!(view.ethertype, ETHERTYPE_IPV4);
+        let total = u16::from_be_bytes([sub_frame[16], sub_frame[17]]);
+        assert_eq!(usize::from(total), sub_frame.len() - 14);
+        rebuilt.extend_from_slice(&view.payload[40..]);
     }
     assert_eq!(rebuilt, body);
+}
+
+/// Build one TSO-style super-frame: Ethernet, IPv4, and TCP headers
+/// over `body` bytes, with the IP and TCP checksums left at the
+/// partial-checksum zero a GSO frame carries.
+fn tcp_super_frame(dst: Mac, src: Mac, body: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(54 + body.len());
+    frame.extend_from_slice(&dst);
+    frame.extend_from_slice(&src);
+    frame.extend_from_slice(&ETHERTYPE_IPV4.to_be_bytes());
+    // A 20-byte IPv4 header with IHL 5 and protocol 6; the length and
+    // checksum fields stay zero, as the split rewrites them.
+    frame.extend_from_slice(&[0x45, 0, 0, 0, 0, 1, 0, 0, 64, 6, 0, 0]);
+    frame.extend_from_slice(&V4_A.octets());
+    frame.extend_from_slice(&V4_B.octets());
+    // Source port, destination port, sequence, acknowledgment, data
+    // offset 5, flags, window, checksum, urgent.
+    frame.extend_from_slice(&1234u16.to_be_bytes());
+    frame.extend_from_slice(&80u16.to_be_bytes());
+    frame.extend_from_slice(&1000u32.to_be_bytes());
+    frame.extend_from_slice(&2000u32.to_be_bytes());
+    frame.push(5 << 4);
+    frame.push(0x02);
+    frame.extend_from_slice(&1024u16.to_be_bytes());
+    frame.extend_from_slice(&[0, 0]);
+    frame.extend_from_slice(&[0, 0]);
+    frame.extend_from_slice(body);
+    frame
 }
 
 /// A frame beyond the path budget without GSO metadata is dropped
@@ -1030,4 +1059,373 @@ fn an_unchanged_mac_is_ignored() {
     establish_session(&mut pair);
     pair.a.on_mac_change(pair.now, MAC_A);
     assert!(pair.a.take_actions().is_empty());
+}
+
+#[test]
+fn an_initiation_with_a_wrong_address_tag_is_dropped_silently() {
+    let mut pair = Pair::build();
+    pair.tap_a(&data_frame(MAC_B, MAC_A, b"hello"));
+    let packets = pair.outbound_a();
+    assert_eq!(packets.len(), 1);
+    let intact = packets.into_iter().next().unwrap().1;
+
+    // One flipped body byte leaves the address tag stale, and the
+    // responder drops the message before any cryptographic work.
+    let mut tampered = intact.clone();
+    tampered[5] ^= 1;
+    pair.b.on_udp_packet(pair.now, ADDR_A, &tampered);
+    assert!(pair.b.take_actions().is_empty());
+    assert!(!pair.b.session_established(&pair.a.identity()));
+
+    // The intact message still completes the handshake.
+    pair.b.on_udp_packet(pair.now, ADDR_A, &intact);
+    pair.drain_b();
+    pair.drain_a();
+    assert!(pair.b.session_established(&pair.a.identity()));
+}
+
+/// Flood the responder with initiations that carry a fresh token, a
+/// valid address tag, and a broken signature: each spends the claimed
+/// source's allowance before the signature rejects it.
+fn flood_allowance(pair: &mut Pair, sample: &[u8], count: u8) {
+    for index in 1..=count {
+        let mut bogus = mlan_core::wire::Initiation::decode(sample).expect("the sample decodes");
+        bogus.token = [index; 32];
+        bogus.signature[0] ^= 1;
+        let bytes = bogus.encode(&pair.b.identity(), None);
+        pair.b.on_udp_packet(pair.now, ADDR_A, &bytes);
+    }
+}
+
+#[test]
+fn a_flood_demands_return_routability_and_the_cookie_completes_it() {
+    let mut pair = Pair::build();
+
+    // One real initiation, recorded for the flood to mutate.
+    pair.tap_a(&data_frame(MAC_B, MAC_A, b"hello"));
+    let packets = pair.outbound_a();
+    let sample = packets.into_iter().next().unwrap().1;
+    pair.b.on_udp_packet(pair.now, ADDR_A, &sample);
+    pair.drain_b();
+    pair.drain_a();
+    assert!(pair.b.session_established(&pair.a.identity()));
+
+    // The flood: every message decodes, names a whitelisted initiator,
+    // and carries a fresh token, so each spends the source's allowance
+    // and the rest receive a cookie instead of a handshake.
+    flood_allowance(&mut pair, &sample, 200);
+    let held_back = pair
+        .b
+        .take_actions()
+        .into_iter()
+        .filter_map(|action| match action {
+            Action::SendPacket { bytes, .. } => Some(bytes),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        held_back.len() > 100,
+        "a source past its allowance gets a cookie per initiation"
+    );
+    for bytes in &held_back {
+        assert_eq!(bytes[0], mlan_core::wire::MSG_COOKIE_REPLY);
+    }
+    assert!(
+        pair.b.session_established(&pair.a.identity()),
+        "the flood replaces nothing"
+    );
+
+    // The real node now redeclares its MAC, and its initiation from the
+    // flooded source receives a cookie reply rather than a response.
+    let new_mac: Mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x0f];
+    pair.a.on_mac_change(pair.now, new_mac);
+    let initiation = pair
+        .outbound_a()
+        .into_iter()
+        .map(|(_, bytes)| bytes)
+        .next()
+        .expect("a redeclaration initiation");
+    pair.b.on_udp_packet(pair.now, ADDR_A, &initiation);
+    let answers = pair
+        .b
+        .take_actions()
+        .into_iter()
+        .filter_map(|action| match action {
+            Action::SendPacket { bytes, .. } => Some(bytes),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(answers.len(), 1, "one reply, and it is a cookie");
+    assert_eq!(answers[0][0], mlan_core::wire::MSG_COOKIE_REPLY);
+    assert_eq!(
+        pair.b.endpoint_of(&pair.a.identity()),
+        Some(ADDR_A),
+        "a held-back initiation moves no endpoint"
+    );
+
+    // The initiator opens the cookie, fills the cookie tag, and resends
+    // the same signed message; the responder verifies the tag, bypasses
+    // the allowance, and answers the handshake.
+    let reply = answers.into_iter().next().unwrap();
+    pair.a.on_udp_packet(pair.now, ADDR_B, &reply);
+    let resent = pair
+        .outbound_a()
+        .into_iter()
+        .map(|(_, bytes)| bytes)
+        .next()
+        .expect("the initiation resent with its cookie tag");
+    let decoded = mlan_core::wire::Initiation::decode(&resent).expect("the resend decodes");
+    assert_ne!(decoded.mac2, [0u8; mlan_core::sizes::HANDSHAKE_MAC]);
+    pair.b.on_udp_packet(pair.now, ADDR_A, &resent);
+    pair.drain_b();
+    pair.drain_a();
+    assert!(pair.a.session_established(&pair.b.identity()));
+    assert!(pair.b.session_established(&pair.a.identity()));
+    assert_eq!(
+        pair.b.neighbor_of(&pair.a.identity()),
+        Some((Some(new_mac), vec![IpAddr::V4(V4_A), IpAddr::V6(V6_A)]))
+    );
+
+    // The cookie survives for the next handshake of the same pair: a
+    // fresh initiation carries a valid cookie tag and needs no round.
+    let fresh_mac: Mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x1f];
+    pair.a.on_mac_change(pair.now, fresh_mac);
+    let again = pair
+        .outbound_a()
+        .into_iter()
+        .map(|(_, bytes)| bytes)
+        .next()
+        .expect("another redeclaration initiation");
+    let decoded = mlan_core::wire::Initiation::decode(&again).expect("the initiation decodes");
+    assert_ne!(decoded.mac2, [0u8; mlan_core::sizes::HANDSHAKE_MAC]);
+    pair.b.on_udp_packet(pair.now, ADDR_A, &again);
+    pair.drain_b();
+    pair.drain_a();
+    assert_eq!(
+        pair.b.neighbor_of(&pair.a.identity()),
+        Some((Some(fresh_mac), vec![IpAddr::V4(V4_A), IpAddr::V6(V6_A)]))
+    );
+}
+
+#[test]
+fn a_cookie_reply_that_matches_no_pending_handshake_is_dropped() {
+    let mut pair = Pair::build();
+    establish_session(&mut pair);
+
+    // A cookie reply whose token matches nothing: the engine has no
+    // pending initiation, so nothing changes and nothing is sent.
+    let reply = mlan_core::wire::CookieReply {
+        token: [0x55u8; 32],
+        nonce: [0x33u8; 12],
+        sealed: [0x11u8; 32],
+    };
+    pair.a.on_udp_packet(pair.now, ADDR_B, &reply.encode());
+    assert!(pair.a.take_actions().is_empty());
+}
+
+#[test]
+fn a_forged_cookie_reply_fails_its_tag() {
+    let mut pair = Pair::build();
+    // A holds a pending initiation toward B with no session yet: the
+    // first frame starts the handshake, and the response is withheld.
+    pair.tap_a(&data_frame(MAC_B, MAC_A, b"hello"));
+    let initiation = pair
+        .outbound_a()
+        .into_iter()
+        .map(|(_, bytes)| bytes)
+        .next()
+        .expect("an initiation");
+    // A party that never saw the initiation cannot forge the reply's
+    // sealed cookie: the pending message's address tag names the key.
+    let forged = mlan_core::wire::CookieReply {
+        token: mlan_core::wire::Initiation::decode(&initiation)
+            .expect("the initiation decodes")
+            .token,
+        nonce: [0x33u8; 12],
+        sealed: [0x11u8; 32],
+    };
+    pair.a.on_udp_packet(pair.now, ADDR_B, &forged.encode());
+    assert!(pair.a.take_actions().is_empty());
+}
+
+#[test]
+fn a_withdrawn_address_leaves_the_kernel_cache() {
+    // A pair built by hand: B's key material stays in the test's
+    // hands, so B redeclares a shorter address list in a later
+    // handshake than in the first.
+    let binds = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    let secrets_a = NodeSecrets::generate();
+    let secrets_b = NodeSecrets::generate();
+    let id_a = secrets_a.identity();
+    let kem_a = secrets_a.kem_public().to_vec();
+    let id_b = secrets_b.identity();
+    let kem_b = secrets_b.kem_public().to_vec();
+    let b_seeds = (
+        secrets_b.signing_seed().to_vec(),
+        secrets_b.kem_seed().to_vec(),
+    );
+
+    // First round: B declares both its addresses.
+    let config_a = node_config(
+        binds.clone(),
+        vec![v4_net(V4_A)],
+        ADDR_A.port(),
+        vec![peer_config(id_b, kem_b, Some(ADDR_B))],
+    );
+    let config_b = node_config(
+        binds,
+        vec![v4_net(V4_B), v6_net(V6_B)],
+        ADDR_B.port(),
+        vec![peer_config(id_a, kem_a.clone(), None)],
+    );
+    let mut a = Engine::new(config_a, secrets_a, MAC_A).expect("engine A");
+    let mut b = Engine::new(config_b, secrets_b, MAC_B).expect("engine B");
+
+    // The handshake: A initiates, B answers with both addresses.
+    let now = Instant::now();
+    a.on_tap_frame(now, &data_frame(MAC_B, MAC_A, b"start"), VNET_ZERO);
+    let mut installed = Vec::new();
+    let mut removed = Vec::new();
+    drain_pair(&mut a, &mut b, now, &mut installed, &mut removed);
+    assert!(a.session_established(&id_b));
+    assert!(installed.contains(&(IpAddr::V4(V4_B), MAC_B)));
+    assert!(installed.contains(&(IpAddr::V6(V6_B), MAC_B)));
+    assert_eq!(removed, Vec::<IpAddr>::new());
+
+    // Second round: B restarts with only the IPv4 address, A's MAC
+    // change starts the re-handshake, and B's shorter list withdraws
+    // the IPv6 one.
+    let secrets_b = NodeSecrets::from_seeds(&b_seeds.0, &b_seeds.1).expect("B's key material");
+    let config_b = node_config(
+        vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        vec![v4_net(V4_B)],
+        ADDR_B.port(),
+        vec![peer_config(id_a, kem_a, None)],
+    );
+    let mut b = Engine::new(config_b, secrets_b, MAC_B).expect("engine B restarted");
+    let now = now + Duration::from_secs(1);
+    a.on_mac_change(now, [0x02, 0x11, 0x22, 0x33, 0x44, 0x0f]);
+    drain_pair(&mut a, &mut b, now, &mut installed, &mut removed);
+    assert!(a.session_established(&id_b));
+
+    assert_eq!(
+        removed,
+        vec![IpAddr::V6(V6_B)],
+        "the withdrawn address leaves the kernel cache"
+    );
+    assert!(installed.contains(&(IpAddr::V4(V4_B), MAC_B)));
+    assert_eq!(
+        a.neighbor_of(&id_b),
+        Some((Some(MAC_B), vec![IpAddr::V4(V4_B)]))
+    );
+}
+
+/// Wire two engines together until neither buffers anything more,
+/// collecting the neighbour commands A issues.
+fn drain_pair(
+    a: &mut Engine,
+    b: &mut Engine,
+    now: Instant,
+    installed: &mut Vec<(IpAddr, Mac)>,
+    removed: &mut Vec<IpAddr>,
+) {
+    for _ in 0..4 {
+        for action in a.take_actions() {
+            match action {
+                Action::SendPacket { to, bytes } => {
+                    assert_eq!(to, ADDR_B);
+                    b.on_udp_packet(now, ADDR_A, &bytes);
+                }
+                Action::InstallNeighbor { ip, mac } => installed.push((ip, mac)),
+                Action::RemoveNeighbor { ip } => removed.push(ip),
+                Action::WriteFrame { .. } => {}
+            }
+        }
+        for action in b.take_actions() {
+            if let Action::SendPacket { bytes, .. } = action {
+                a.on_udp_packet(now, ADDR_B, &bytes);
+            }
+        }
+    }
+}
+
+#[test]
+fn failed_data_attempts_engage_a_penalty_on_their_endpoint() {
+    let mut pair = Pair::build();
+    establish_session(&mut pair);
+
+    // A real frame crosses to advance the counters.
+    pair.tap_a(&data_frame(MAC_B, MAC_A, b"hello"));
+    let (_, packet) = pair.outbound_a().into_iter().next().expect("a data packet");
+    pair.b.on_udp_packet(pair.now, ADDR_A, &packet);
+    pair.drain_b();
+    assert_eq!(pair.frames_to_b.len(), 1);
+
+    // Spoofed-source garbage from the session's endpoint: no candidate
+    // counter opens it and no control message parses from it.
+    let garbage = [0x04u8; 64];
+    for _ in 0..64 {
+        pair.b.on_udp_packet(pair.now, ADDR_A, &garbage);
+    }
+
+    // The endpoint sits out its penalty window: even the session's real
+    // traffic drops without an attempt.
+    pair.tap_a(&data_frame(MAC_B, MAC_A, b"real"));
+    let (_, packet) = pair.outbound_a().into_iter().next().expect("a data packet");
+    pair.b.on_udp_packet(pair.now, ADDR_A, &packet);
+    assert_eq!(
+        pair.frames_to_b.len(),
+        1,
+        "the real frame drops while the penalty holds"
+    );
+
+    // The window passes and the traffic flows again.
+    pair.now += Duration::from_secs(2);
+    pair.tap_a(&data_frame(MAC_B, MAC_A, b"after"));
+    let (_, packet) = pair.outbound_a().into_iter().next().expect("a data packet");
+    pair.b.on_udp_packet(pair.now, ADDR_A, &packet);
+    pair.drain_b();
+    assert_eq!(pair.frames_to_b.len(), 2);
+}
+
+#[test]
+fn a_fresh_handshake_clears_the_penalty_at_once() {
+    let mut pair = Pair::build();
+    establish_session(&mut pair);
+
+    // Engage the penalty on the endpoint.
+    let garbage = [0x04u8; 64];
+    for _ in 0..64 {
+        pair.b.on_udp_packet(pair.now, ADDR_A, &garbage);
+    }
+
+    // A redeclaration handshake lands while the penalty holds: the
+    // control parse runs despite it, the session replaces, and the
+    // penalty clears with the fresh counters — no window to wait out.
+    let new_mac: Mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x0f];
+    pair.a.on_mac_change(pair.now, new_mac);
+    let initiation = pair
+        .outbound_a()
+        .into_iter()
+        .map(|(_, bytes)| bytes)
+        .next()
+        .expect("a redeclaration initiation");
+    pair.b.on_udp_packet(pair.now, ADDR_A, &initiation);
+    pair.drain_b();
+    pair.drain_a();
+    assert_eq!(
+        pair.b.neighbor_of(&pair.a.identity()),
+        Some((Some(new_mac), vec![IpAddr::V4(V4_A), IpAddr::V6(V6_A)]))
+    );
+
+    // The same instant, the real traffic crosses.
+    pair.tap_a(&frame::build(MAC_B, new_mac, ETHERTYPE_IPV4, b"after"));
+    let (_, packet) = pair.outbound_a().into_iter().next().expect("a data packet");
+    pair.b.on_udp_packet(pair.now, ADDR_A, &packet);
+    pair.drain_b();
+    assert_eq!(
+        pair.frames_to_b.len(),
+        1,
+        "the fresh session carries traffic"
+    );
 }

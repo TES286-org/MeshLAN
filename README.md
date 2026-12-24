@@ -29,14 +29,25 @@ file per host, and one firewall rule for the whole overlay.
 - **Hybrid post-quantum key agreement.** Each handshake combines X25519
   (RFC 7748) with ML-KEM-768 (FIPS 203), so a captured handshake stays
   secret as long as either scheme holds.
+- **A handshake that holds up under floods.** An initiation ends with
+  an authentication tag the responder checks with one hash, a source
+  that proves no return routability spends a bounded allowance, and a
+  spoofed flood receives a cookie it can never answer. See
+  `docs/PROTOCOL.md`.
 - **Lazy connections.** A node establishes a session only when a frame
   needs it. The mesh reaches at most one session per pair of peers, and
   idle pairs cost nothing.
 
 ## Status
 
-MeshLAN is under initial development. See `docs/STATUS.md` for what works
-and `docs/ROADMAP.md` for what comes next.
+MeshLAN is under initial development. Linux carries the full overlay.
+macOS opens a pair of the kernel's fake Ethernet interfaces — a real
+layer-2 device the kernel runs its Ethernet stack over. Windows opens
+the TAP adapter of the tap-windows6 driver when it is installed, and
+falls back to the Wintun layer-3 device otherwise, synthesizing the
+Ethernet header at the local edge; the overlay between peers stays
+layer 2 either way. See `docs/STATUS.md` for what works and
+`docs/ROADMAP.md` for what comes next.
 
 ## Build
 

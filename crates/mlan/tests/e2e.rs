@@ -149,8 +149,13 @@ async fn two_daemons_exchange_frames_over_udp() {
         .await
         .expect("neighbour entry within the deadline")
         .expect("a neighbour entry was installed");
-    assert_eq!(neighbor.ip, IpAddr::V4(V4_B));
-    assert_eq!(neighbor.mac, MAC_B);
+    assert_eq!(
+        neighbor,
+        NeighborCommand::Install {
+            ip: IpAddr::V4(V4_B),
+            mac: MAC_B,
+        }
+    );
 
     // And the reply travels back through the real socket.
     b.kernel_tx
@@ -523,21 +528,18 @@ async fn a_gso_frame_splits_and_crosses_the_daemon() {
         }
     }
 
-    // One GSO super-frame from A's kernel: 54 header bytes, 4000 body
-    // bytes, split by the engine into sub-frames the underlay budget
-    // carries. B's interface receives each sub-frame as one frame
-    // with the GSO metadata the receiving kernel merges.
-    let header_len = 54;
-    let ip_len = header_len - frame::ETH_HEADER_LEN;
+    // One GSO super-frame from A's kernel: Ethernet, IPv4, and TCP
+    // headers over 4000 body bytes, split by the engine into
+    // sub-frames that stand alone on the wire. B's interface receives
+    // each sub-frame as one plain frame.
     let body = vec![0xa9u8; 4000];
-    let mut super_frame = frame::build(MAC_B, MAC_A, ETHERTYPE_IPV4, &vec![0x45u8; ip_len]);
-    super_frame.extend_from_slice(&body);
+    let super_frame = tcp_super_frame(MAC_B, MAC_A, &body);
     let vnet = VnetHeader {
         flags: 1,
-        gso_type: 1,
-        hdr_len: u16::try_from(header_len).expect("fits a u16"),
-        gso_size: 1440,
-        csum_start: 20,
+        gso_type: frame::VNET_GSO_TCPV4,
+        hdr_len: 54,
+        gso_size: 1460,
+        csum_start: 34,
         csum_offset: 16,
     };
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -565,18 +567,49 @@ async fn a_gso_frame_splits_and_crosses_the_daemon() {
         sub_frames.len()
     );
 
-    // The sub-frame bodies rebuild the super-frame.
+    // Every sub-frame is a plain frame with an IP length of its own,
+    // and the bodies rebuild the super-frame's.
     let mut rebuilt = Vec::new();
     for sub in &sub_frames {
         let view = frame::parse(sub).expect("a well-formed sub-frame");
         assert_eq!(view.dst, MAC_B);
         assert_eq!(view.src, MAC_A);
-        rebuilt.extend_from_slice(&view.payload[ip_len..]);
+        let total = u16::from_be_bytes([sub[16], sub[17]]);
+        assert_eq!(usize::from(total), sub.len() - 14);
+        rebuilt.extend_from_slice(&view.payload[40..]);
     }
     assert_eq!(rebuilt, body);
 
     stop(&a);
     stop(&b);
+}
+
+/// Build one TSO-style super-frame: Ethernet, IPv4, and TCP headers
+/// over `body` bytes, with the IP and TCP checksums left at the
+/// partial-checksum zero a GSO frame carries.
+fn tcp_super_frame(dst: Mac, src: Mac, body: &[u8]) -> Vec<u8> {
+    let mut super_frame = Vec::with_capacity(54 + body.len());
+    super_frame.extend_from_slice(&dst);
+    super_frame.extend_from_slice(&src);
+    super_frame.extend_from_slice(&ETHERTYPE_IPV4.to_be_bytes());
+    // A 20-byte IPv4 header with IHL 5 and protocol 6; the length and
+    // checksum fields stay zero, as the split rewrites them.
+    super_frame.extend_from_slice(&[0x45, 0, 0, 0, 0, 1, 0, 0, 64, 6, 0, 0]);
+    super_frame.extend_from_slice(&V4_A.octets());
+    super_frame.extend_from_slice(&V4_B.octets());
+    // Source port, destination port, sequence, acknowledgment, data
+    // offset 5, flags, window, checksum, urgent.
+    super_frame.extend_from_slice(&1234u16.to_be_bytes());
+    super_frame.extend_from_slice(&80u16.to_be_bytes());
+    super_frame.extend_from_slice(&1000u32.to_be_bytes());
+    super_frame.extend_from_slice(&2000u32.to_be_bytes());
+    super_frame.push(5 << 4);
+    super_frame.push(0x02);
+    super_frame.extend_from_slice(&1024u16.to_be_bytes());
+    super_frame.extend_from_slice(&[0, 0]);
+    super_frame.extend_from_slice(&[0, 0]);
+    super_frame.extend_from_slice(body);
+    super_frame
 }
 
 #[tokio::test]

@@ -7,12 +7,22 @@ path is specified in `docs/PROTOCOL.md`.
 
 ## What is measured
 
-Two kinds of measurement exist:
+Three kinds of measurement exist:
 
 - The micro benchmarks of the data path, under `crates/mlan-core`:
   the seal and open cost of one data packet and the memory copy of
   the same sizes as the baseline. `cargo bench` runs them; the sizes
   are a small frame, a common interactive one, and a full-MTU one.
+- The daemon-path benchmark, under `crates/mlan`: two complete drive
+  loops over loopback UDP sockets and mock interfaces, a full-MTU
+  frame stream in one direction, and the payload rate the path
+  delivers. It measures everything the overlay does per packet except
+  the platform device, so it separates the engine, the channels, and
+  the crypto from the interface syscalls. A run whose receiving kernel
+  buffer drops datagrams — a saturated host exhausts it — ends at a
+  bounded silence instead of a stall, and the rate covers the frames
+  that crossed, so loss reads as a lower rate rather than as a
+  twenty-second wait.
 - The overlay throughput of `scripts/bench.sh`: one TCP stream for a
   fixed time across the overlay, against the alternatives a tunnel
   competes with:
@@ -66,3 +76,37 @@ second. The expectations behind the ordering:
   which the micro benchmarks measure directly. `mlan-giant` closes
   part of it on paths that carry the merge, because one seal covers a
   whole super-frame.
+
+## Where the per-packet time goes
+
+The two layers of the data path are measured apart, and their sizes
+decide where tuning pays:
+
+- **The AES layer is not the limiter.** The micro benchmarks put the
+  seal and the open of a full-MTU frame at the same order as one
+  microsecond together — a per-core ceiling in the tens of gigabits
+  per second of payload — while the daemon-path benchmark delivers
+  single-digit gigabits on the same host. The GHASH of the open
+  dominates it: the key schedule no longer runs per packet, the seal
+  appends its tag without a copy, and the open decrypts one copy of
+  the packet in place across the candidate counters, so what remains
+  of the layer is the cipher itself.
+- **The IO layer takes the rest.** The daemon path spends its
+  per-packet time on the syscalls of the underlay and the interface,
+  the channel hops between the tasks, and the allocations of the
+  buffers that cross them. The batching addresses the first two: one
+  event carries a whole receive burst or a whole queue of interface
+  frames, one send group carries the datagrams of one engine turn,
+  and the writer takes a frame without a timer when it has room. The
+  underlay sockets carry deep buffers, and a send group the output
+  queue refuses retries before it drops, because a gap wider than
+  the counter window silences the session's receive side until the
+  next rekey.
+
+The platform device sets the floor the daemon path cannot reach: the
+TAP device of Linux costs one read and one write per frame, and the
+layer-3 devices of macOS and Windows one receive and one send per
+packet, all under the kernel's scheduling. The offload mode exists
+because of that floor: one TSO super-frame replaces dozens of
+per-frame pairs, which is why the giant path caps the super-frame
+size at what one data packet carries.

@@ -12,7 +12,8 @@
 use std::net::SocketAddr;
 
 use aes_gcm::aead::consts::U12;
-use aes_gcm::aead::{AeadInOut, KeyInit};
+use aes_gcm::aead::inout::InOutBuf;
+use aes_gcm::aead::{AeadInOut, KeyInit, Tag};
 use aes_gcm::{Aes256Gcm, Nonce};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hkdf::Hkdf;
@@ -35,6 +36,12 @@ mod labels {
     pub const RESPOND: &[u8] = b"MeshLAN-v1 respond traffic";
     /// Confirmation MAC key.
     pub const CONFIRM: &[u8] = b"MeshLAN-v1 confirmation";
+    /// The key of the address tag of an initiation.
+    pub const MAC: &[u8] = b"MeshLAN-v1 initiation mac key";
+    /// The cookie a responder bakes.
+    pub const COOKIE: &[u8] = b"MeshLAN-v1 cookie";
+    /// The key that seals one cookie reply.
+    pub const COOKIE_REPLY: &[u8] = b"MeshLAN-v1 cookie reply key";
 }
 
 /// The long-term key material of one node.
@@ -263,9 +270,24 @@ impl std::fmt::Debug for SessionKeys {
     }
 }
 
-/// A 256-bit AES-GCM traffic key.
+/// A 256-bit AES-GCM traffic key, with the key schedule built once.
+///
+/// The schedule of AES-256 costs the same order as one packet's
+/// encryption, so the data path keeps it attached to the key and the
+/// handshake is the only place that builds one.
 #[derive(Clone)]
-pub struct TrafficKey(pub [u8; sizes::AES_KEY]);
+pub struct TrafficKey {
+    cipher: Aes256Gcm,
+}
+
+impl TrafficKey {
+    /// Build the key, and its cipher, from raw bytes.
+    pub fn new(key: &[u8; sizes::AES_KEY]) -> TrafficKey {
+        TrafficKey {
+            cipher: Aes256Gcm::new_from_slice(key).expect("the traffic key length"),
+        }
+    }
+}
 
 impl std::fmt::Debug for TrafficKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -290,10 +312,12 @@ pub fn derive_session_keys(
     let salt = Sha256::digest(transcript);
 
     let hk = Hkdf::<Sha256>::new(Some(&salt), &ikm);
-    let mut initiate = TrafficKey([0u8; sizes::AES_KEY]);
-    hk.expand(labels::INITIATE, &mut initiate.0).expect("hkdf");
-    let mut respond = TrafficKey([0u8; sizes::AES_KEY]);
-    hk.expand(labels::RESPOND, &mut respond.0).expect("hkdf");
+    let mut initiate = [0u8; sizes::AES_KEY];
+    hk.expand(labels::INITIATE, &mut initiate).expect("hkdf");
+    let mut respond = [0u8; sizes::AES_KEY];
+    hk.expand(labels::RESPOND, &mut respond).expect("hkdf");
+    let initiate = TrafficKey::new(&initiate);
+    let respond = TrafficKey::new(&respond);
 
     let mut confirm_key = [0u8; sizes::AES_KEY];
     hk.expand(labels::CONFIRM, &mut confirm_key).expect("hkdf");
@@ -342,21 +366,16 @@ pub(crate) fn seal_data(
     payload: &[u8],
     vnet: Option<frame::VnetHeader>,
 ) -> Vec<u8> {
-    let cipher = Aes256Gcm::new_from_slice(&key.0).expect("traffic key length");
     let compressed = match vnet.filter(|header| !header.is_trivial()) {
         None => {
-            let mut out = Vec::with_capacity(2 + payload.len());
+            let mut out = Vec::with_capacity(2 + payload.len() + sizes::AES_TAG);
             out.extend_from_slice(&ethertype.to_be_bytes());
             out.extend_from_slice(payload);
             out
         }
         Some(header) => frame::compress_vnet(ethertype, payload, header),
     };
-    let mut buffer = compressed;
-    cipher
-        .encrypt_in_place(&nonce_of(counter), b"", &mut buffer)
-        .expect("aes-gcm encryption cannot fail with a valid key and nonce");
-    buffer
+    seal(key, counter, compressed)
 }
 
 /// Encrypt one group data packet: the group form of the compressed
@@ -369,26 +388,46 @@ pub(crate) fn seal_group_data(
     payload: &[u8],
     vnet: Option<frame::VnetHeader>,
 ) -> Vec<u8> {
-    let cipher = Aes256Gcm::new_from_slice(&key.0).expect("traffic key length");
-    let mut buffer = frame::compress_group(dst, ethertype, payload, vnet);
-    cipher
-        .encrypt_in_place(&nonce_of(counter), b"", &mut buffer)
+    let compressed = frame::compress_group(dst, ethertype, payload, vnet);
+    seal(key, counter, compressed)
+}
+
+/// Seal one compressed form: the keystream applies in place and the
+/// tag lands in the tail, so the packet crosses with no copy beyond
+/// the compression itself when the builder reserved room for the tag.
+fn seal(key: &TrafficKey, counter: u64, mut buffer: Vec<u8>) -> Vec<u8> {
+    let message_len = buffer.len();
+    buffer.reserve(sizes::AES_TAG);
+    let tag = key
+        .cipher
+        .encrypt_inout_detached(
+            &nonce_of(counter),
+            b"",
+            InOutBuf::from(&mut buffer[..message_len]),
+        )
         .expect("aes-gcm encryption cannot fail with a valid key and nonce");
+    buffer.extend_from_slice(tag.as_slice());
     buffer
 }
 
-/// Decrypt one data packet under a candidate counter. Returns the
-/// decompressed packet, or `None` when the tag rejects it.
-pub(crate) fn open_data(key: &TrafficKey, counter: u64, packet: &[u8]) -> Option<Decompressed> {
-    if packet.len() < 2 + sizes::AES_TAG {
+/// Decrypt one data packet in place: the message part of `buffer`
+/// holds the plaintext when the tag of the candidate counter accepts
+/// it, and stays untouched when it does not, so the caller can try
+/// the next candidate over the same buffer. Returns the decompressed
+/// packet, or `None` when the tag rejects it.
+pub(crate) fn open_data(key: &TrafficKey, counter: u64, buffer: &mut [u8]) -> Option<Decompressed> {
+    if buffer.len() < 2 + sizes::AES_TAG {
         return None;
     }
-    let cipher = Aes256Gcm::new_from_slice(&key.0).expect("traffic key length");
-    let mut buffer = packet.to_vec();
-    cipher
-        .decrypt_in_place(&nonce_of(counter), b"", &mut buffer)
+    let message_len = buffer.len() - sizes::AES_TAG;
+    let (message, tag) = buffer.split_at_mut(message_len);
+    let mut expected = [0u8; sizes::AES_TAG];
+    expected.copy_from_slice(tag);
+    let tag = Tag::<Aes256Gcm>::from(expected);
+    key.cipher
+        .decrypt_inout_detached(&nonce_of(counter), b"", InOutBuf::from(&mut *message), &tag)
         .ok()?;
-    frame::parse_decompressed(&buffer)
+    frame::parse_decompressed(message)
 }
 
 /// The MAC a node declares in a handshake, when the interface has one.
@@ -401,6 +440,151 @@ pub fn fresh_token() -> Token {
     token
 }
 
+/// Generate a fresh cookie-reply nonce.
+pub fn fresh_cookie_nonce() -> [u8; sizes::COOKIE_NONCE] {
+    let mut nonce = [0u8; sizes::COOKIE_NONCE];
+    OsRng.try_fill_bytes(&mut nonce).expect("system rng");
+    nonce
+}
+
+/// The address tag of an initiation: the first 16 bytes of
+/// HMAC-SHA-256 keyed by the responder's identity, over the whole
+/// message with both authentication tags zeroed.
+///
+/// The key depends only on public material, so anyone can compute the
+/// tag; what it proves is that the message names this responder and
+/// reaches it unmodified. The message ends with the two tag fields, so
+/// the MAC streams the bytes before them and feeds the zeroed tail
+/// without copying the message.
+pub fn initiation_mac1(responder: &PeerId, message: &[u8]) -> [u8; sizes::HANDSHAKE_MAC] {
+    let tail = sizes::HANDSHAKE_MAC * 2;
+    let mut mac = <Hmac<Sha256>>::new_from_slice(&mac_key(responder)).expect("hmac");
+    mac.update(&message[..message.len() - tail]);
+    mac.update(&[0u8; 2 * sizes::HANDSHAKE_MAC]);
+    truncated(mac)
+}
+
+/// The cookie tag of an initiation: the first 16 bytes of
+/// HMAC-SHA-256 keyed by the cookie, over the whole message with the
+/// cookie tag zeroed — the address tag stands filled.
+///
+/// The tag proves the source of the message received the cookie from
+/// the responder; see `docs/PROTOCOL.md`.
+pub fn initiation_mac2(cookie: &[u8; sizes::COOKIE], message: &[u8]) -> [u8; sizes::HANDSHAKE_MAC] {
+    let tail = sizes::HANDSHAKE_MAC;
+    let mut mac = <Hmac<Sha256>>::new_from_slice(cookie).expect("hmac");
+    mac.update(&message[..message.len() - tail]);
+    mac.update(&[0u8; sizes::HANDSHAKE_MAC]);
+    truncated(mac)
+}
+
+/// The key of the address tag: SHA-256 of the label and the
+/// responder's identity.
+fn mac_key(responder: &PeerId) -> [u8; sizes::AES_KEY] {
+    let mut hash = Sha256::new();
+    hash.update(labels::MAC);
+    hash.update(responder);
+    let mut key = [0u8; sizes::AES_KEY];
+    key.copy_from_slice(&hash.finalize());
+    key
+}
+
+/// Bake one cookie: SHA-256 of the label, this node's identity, and
+/// the reply nonce, truncated to 16 bytes.
+///
+/// The identity and the nonce bind the cookie to this responder and
+/// this one reply, so a cookie of another node serves nowhere else.
+pub fn bake_cookie(identity: &PeerId, nonce: &[u8; sizes::COOKIE_NONCE]) -> [u8; sizes::COOKIE] {
+    let mut hash = Sha256::new();
+    hash.update(labels::COOKIE);
+    hash.update(identity);
+    hash.update(nonce);
+    let mut cookie = [0u8; sizes::COOKIE];
+    cookie.copy_from_slice(&hash.finalize()[..sizes::COOKIE]);
+    cookie
+}
+
+/// The AES-256 key that seals one cookie reply: SHA-256 of the label
+/// and the address tag of the initiation the reply answers.
+///
+/// The initiator that computed that address tag knows it, so it
+/// derives the same key; a party that never saw the initiation cannot
+/// open the reply.
+fn cookie_reply_key(address_tag: &[u8; sizes::HANDSHAKE_MAC]) -> [u8; sizes::AES_KEY] {
+    let mut hash = Sha256::new();
+    hash.update(labels::COOKIE_REPLY);
+    hash.update(address_tag);
+    let mut key = [0u8; sizes::AES_KEY];
+    key.copy_from_slice(&hash.finalize());
+    key
+}
+
+/// Seal one cookie under AES-256-GCM for a cookie reply: the reply
+/// nonce, and the 32-byte ciphertext of the cookie plus its tag. The
+/// key is the address tag of the answered initiation; see
+/// `cookie_reply_key`.
+pub fn seal_cookie(
+    cookie: &[u8; sizes::COOKIE],
+    address_tag: &[u8; sizes::HANDSHAKE_MAC],
+) -> (
+    [u8; sizes::COOKIE_NONCE],
+    [u8; sizes::COOKIE + sizes::AES_TAG],
+) {
+    let nonce = fresh_cookie_nonce();
+    let key = cookie_reply_key(address_tag);
+    let cipher = Aes256Gcm::new_from_slice(&key).expect("the cookie reply key length");
+    let mut sealed = [0u8; sizes::COOKIE + sizes::AES_TAG];
+    sealed[..sizes::COOKIE].copy_from_slice(cookie);
+    let tag = cipher
+        .encrypt_inout_detached(
+            &Nonce::from(nonce),
+            b"",
+            InOutBuf::from(&mut sealed[..sizes::COOKIE]),
+        )
+        .expect("aes-gcm encryption cannot fail with a valid key and nonce");
+    sealed[sizes::COOKIE..].copy_from_slice(tag.as_slice());
+    (nonce, sealed)
+}
+
+/// Open one cookie reply: the cookie under the key the address tag of
+/// the sent initiation names. Returns `None` when the reply's tag
+/// rejects it.
+pub fn open_cookie_reply(
+    address_tag: &[u8; sizes::HANDSHAKE_MAC],
+    nonce: &[u8; sizes::COOKIE_NONCE],
+    sealed: &[u8],
+) -> Option<[u8; sizes::COOKIE]> {
+    if sealed.len() != sizes::COOKIE + sizes::AES_TAG {
+        return None;
+    }
+    let key = cookie_reply_key(address_tag);
+    let cipher = Aes256Gcm::new_from_slice(&key).expect("the cookie reply key length");
+    let mut buffer = [0u8; sizes::COOKIE + sizes::AES_TAG];
+    buffer.copy_from_slice(sealed);
+    let (message, tag) = buffer.split_at_mut(sizes::COOKIE);
+    let mut expected = [0u8; sizes::AES_TAG];
+    expected.copy_from_slice(tag);
+    cipher
+        .decrypt_inout_detached(
+            &Nonce::from(*nonce),
+            b"",
+            InOutBuf::from(&mut *message),
+            &Tag::<Aes256Gcm>::from(expected),
+        )
+        .ok()?;
+    let mut cookie = [0u8; sizes::COOKIE];
+    cookie.copy_from_slice(message);
+    Some(cookie)
+}
+
+/// The first 16 bytes of an HMAC-SHA-256 result.
+fn truncated(mac: Hmac<Sha256>) -> [u8; sizes::HANDSHAKE_MAC] {
+    let bytes = mac.finalize().into_bytes();
+    let mut out = [0u8; sizes::HANDSHAKE_MAC];
+    out.copy_from_slice(&bytes[..sizes::HANDSHAKE_MAC]);
+    out
+}
+
 impl std::fmt::Debug for InitiatorSecrets {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InitiatorSecrets").finish_non_exhaustive()
@@ -410,5 +594,85 @@ impl std::fmt::Debug for InitiatorSecrets {
 impl std::fmt::Debug for ResponderSecrets {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ResponderSecrets").finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_cookie_reply_round_trips_for_the_addressed_initiator() {
+        let identity = NodeSecrets::generate().identity();
+        let cookie = bake_cookie(&identity, &[7u8; sizes::COOKIE_NONCE]);
+        let tag = [0x42u8; sizes::HANDSHAKE_MAC];
+        let (nonce, sealed) = seal_cookie(&cookie, &tag);
+        assert_eq!(open_cookie_reply(&tag, &nonce, &sealed), Some(cookie));
+    }
+
+    #[test]
+    fn a_cookie_reply_for_another_address_tag_stays_closed() {
+        let identity = NodeSecrets::generate().identity();
+        let cookie = bake_cookie(&identity, &[7u8; sizes::COOKIE_NONCE]);
+        let (nonce, sealed) = seal_cookie(&cookie, &[0x42u8; sizes::HANDSHAKE_MAC]);
+        assert!(open_cookie_reply(&[0x00u8; sizes::HANDSHAKE_MAC], &nonce, &sealed).is_none());
+    }
+
+    #[test]
+    fn a_tampered_cookie_reply_stays_closed() {
+        let identity = NodeSecrets::generate().identity();
+        let cookie = bake_cookie(&identity, &[7u8; sizes::COOKIE_NONCE]);
+        let tag = [0x42u8; sizes::HANDSHAKE_MAC];
+        let (nonce, mut sealed) = seal_cookie(&cookie, &tag);
+        sealed[0] ^= 1;
+        assert!(open_cookie_reply(&tag, &nonce, &sealed).is_none());
+    }
+
+    #[test]
+    fn a_short_cookie_reply_is_rejected() {
+        let identity = NodeSecrets::generate().identity();
+        let cookie = bake_cookie(&identity, &[7u8; sizes::COOKIE_NONCE]);
+        let (_, sealed) = seal_cookie(&cookie, &[0x42u8; sizes::HANDSHAKE_MAC]);
+        assert!(open_cookie_reply(
+            &[0x42u8; sizes::HANDSHAKE_MAC],
+            &[0u8; sizes::COOKIE_NONCE],
+            &sealed[..sizes::COOKIE],
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn the_address_tag_rejects_another_responder() {
+        let one = [1u8; sizes::ED_PUB];
+        let two = [2u8; sizes::ED_PUB];
+        let message = b"a message that is long enough to matter".to_vec();
+        let tag = initiation_mac1(&one, &message);
+        let other = initiation_mac1(&two, &message);
+        assert_ne!(tag, other);
+    }
+
+    #[test]
+    fn the_address_tag_ignores_the_two_tag_fields() {
+        let responder = [1u8; sizes::ED_PUB];
+        let message = vec![7u8; 100];
+        // A filled tail and a zeroed one give the same tag, because the
+        // MAC reads the message with both tag fields zeroed.
+        let zeroed = initiation_mac1(&responder, &message);
+        let mut filled = message.clone();
+        filled[message.len() - 32..].fill(0xff);
+        assert_eq!(zeroed, initiation_mac1(&responder, &filled));
+    }
+
+    #[test]
+    fn the_cookie_tag_ignores_only_the_cookie_field() {
+        let cookie = [0x42u8; sizes::COOKIE];
+        let mut message = vec![7u8; 100];
+        let one = initiation_mac2(&cookie, &message);
+        // Changing the address-tag half of the tail changes the
+        // cookie tag, which MACs everything but the cookie field.
+        let start = message.len() - 32;
+        let end = message.len() - 16;
+        message[start..end].fill(0xff);
+        assert_ne!(one, initiation_mac2(&cookie, &message));
     }
 }

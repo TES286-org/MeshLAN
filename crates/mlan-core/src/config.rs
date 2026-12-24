@@ -161,6 +161,35 @@ pub struct IpNet {
     pub prefix: u8,
 }
 
+impl IpNet {
+    /// Whether `addr` falls inside the prefix.
+    pub fn contains(&self, addr: IpAddr) -> bool {
+        match (self.addr, addr) {
+            (IpAddr::V4(net), IpAddr::V4(host)) => {
+                let a = u32::from(net);
+                let b = u32::from(host);
+                let mask = if self.prefix == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - self.prefix)
+                };
+                a & mask == b & mask
+            }
+            (IpAddr::V6(net), IpAddr::V6(host)) => {
+                let a = u128::from(net);
+                let b = u128::from(host);
+                let mask = if self.prefix == 0 {
+                    0
+                } else {
+                    u128::MAX << (128 - self.prefix)
+                };
+                a & mask == b & mask
+            }
+            _ => false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,6 +242,21 @@ mod tests {
             vec![Some(v4_endpoint())],
         );
         assert_eq!(config.overlay_mtu(), 1500 - 46);
+    }
+
+    #[test]
+    fn a_prefix_covers_only_its_own_family_and_length() {
+        let net = |addr: IpAddr, prefix: u8| IpNet { addr, prefix };
+        let v4 = |bytes: [u8; 4]| IpAddr::V4(Ipv4Addr::from(bytes));
+        let v6 = |bytes: [u16; 8]| IpAddr::V6(Ipv6Addr::from(bytes));
+        assert!(net(v4([192, 168, 1, 1]), 24).contains(v4([192, 168, 1, 200])));
+        assert!(!net(v4([192, 168, 1, 1]), 24).contains(v4([192, 168, 2, 1])));
+        assert!(net(v4([192, 168, 1, 1]), 32).contains(v4([192, 168, 1, 1])));
+        assert!(net(v4([192, 168, 1, 1]), 0).contains(v4([203, 0, 113, 9])));
+        assert!(!net(v4([192, 168, 1, 1]), 24).contains(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        let link_local = v6([0xfe80, 0, 0, 0, 0, 0, 0, 1]);
+        assert!(net(link_local, 64).contains(v6([0xfe80, 0, 0, 0, 0, 0, 0, 0xdead])));
+        assert!(!net(link_local, 64).contains(v6([0xfe81, 0, 0, 0, 0, 0, 0, 1])));
     }
 
     #[test]

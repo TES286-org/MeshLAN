@@ -126,9 +126,12 @@ impl Session {
 
     /// Decrypt one data packet into its decompressed form. Returns
     /// `None` when every candidate in the window fails the tag.
+    ///
+    /// The packet is copied once into the window's scratch buffer,
+    /// and the candidate counters decrypt it in place: a candidate
+    /// whose tag rejects leaves the buffer untouched for the next.
     pub fn open_packet(&mut self, packet: &[u8]) -> Option<Decompressed> {
-        let key = self.role.recv_key(&self.keys).clone();
-        self.recv.try_open(&key, packet)
+        self.recv.try_open(self.role.recv_key(&self.keys), packet)
     }
 
     /// The highest counter this session has decrypted, for tests and
@@ -148,35 +151,28 @@ impl std::fmt::Debug for Session {
     }
 }
 
-/// The receiver-side counter guess: the highest counter accepted, and
-/// the candidate order around it.
+/// The receiver-side counter guess: the highest counter accepted, the
+/// candidate order around it, and the one scratch buffer the
+/// candidates decrypt in.
 ///
 /// A first packet has no highest yet, so candidates start at zero. The
 /// candidate order puts the next counter first, then the remaining
 /// forward range for reordering after loss, then the backward range
-/// for re-delivered duplicates.
+/// for re-delivered duplicates. The scratch holds one copy of the
+/// packet: a candidate whose tag rejects leaves it untouched, so the
+/// next candidate decrypts the same copy.
 #[derive(Debug, Default)]
 struct RecvWindow {
     highest: Option<u64>,
+    scratch: Vec<u8>,
 }
 
 impl RecvWindow {
     fn try_open(&mut self, key: &TrafficKey, packet: &[u8]) -> Option<Decompressed> {
-        let candidates: Vec<u64> = match self.highest {
-            None => (0..=RECV_WINDOW_FORWARD).collect(),
-            Some(base) => {
-                let mut order = Vec::with_capacity(
-                    usize::try_from(RECV_WINDOW_FORWARD + RECV_WINDOW_BACKWARD)
-                        .expect("the counter windows fit a usize"),
-                );
-                order.extend(base + 1..=base + RECV_WINDOW_FORWARD);
-                let backward_start = base.saturating_sub(RECV_WINDOW_BACKWARD - 1);
-                order.extend((backward_start..=base).rev());
-                order
-            }
-        };
-        for counter in candidates {
-            if let Some(opened) = crypto::open_data(key, counter, packet) {
+        for counter in self.candidates() {
+            self.scratch.clear();
+            self.scratch.extend_from_slice(packet);
+            if let Some(opened) = crypto::open_data(key, counter, &mut self.scratch) {
                 if self.highest.is_none_or(|highest| counter > highest) {
                     self.highest = Some(counter);
                 }
@@ -184,6 +180,49 @@ impl RecvWindow {
             }
         }
         None
+    }
+
+    /// The candidate counters in the order to try them, from the
+    /// highest accepted. The iterator carries the highest by value,
+    /// so the window stays free to mutate while it iterates.
+    fn candidates(&self) -> Candidates {
+        Candidates {
+            highest: self.highest,
+            step: 0,
+        }
+    }
+}
+
+/// The candidate counters of one window: the forward range of the
+/// highest, then the backward range below it, in one iteration with
+/// no allocation.
+struct Candidates {
+    highest: Option<u64>,
+    step: usize,
+}
+
+impl Iterator for Candidates {
+    type Item = u64;
+
+    fn next(&mut self) -> Option<u64> {
+        let forward = usize::try_from(RECV_WINDOW_FORWARD).expect("the window fits a usize");
+        let backward = usize::try_from(RECV_WINDOW_BACKWARD).expect("the window fits a usize");
+        let step = self.step;
+        self.step += 1;
+        match self.highest {
+            None => u64::try_from(step).ok().filter(|_| step <= forward),
+            Some(base) => {
+                let forward_step = step.saturating_sub(1);
+                if forward_step < forward {
+                    return Some(base + 1 + forward_step as u64);
+                }
+                let backward_step = step - forward - 1;
+                if backward_step < backward {
+                    return Some(base.saturating_sub(backward_step as u64));
+                }
+                None
+            }
+        }
     }
 }
 
@@ -193,7 +232,7 @@ mod tests {
     use crate::crypto::{self, TrafficKey};
 
     fn key() -> TrafficKey {
-        TrafficKey([0x42u8; 32])
+        TrafficKey::new(&[0x42u8; 32])
     }
 
     fn sealed(key: &TrafficKey, counter: u64) -> Vec<u8> {
@@ -224,7 +263,7 @@ mod tests {
 
     #[test]
     fn offload_metadata_round_trips_through_the_window() {
-        let traffic_key = TrafficKey([0x42u8; 32]);
+        let traffic_key = TrafficKey::new(&[0x42u8; 32]);
         let vnet = frame::VnetHeader {
             flags: 1,
             gso_type: 1,
@@ -323,7 +362,7 @@ mod tests {
     #[test]
     fn a_packet_from_the_wrong_key_is_dropped() {
         let one = key();
-        let two = TrafficKey([0x00u8; 32]);
+        let two = TrafficKey::new(&[0x00u8; 32]);
         let mut window = RecvWindow::default();
         assert!(window.try_open(&one, &sealed(&two, 0)).is_none());
         assert_eq!(window.highest, None);

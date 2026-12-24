@@ -61,6 +61,7 @@ impl PublicParts {
 
 /// Make the key file readable by its owner only, where the platform
 /// supports it.
+#[cfg_attr(not(unix), allow(clippy::unnecessary_wraps))]
 fn restrict_permissions(path: &Path) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
@@ -68,5 +69,9 @@ fn restrict_permissions(path: &Path) -> anyhow::Result<()> {
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))
             .with_context(|| format!("permissions of {}", path.display()))?;
     }
+    // The platforms without permission bits keep the file under the
+    // account's own directories, whose ACLs carry the restriction.
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }

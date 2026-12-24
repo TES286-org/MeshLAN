@@ -16,17 +16,63 @@ use tracing::{debug, info, trace};
 use crate::crypto::{self, InitiatorSecrets, NodeSecrets, PeerKeys, ResponderSecrets, SessionKeys};
 use crate::frame::{self, EthFrameView};
 use crate::session::{Role, Session};
-use crate::wire::{self, AddressList, Initiation, Response, ResponseFields};
+use crate::wire::{self, AddressList, CookieReply, Initiation, Response, ResponseFields};
 use crate::{arp, ndp, sizes, Error, Mac, NodeConfig, PeerId, Token};
 
-/// How many declared addresses a handshake may carry. More than this
-/// would let an initiation exceed a 1500-byte underlay datagram; see
-/// `docs/PROTOCOL.md`.
-pub const MAX_DECLARED_ADDRESSES: usize = 12;
+/// How many declared addresses a handshake may carry. The initiation
+/// ends with its two authentication tags, and more addresses than this
+/// would exceed a 1500-byte underlay datagram; see `docs/PROTOCOL.md`.
+pub const MAX_DECLARED_ADDRESSES: usize = 10;
 
 /// How long a discovery trigger stays quiet for the same destination,
 /// so kernel retries do not cause handshake storms.
 const DISCOVERY_LIMIT: Duration = Duration::from_secs(2);
+
+/// How long a cookie serves the initiator that received it. The
+/// responder keeps every cookie twice this long, so a cookie the
+/// initiator still trusts verifies while it hands it back.
+const COOKIE_TTL: Duration = Duration::from_secs(120);
+
+/// How often the responder bakes a fresh cookie, at most. Within the
+/// window the replies reuse the current cookie, so concurrent
+/// initiators receive one that verifies.
+const COOKIE_ROTATION: Duration = Duration::from_secs(60);
+
+/// The most cookies the responder remembers. The rotation cadence and
+/// the lifetime bound the ring, and this caps the memory a hostile
+/// flood of bakes could reach.
+const COOKIE_RING: usize = 4;
+
+/// How many unverified initiations one source address may spend
+/// before the responder demands its return routability.
+const ALLOWANCE_BURST: u32 = 16;
+
+/// How often one source address regains one spent initiation.
+const ALLOWANCE_REFILL: Duration = Duration::from_millis(250);
+
+/// How long a source address stays in the allowance map after its
+/// last initiation, before the tick reclaims the entry.
+const ALLOWANCE_IDLE: Duration = Duration::from_secs(30);
+
+/// The most source addresses the allowance map holds. A flood of
+/// rotating source addresses stops growing the map and falls silent.
+const ALLOWANCE_CAP: usize = 4096;
+
+/// The most unverified initiations the engine admits per second
+/// across every source. The per-source allowance alone cannot bound a
+/// flood that rotates its claimed sources.
+const GLOBAL_UNVERIFIED_BUDGET: usize = 64;
+
+/// How many data attempts from one endpoint may fail before the engine
+/// stops decrypting from it. A spoofed-source packet that names a real
+/// session costs the receiver a window's worth of failed tags per
+/// packet; the penalty bounds that burn.
+const DATA_FAILURES_BEFORE_PENALTY: u32 = 32;
+
+/// How long an endpoint past its failure count stays penalised. The
+/// window is a trade — the session's real traffic drops with the
+/// spoofed — and a re-handshake ends it at once.
+const DATA_PENALTY_PERIOD: Duration = Duration::from_secs(1);
 
 /// Bytes the sealed unicast packet of one frame with `vnet` offload
 /// metadata spends on the wire: the `EtherType`, the tag, and — for a
@@ -65,6 +111,12 @@ pub enum Action {
         /// The MAC it resolves to.
         mac: Mac,
     },
+    /// Remove the kernel neighbour entry an address carried, after a
+    /// peer withdrew it in a later handshake.
+    RemoveNeighbor {
+        /// The overlay address.
+        ip: IpAddr,
+    },
 }
 
 /// The engine.
@@ -76,6 +128,17 @@ pub struct Engine {
     peers: Vec<Peer>,
     mac_to_peer: HashMap<Mac, usize>,
     ip_to_mac: HashMap<IpAddr, Mac>,
+    /// The underlay address of each peer, reversed, for the per-datagram
+    /// dispatch. An entry maps to the peer that last roamed onto the
+    /// address; the dispatch validates the entry before trusting it.
+    endpoint_peers: HashMap<SocketAddr, usize>,
+    /// The cookies this node handed out, and when each was baked.
+    jar: CookieJar,
+    /// The initiation allowance of each source the responder saw.
+    allowance: HashMap<SocketAddr, Bucket>,
+    /// When the engine last admitted an unverified initiation; the
+    /// one-second budget over every source.
+    unverified: VecDeque<Instant>,
     token_cache: TokenCache,
     discovery_limiter: HashMap<DiscoveryKey, Instant>,
     actions: Vec<Action>,
@@ -87,6 +150,13 @@ struct Peer {
     neighbor: Option<NeighborFacts>,
     session: Option<Session>,
     pending: Option<PendingInit>,
+    /// The cookie this node holds from the peer, and when it arrived.
+    cookie: Option<([u8; sizes::COOKIE], Instant)>,
+    /// Consecutive data attempts from the endpoint that failed every
+    /// counter candidate and parsed as no control message.
+    data_failures: u32,
+    /// While set, data attempts from the endpoint are skipped.
+    penalty_until: Option<Instant>,
     rekey_at: Instant,
 }
 
@@ -102,6 +172,66 @@ struct PendingInit {
     bytes: Vec<u8>,
     deadline: Instant,
     retries_left: u32,
+}
+
+/// The cookies a responder baked, newest last, each with its birth
+/// time. A cookie tag verifies against any cookie still young enough,
+/// so an initiator that received one just before a rotation finishes
+/// its handshake.
+#[derive(Debug, Default)]
+struct CookieJar {
+    cookies: VecDeque<([u8; sizes::COOKIE], Instant)>,
+}
+
+impl CookieJar {
+    /// The cookie a cookie reply hands out, baking a fresh one when
+    /// the current cookie aged past the rotation.
+    fn bake(&mut self, identity: &PeerId, now: Instant) -> [u8; sizes::COOKIE] {
+        let fresh = self
+            .cookies
+            .back()
+            .is_none_or(|&(_, baked)| now.duration_since(baked) >= COOKIE_ROTATION);
+        if fresh {
+            let nonce = crypto::fresh_cookie_nonce();
+            let cookie = crypto::bake_cookie(identity, &nonce);
+            self.cookies.push_back((cookie, now));
+            while self.cookies.len() > COOKIE_RING {
+                self.cookies.pop_front();
+            }
+        }
+        self.cookies
+            .back()
+            .map(|&(cookie, _)| cookie)
+            .expect("the jar baked or kept a cookie")
+    }
+
+    /// Whether the cookie tag of a message carries a cookie this jar
+    /// baked: the HMAC of the message under a live cookie. The newest
+    /// cookie comes first, and the check stops at the first cookie past
+    /// its lifetime — every older one is older still.
+    fn verifies(&self, tag: &[u8; sizes::HANDSHAKE_MAC], message: &[u8], now: Instant) -> bool {
+        if tag.iter().all(|byte| *byte == 0) {
+            return false;
+        }
+        self.cookies
+            .iter()
+            .rev()
+            .take_while(|entry| now.duration_since(entry.1) < 2 * COOKIE_TTL)
+            .any(|entry| crypto::initiation_mac2(&entry.0, message) == *tag)
+    }
+
+    /// Drop the cookies an initiator has long forgotten.
+    fn prune(&mut self, now: Instant) {
+        self.cookies
+            .retain(|&(_, baked)| now.duration_since(baked) < 2 * COOKIE_TTL);
+    }
+}
+
+/// The initiation allowance of one source address: a token bucket.
+#[derive(Debug)]
+struct Bucket {
+    tokens: u32,
+    last_refill: Instant,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -153,7 +283,8 @@ impl Engine {
         let our_id = secrets.identity();
         let mut peers = Vec::with_capacity(config.peers.len());
         let mut ids = HashSet::new();
-        for peer in &config.peers {
+        let mut endpoint_peers = HashMap::with_capacity(config.peers.len());
+        for (idx, peer) in config.peers.iter().enumerate() {
             if peer.id == our_id {
                 return Err(Error::config(
                     "the peer list contains this node's own identity",
@@ -163,12 +294,18 @@ impl Engine {
                 return Err(Error::config("duplicate peer identity"));
             }
             let keys = PeerKeys::parse(&peer.id, &peer.kem, peer.endpoint)?;
+            if let Some(endpoint) = peer.endpoint {
+                endpoint_peers.insert(endpoint, idx);
+            }
             peers.push(Peer {
                 keys,
                 endpoint: peer.endpoint,
                 neighbor: None,
                 session: None,
                 pending: None,
+                cookie: None,
+                data_failures: 0,
+                penalty_until: None,
                 rekey_at: Instant::now(),
             });
         }
@@ -180,6 +317,10 @@ impl Engine {
             peers,
             mac_to_peer: HashMap::new(),
             ip_to_mac: HashMap::new(),
+            endpoint_peers,
+            jar: CookieJar::default(),
+            allowance: HashMap::new(),
+            unverified: VecDeque::new(),
             token_cache: TokenCache::new(),
             discovery_limiter: HashMap::new(),
             actions: Vec::new(),
@@ -226,18 +367,58 @@ impl Engine {
         // first; a rekey initiation arrives from that same address,
         // and only a data attempt that fails every counter candidate
         // falls through to control parsing.
-        let Some(idx) = self
-            .peers
-            .iter()
-            .position(|p| p.endpoint == Some(from) && p.session.is_some())
-        else {
+        let Some(idx) = self.peer_by_endpoint(from) else {
             self.dispatch_control(now, from, bytes);
             return;
         };
-        if self.try_deliver_data(idx, bytes) {
+        // An endpoint past its failure count sits out its penalty
+        // window: the data attempt is skipped, and the control parse
+        // still runs, so a re-handshake still lands and ends the
+        // penalty.
+        if self.penalty_engaged(idx, now) {
+            self.dispatch_control(now, from, bytes);
             return;
         }
-        self.dispatch_control(now, from, bytes);
+        if self.try_deliver_data(idx, bytes) {
+            self.clear_data_failures(idx);
+            return;
+        }
+        if is_control_discriminator(bytes) {
+            self.dispatch_control(now, from, bytes);
+            return;
+        }
+        self.note_data_failure(idx, now);
+    }
+
+    /// The peer a datagram from `from` belongs to, when that peer
+    /// holds a session. The endpoint map answers the common case in
+    /// one lookup; its entry names the peer that last roamed onto the
+    /// address, so a stale entry falls back to the walk.
+    fn peer_by_endpoint(&self, from: SocketAddr) -> Option<usize> {
+        if let Some(&idx) = self.endpoint_peers.get(&from) {
+            let peer = &self.peers[idx];
+            if peer.endpoint == Some(from) && peer.session.is_some() {
+                return Some(idx);
+            }
+        }
+        self.peers
+            .iter()
+            .position(|p| p.endpoint == Some(from) && p.session.is_some())
+    }
+
+    /// Record a peer's new endpoint in the dispatch map.
+    fn set_endpoint(&mut self, idx: usize, from: SocketAddr) {
+        if let Some(old) = self.peers[idx].endpoint {
+            if self
+                .endpoint_peers
+                .get(&old)
+                .is_some_and(|&mapped| mapped == idx)
+            {
+                self.endpoint_peers.remove(&old);
+            }
+        }
+        self.peers[idx].endpoint = Some(from);
+        self.endpoint_peers.insert(from, idx);
     }
 
     /// Route a packet by its first byte as a control message.
@@ -245,6 +426,7 @@ impl Engine {
         match bytes.first() {
             Some(&wire::MSG_INITIATION) => self.on_initiation(now, from, bytes),
             Some(&wire::MSG_RESPONSE) => self.on_response(now, from, bytes),
+            Some(&wire::MSG_COOKIE_REPLY) => self.on_cookie_reply(now, from, bytes),
             _ => trace!("drop: neither a parsable control message nor decryptable data"),
         }
     }
@@ -393,17 +575,37 @@ impl Engine {
     }
 
     /// Advance timers: pending retries, retry expiry, and the periodic
-    /// re-handshake.
+    /// re-handshake. The tick also reclaims the state the return-routability
+    /// machinery tracks: cookies an initiator has forgotten, allowance
+    /// entries of sources gone quiet, and the one-second budget window.
     pub fn on_tick(&mut self, now: Instant) {
         for idx in 0..self.peers.len() {
             self.step_pending(idx, now);
             self.step_rekey(idx, now);
         }
+        self.jar.prune(now);
+        self.allowance
+            .retain(|_, bucket| now.duration_since(bucket.last_refill) < ALLOWANCE_IDLE);
+        while self
+            .unverified
+            .front()
+            .is_some_and(|admitted| now.duration_since(*admitted) >= Duration::from_secs(1))
+        {
+            self.unverified.pop_front();
+        }
     }
 
-    /// Drain the actions the engine buffered.
+    /// Drain the actions the engine buffered, taking ownership of
+    /// them.
     pub fn take_actions(&mut self) -> Vec<Action> {
         std::mem::take(&mut self.actions)
+    }
+
+    /// Drain the actions the engine buffered into an iteration that
+    /// leaves the buffer's capacity in place, for the daemon loop that
+    /// drains after every event.
+    pub fn drain_actions(&mut self) -> std::vec::Drain<'_, Action> {
+        self.actions.drain(..)
     }
 
     fn step_pending(&mut self, idx: usize, now: Instant) {
@@ -617,6 +819,12 @@ impl Engine {
                 return;
             }
         };
+        // The address tag costs one HMAC, so every message this node
+        // did not have in mind dies before any cryptographic work.
+        if initiation.mac1 != crypto::initiation_mac1(&self.secrets.identity(), bytes) {
+            trace!("drop: initiation address tag rejected");
+            return;
+        }
         let Some(idx) = self
             .peers
             .iter()
@@ -646,6 +854,15 @@ impl Engine {
             .is_some_and(|pending| pending.message.token < initiation.token)
         {
             trace!("drop: crossed initiation with the higher token");
+            return;
+        }
+        // Return routability: a valid cookie tag proves the claimed
+        // source received this node's cookie. Without one, the source
+        // spends its initiation allowance; a source past it receives
+        // a fresh cookie instead of the handshake.
+        let routable = self.jar.verifies(&initiation.mac2, bytes, now);
+        if !routable && !self.admit_unverified(from, now) {
+            self.answer_with_cookie(idx, from, &initiation, now);
             return;
         }
         let our_id = self.secrets.identity();
@@ -697,7 +914,7 @@ impl Engine {
             );
         }
         self.install_session(idx, keys, Role::Responder, initiation.token, now);
-        self.peers[idx].endpoint = Some(from);
+        self.set_endpoint(idx, from);
         self.install_neighbor_facts(idx, initiation.mac, initiation.addresses.addresses());
         self.token_cache.insert(initiation.token);
         self.peers[idx].pending = None;
@@ -771,7 +988,7 @@ impl Engine {
             return;
         }
         self.install_session(idx, keys, Role::Initiator, response.token, now);
-        self.peers[idx].endpoint = Some(from);
+        self.set_endpoint(idx, from);
         self.install_neighbor_facts(idx, response.mac, response.addresses.addresses());
         self.token_cache.insert(response.token);
         self.peers[idx].pending = None;
@@ -797,6 +1014,12 @@ impl Engine {
                 return;
             }
         };
+        // A cookie the peer handed this node rides the new initiation
+        // as its cookie tag, so a re-handshake under load crosses the
+        // limiter without the extra round.
+        let cookie = self.peers[idx]
+            .cookie
+            .filter(|&(_, received)| now.duration_since(received) < COOKIE_TTL);
         let our_id = self.secrets.identity();
         let mut message = Initiation::build(
             &secrets,
@@ -805,7 +1028,10 @@ impl Engine {
             AddressList(self.our_addresses.clone()),
         );
         message.sign(&self.secrets, &self.peers[idx].keys.id);
-        let bytes = message.encode();
+        let bytes = message.encode(
+            &self.peers[idx].keys.id,
+            cookie.map(|(cookie, _)| cookie).as_ref(),
+        );
         self.peers[idx].pending = Some(PendingInit {
             secrets,
             message,
@@ -836,6 +1062,9 @@ impl Engine {
                 Role::Initiator => self.config.session.handshake_period,
                 Role::Responder => self.config.session.responder_period(),
             };
+        // A fresh session means fresh counters; whatever the old one's
+        // endpoint failed belongs to it.
+        self.clear_data_failures(idx);
         if replaced.is_some() {
             info!(
                 peer = hex::encode(self.peers[idx].keys.id),
@@ -856,8 +1085,15 @@ impl Engine {
             if let Some(old_mac) = old.mac {
                 self.mac_to_peer.remove(&old_mac);
             }
+            // A withdrawn address leaves the kernel cache with the
+            // entry this peer installed; an address another peer took
+            // over keeps its newer entry. A peer that declared no MAC
+            // installed no entries, and removes none.
             for ip in &old.addresses {
-                self.ip_to_mac.remove(ip);
+                if !addresses.contains(ip) && self.ip_to_mac.get(ip) == old.mac.as_ref() {
+                    self.ip_to_mac.remove(ip);
+                    self.actions.push(Action::RemoveNeighbor { ip: *ip });
+                }
             }
         }
         self.peers[idx].neighbor = Some(NeighborFacts {
@@ -877,6 +1113,163 @@ impl Engine {
             addresses = ?addresses,
             "neighbour facts updated"
         );
+    }
+
+    /// Spend one initiation of `from`'s allowance, and record the
+    /// admission against the one-second budget over every source.
+    ///
+    /// A source past its allowance, a map at capacity, or a global
+    /// budget spent returns `false`, and the caller demands return
+    /// routability instead of doing the cryptographic work.
+    fn admit_unverified(&mut self, from: SocketAddr, now: Instant) -> bool {
+        while self
+            .unverified
+            .front()
+            .is_some_and(|admitted| now.duration_since(*admitted) >= Duration::from_secs(1))
+        {
+            self.unverified.pop_front();
+        }
+        if self.unverified.len() >= GLOBAL_UNVERIFIED_BUDGET {
+            return false;
+        }
+        if !self.allowance.contains_key(&from) && self.allowance.len() >= ALLOWANCE_CAP {
+            return false;
+        }
+        let bucket = self.allowance.entry(from).or_insert(Bucket {
+            tokens: ALLOWANCE_BURST,
+            last_refill: now,
+        });
+        let elapsed = now.saturating_duration_since(bucket.last_refill);
+        let gained = u32::try_from(elapsed.as_millis() / ALLOWANCE_REFILL.as_millis())
+            .expect("a duration cannot gain more tokens than the bucket holds");
+        bucket.tokens = (bucket.tokens + gained).min(ALLOWANCE_BURST);
+        bucket.last_refill = now;
+        if bucket.tokens == 0 {
+            return false;
+        }
+        bucket.tokens -= 1;
+        self.unverified.push_back(now);
+        true
+    }
+
+    /// Answer an initiation with a cookie: bake one, seal it under the
+    /// key the initiation's address tag names, and send the reply to
+    /// the claimed source. Only a source that receives the reply — and
+    /// therefore speaks from its own address — can hand the cookie back.
+    fn answer_with_cookie(
+        &mut self,
+        idx: usize,
+        from: SocketAddr,
+        initiation: &Initiation,
+        now: Instant,
+    ) {
+        let identity = self.secrets.identity();
+        let cookie = self.jar.bake(&identity, now);
+        let (nonce, sealed) = crypto::seal_cookie(&cookie, &initiation.mac1);
+        let reply = CookieReply {
+            token: initiation.token,
+            nonce,
+            sealed,
+        };
+        info!(
+            peer = hex::encode(self.peers[idx].keys.id),
+            endpoint = %from,
+            "initiation held back; the cookie reply asks for return routability"
+        );
+        self.actions.push(Action::SendPacket {
+            to: from,
+            bytes: reply.encode(),
+        });
+    }
+
+    /// Handle one cookie reply: the responder this initiation named
+    /// holds it back and demands proof the claimed source receives
+    /// traffic there.
+    ///
+    /// The reply matches the pending initiation by its token. The
+    /// pending message's own address tag names the key that opens the
+    /// sealed cookie, so a reply a party other than the responder sent
+    /// fails the tag. The cookie that survives fills the pending
+    /// message's cookie tag, and the message leaves at once rather than
+    /// waiting for the retry timer.
+    fn on_cookie_reply(&mut self, now: Instant, from: SocketAddr, bytes: &[u8]) {
+        let reply = match CookieReply::decode(bytes) {
+            Ok(reply) => reply,
+            Err(error) => {
+                debug!(%error, "drop: malformed cookie reply");
+                return;
+            }
+        };
+        let Some(idx) = self.peers.iter().position(|p| {
+            p.pending
+                .as_ref()
+                .is_some_and(|pending| pending.message.token == reply.token)
+        }) else {
+            trace!("drop: cookie reply matches no pending handshake");
+            return;
+        };
+        let pending = self.peers[idx].pending.as_ref().expect("checked above");
+        let tail = pending.bytes.len() - 2 * sizes::HANDSHAKE_MAC;
+        let mut address_tag = [0u8; sizes::HANDSHAKE_MAC];
+        address_tag.copy_from_slice(&pending.bytes[tail..tail + sizes::HANDSHAKE_MAC]);
+        let Some(cookie) = crypto::open_cookie_reply(&address_tag, &reply.nonce, &reply.sealed)
+        else {
+            debug!(
+                peer = hex::encode(self.peers[idx].keys.id),
+                from = %from,
+                "drop: cookie reply failed its tag"
+            );
+            return;
+        };
+        self.peers[idx].cookie = Some((cookie, now));
+        let Some(to) = self.peers[idx].endpoint else {
+            trace!("drop: cookie with no endpoint to answer");
+            return;
+        };
+        let peer = hex::encode(self.peers[idx].keys.id);
+        // Fill the cookie tag of the pending message and send it again.
+        let pending = self.peers[idx].pending.as_mut().expect("checked above");
+        let tail = pending.bytes.len() - sizes::HANDSHAKE_MAC;
+        pending.bytes[tail..].fill(0);
+        let mac2 = crypto::initiation_mac2(&cookie, &pending.bytes);
+        pending.bytes[tail..].copy_from_slice(&mac2);
+        pending.message.mac2 = mac2;
+        debug!(
+            %peer,
+            endpoint = %to,
+            "cookie received; initiation resent with its cookie tag"
+        );
+        self.actions.push(Action::SendPacket {
+            to,
+            bytes: pending.bytes.clone(),
+        });
+    }
+
+    /// Count one more data failure from a peer's endpoint and engage
+    /// the penalty once the failures pass the threshold.
+    fn note_data_failure(&mut self, idx: usize, now: Instant) {
+        self.peers[idx].data_failures += 1;
+        if self.peers[idx].data_failures >= DATA_FAILURES_BEFORE_PENALTY {
+            self.peers[idx].penalty_until = Some(now + DATA_PENALTY_PERIOD);
+            debug!(
+                peer = hex::encode(self.peers[idx].keys.id),
+                "drop: data attempts from the endpoint now skip the decryption"
+            );
+        }
+    }
+
+    /// Whether the endpoint of peer `idx` sits out its penalty window.
+    fn penalty_engaged(&self, idx: usize, now: Instant) -> bool {
+        self.peers[idx]
+            .penalty_until
+            .is_some_and(|until| now < until)
+    }
+
+    /// Forget the endpoint's failures: one delivered packet or one
+    /// fresh session pays for them all.
+    fn clear_data_failures(&mut self, idx: usize) {
+        self.peers[idx].data_failures = 0;
+        self.peers[idx].penalty_until = None;
     }
 
     fn trigger_discovery(&mut self, now: Instant, key: DiscoveryKey) {
@@ -903,4 +1296,14 @@ impl std::fmt::Debug for Engine {
             .field("peers", &self.peers.len())
             .finish_non_exhaustive()
     }
+}
+
+/// Whether a packet's first byte names a control message. A packet
+/// that decrypts as no data and parses as no control message is the
+/// work of nobody the engine knows: its source pays one failure.
+fn is_control_discriminator(bytes: &[u8]) -> bool {
+    matches!(
+        bytes.first(),
+        Some(&wire::MSG_INITIATION | &wire::MSG_RESPONSE | &wire::MSG_COOKIE_REPLY)
+    )
 }

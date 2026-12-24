@@ -6,6 +6,31 @@ versioning.
 
 ## Unreleased
 
+### Fixed
+
+- The GSO split of a super-frame on a path without the merge built
+  sub-frames no receiver accepted: each carried the IP length and the
+  partial transport checksum of the whole super-frame. The split now
+  rewrites the IP length, the IPv4 header checksum, and the full TCP
+  checksum per sub-frame, following RFC 793 and RFC 8200 section 8.1,
+  and only TCP GSO splits.
+- The TAP reader's buffer truncated the largest TSO super-frame the
+  kernel hands over in place. The buffer now covers the super-frame
+  plus its virtio net header.
+- The micro-benchmark workflow failed before any measurement ran:
+  `cargo bench --workspace` also runs the unit-test binaries, whose
+  libtest harness rejects criterion's `--quick`. The workflow now
+  selects the bench target alone.
+- The userspace-WireGuard step of the benchmark workflow cloned a
+  dead import path and skipped the test; it now clones the repository
+  mirror and builds the binary.
+- A saturated underlay could lose a whole send group to `ENOBUFS` and
+  a gap past the counter window silenced the session until the next
+  rekey. The send retries a refused group a bounded number of times,
+  and the sockets carry deeper buffers, which the Linux bind raises
+  past the kernel's per-socket clamp under the capability the daemon
+  holds anyway.
+
 ### Added
 
 - Protocol specification: handshake, headerless data packets, roaming,
@@ -71,6 +96,54 @@ versioning.
   workflow runs it and the criterion micro benchmarks of the seal and
   open paths. The candidate walk of the receive window no longer
   allocates the candidate vector per packet.
+- The macOS and Windows interface layers, one real layer-2 device
+  each. macOS crosses a pair of the kernel's fake Ethernet interfaces
+  — the driver-specific peer command of `bsd/net/if_fake.c` — with
+  the public end carrying the overlay's MAC, addresses, and routes
+  and the address-less service end carrying the daemon's I/O: one
+  BPF read drains every frame the store holds — a batch, where the
+  `utun` device gave one packet per read — and one `AF_NDRV` write
+  injects each frame the engine queued. Windows opens the TAP adapter
+  of the `tap-windows6` driver, a real Ethernet adapter: the daemon
+  finds it by the connection name, creates one through the setup API
+  when the driver is installed, applies the configured MAC through
+  the driver's registry keyword and one adapter restart, and assigns
+  IPv4 and IPv6 addresses over `netsh`. Without the driver the layer
+  falls back to the Wintun adapter — a layer-3 TUN device — through
+  `mlan::platform::packet_device`: the Ethernet header is synthesized
+  around every packet from the next hop of the kernel routes that
+  point at the adapter and stripped on the way back, the fallback's
+  interface MAC is synthetic, and the overlay between peers stays
+  layer 2 either way. The layers carry unit tests that run on their
+  targets in the cross-platform CI job, and the fallback assigns IPv4
+  addresses only.
+- A criterion benchmark of the daemon path: two drive loops over
+  loopback UDP sockets and mock interfaces measure the payload rate
+  without the platform device. A run that loses datagrams ends at a
+  bounded silence, and the rate covers the frames that crossed.
+- Return routability for initiations, in the style of the WireGuard
+  cookie exchange. Every initiation ends with an address tag — an
+  HMAC keyed by the responder's identity over the message — that
+  costs one HMAC to check and drops every message not addressed to
+  the node before any cryptographic work. A source that presents no
+  cookie spends a per-address allowance of sixteen initiations and a
+  global budget of sixty-four per second; past either, the responder
+  answers with a cookie reply sealed under the address tag, and only
+  a source that receives it completes the handshake. The initiator
+  keeps the cookie for two minutes and the responder remembers it for
+  twice that, so a later handshake under load carries a valid cookie
+  tag and skips the round. The protocol version rises to 3.
+- A source penalty after failed data decryptions: a packet from a
+  session's endpoint that decrypts as no data and parses as no
+  control message is the work of nobody the engine knows, and each
+  cost the receiver a window's worth of failed AES-GCM tags.
+  Thirty-two of them from one endpoint skip the data attempt for one
+  second; the control parse still runs, and a delivered packet or a
+  fresh session clears the count.
+- Neighbour entry reconciliation: a peer that withdraws an address in
+  a later handshake — by restarting with a shorter address list —
+  takes its kernel neighbour entry with it, over netlink on Linux
+  and from the packet-device index on the layer-3 platforms.
 
 ### Fixed
 
@@ -106,5 +179,29 @@ versioning.
   the new stack (`rust-version` in `Cargo.toml`).
 - Updated the GitHub Actions used by the workflows to their current
   major versions.
+- The engine takes one event per underlay receive burst and one per
+  interface drain, keeps its outgoing datagram group across events,
+  and dispatches each datagram from an endpoint map whose entries the
+  roaming paths keep current. The interface forwarder batches the
+  frames the reader queued into one engine event, so a burst of
+  overlay traffic costs one channel hop and one clock reading per
+  batch instead of per frame.
+- The traffic key keeps its AES-256 key schedule from handshake time.
+  The seal encrypts in place with the tag in the reserved tail, and
+  the open decrypts one copy of the packet in place across the
+  candidate counters, so the data path builds no cipher schedule per
+  packet and copies the ciphertext once.
+- The packet-device platforms synthesize the frame's destination from
+  the route's next hop, not from the packet's destination address. A
+  kernel with a layer-2 device resolves the next hop before it writes
+  a frame — the gateway of the covering route, or the destination
+  itself on a direct route — and the adaptation now does the same:
+  each platform reads the kernel routes that point at the device into
+  a shared table (the routing `sysctl` on macOS, the IP Helper table
+  on Windows, refreshed once a second) and maps the hop through the
+  neighbour index. A routed next hop such as
+  `192.168.1.0/24 via fe80::abcd` now reaches the peer that declared
+  `fe80::abcd` with the destination intact, so the far side routes or
+  forwards the packet, where the address-keyed synthesis dropped it.
 
 [Keep a Changelog]: https://keepachangelog.com/en/1.1.0/
