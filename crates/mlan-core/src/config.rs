@@ -80,12 +80,16 @@ impl NodeConfig {
     }
 
     /// The largest overlay MTU the giant path serves: the largest
-    /// header budget in use, subtracted from the largest IP datagram.
+    /// header budget in use and the giant headroom, subtracted from
+    /// the largest IP datagram. The headroom keeps the largest giant
+    /// datagram below the 16-bit length boundary, where aggregation
+    /// layers between the two ends refuse datagrams silently. See
+    /// `GIANT_PATH_HEADROOM`.
     pub fn giant_overlay_mtu(&self) -> u16 {
         let budget = self
             .header_budget_in_use()
             .unwrap_or(crate::OFFLOAD_OVERLAY_HEADER_BUDGET_V4);
-        crate::MAX_IP_DATAGRAM.saturating_sub(budget)
+        crate::MAX_IP_DATAGRAM.saturating_sub(budget + crate::GIANT_PATH_HEADROOM)
     }
 
     /// The largest header budget over the underlay addresses this node
@@ -301,5 +305,35 @@ mod tests {
         let mut config = config(vec![IpAddr::V6(Ipv6Addr::UNSPECIFIED)], Vec::new());
         config.underlay.mtu = 40;
         assert_eq!(config.overlay_mtu(), 0);
+    }
+
+    #[test]
+    fn the_giant_cap_keeps_headroom_below_the_ip_limit() {
+        let mut config = config(
+            vec![IpAddr::V4(Ipv4Addr::UNSPECIFIED)],
+            vec![Some(v4_endpoint())],
+        );
+        config.interface.offload = true;
+        assert_eq!(
+            config.giant_overlay_mtu(),
+            crate::MAX_IP_DATAGRAM
+                - crate::OFFLOAD_OVERLAY_HEADER_BUDGET_V4
+                - crate::GIANT_PATH_HEADROOM
+        );
+    }
+
+    #[test]
+    fn the_giant_cap_of_the_v6_family_stays_below_the_ip_limit() {
+        let mut config = config(
+            vec![IpAddr::V6(Ipv6Addr::UNSPECIFIED)],
+            vec![Some(v6_endpoint())],
+        );
+        config.interface.offload = true;
+        assert_eq!(
+            config.giant_overlay_mtu(),
+            crate::MAX_IP_DATAGRAM
+                - crate::OFFLOAD_OVERLAY_HEADER_BUDGET_V6
+                - crate::GIANT_PATH_HEADROOM
+        );
     }
 }

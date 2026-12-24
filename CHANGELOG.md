@@ -20,6 +20,11 @@ versioning.
   super-frame that carries a SYN segment, following the kernel's GSO
   segmentation, RFC 793, and RFC 8200 section 8.1, so the receiver's
   GRO merges the sub-frames back.
+- The giant overlay MTU capped at the largest IP datagram exactly:
+  a datagram that fills the whole 16-bit length dies silently on
+  aggregation layers between the two ends, where no probe of the
+  endpoints sees it. The cap now keeps a headroom of 128 bytes below
+  the boundary.
 - The TAP reader's buffer truncated the largest TSO super-frame the
   kernel hands over in place. The buffer now covers the super-frame
   plus its virtio net header.

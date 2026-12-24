@@ -71,6 +71,15 @@ pub fn underlay_header_budget(addr: IpAddr) -> u16 {
 /// Length` field is 16 bits.
 pub const MAX_IP_DATAGRAM: u16 = 65535;
 
+/// Bytes the giant path keeps off the largest IP datagram. Layers
+/// between the two ends — veth aggregation, merge offloads, further
+/// encapsulation — commonly refuse a datagram that fills the whole
+/// 16-bit length, and a refused giant datagram dies silently mid-path
+/// where no probe of the two ends sees it. The headroom keeps the
+/// giant overlay MTU away from that boundary; it costs a fraction of a
+/// percent of super-frame size.
+pub const GIANT_PATH_HEADROOM: u16 = 128;
+
 /// The header budget of one underlay address for the offload form: the
 /// IP header its family spends, UDP, the `EtherType`, the AES-GCM tag,
 /// and the 11 bytes a frame with offload metadata adds to the
@@ -81,13 +90,17 @@ pub const OFFLOAD_OVERLAY_HEADER_BUDGET_V4: u16 = OVERLAY_HEADER_BUDGET_V4 + 11;
 pub const OFFLOAD_OVERLAY_HEADER_BUDGET_V6: u16 = OVERLAY_HEADER_BUDGET_V6 + 11;
 
 /// The largest overlay MTU the giant path serves toward one underlay
-/// family: the largest IP datagram minus the offload header budget,
-/// which bounds the frame a marked unicast packet of the giant size
-/// reconstructs.
+/// family: the largest IP datagram minus the offload header budget and
+/// the giant headroom, which bounds the frame a marked unicast packet
+/// of the giant size reconstructs.
 pub fn giant_frame_budget(addr: IpAddr) -> u16 {
     match addr {
-        IpAddr::V4(_) => MAX_IP_DATAGRAM - OFFLOAD_OVERLAY_HEADER_BUDGET_V4,
-        IpAddr::V6(_) => MAX_IP_DATAGRAM - OFFLOAD_OVERLAY_HEADER_BUDGET_V6,
+        IpAddr::V4(_) => {
+            MAX_IP_DATAGRAM.saturating_sub(OFFLOAD_OVERLAY_HEADER_BUDGET_V4 + GIANT_PATH_HEADROOM)
+        }
+        IpAddr::V6(_) => {
+            MAX_IP_DATAGRAM.saturating_sub(OFFLOAD_OVERLAY_HEADER_BUDGET_V6 + GIANT_PATH_HEADROOM)
+        }
     }
 }
 
