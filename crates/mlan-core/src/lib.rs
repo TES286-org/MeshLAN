@@ -119,4 +119,11 @@ pub mod sizes {
     pub const CONFIRM: usize = 16;
     /// Handshake token.
     pub const TOKEN: usize = 32;
+    /// One of the two authentication tags an initiation carries: the
+    /// address tag and the cookie tag.
+    pub const HANDSHAKE_MAC: usize = 16;
+    /// The return-routability cookie a responder hands an initiator.
+    pub const COOKIE: usize = 16;
+    /// The nonce that seals one cookie reply.
+    pub const COOKIE_NONCE: usize = 12;
 }

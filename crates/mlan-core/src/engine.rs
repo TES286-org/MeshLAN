@@ -19,10 +19,10 @@ use crate::session::{Role, Session};
 use crate::wire::{self, AddressList, Initiation, Response, ResponseFields};
 use crate::{arp, ndp, sizes, Error, Mac, NodeConfig, PeerId, Token};
 
-/// How many declared addresses a handshake may carry. More than this
-/// would let an initiation exceed a 1500-byte underlay datagram; see
-/// `docs/PROTOCOL.md`.
-pub const MAX_DECLARED_ADDRESSES: usize = 12;
+/// How many declared addresses a handshake may carry. The initiation
+/// ends with its two authentication tags, and more addresses than this
+/// would exceed a 1500-byte underlay datagram; see `docs/PROTOCOL.md`.
+pub const MAX_DECLARED_ADDRESSES: usize = 10;
 
 /// How long a discovery trigger stays quiet for the same destination,
 /// so kernel retries do not cause handshake storms.
@@ -849,7 +849,7 @@ impl Engine {
             AddressList(self.our_addresses.clone()),
         );
         message.sign(&self.secrets, &self.peers[idx].keys.id);
-        let bytes = message.encode();
+        let bytes = message.encode(&self.peers[idx].keys.id, None);
         self.peers[idx].pending = Some(PendingInit {
             secrets,
             message,

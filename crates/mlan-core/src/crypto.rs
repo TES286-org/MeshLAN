@@ -36,6 +36,12 @@ mod labels {
     pub const RESPOND: &[u8] = b"MeshLAN-v1 respond traffic";
     /// Confirmation MAC key.
     pub const CONFIRM: &[u8] = b"MeshLAN-v1 confirmation";
+    /// The key of the address tag of an initiation.
+    pub const MAC: &[u8] = b"MeshLAN-v1 initiation mac key";
+    /// The cookie a responder bakes.
+    pub const COOKIE: &[u8] = b"MeshLAN-v1 cookie";
+    /// The key that seals one cookie reply.
+    pub const COOKIE_REPLY: &[u8] = b"MeshLAN-v1 cookie reply key";
 }
 
 /// The long-term key material of one node.
@@ -434,6 +440,152 @@ pub fn fresh_token() -> Token {
     token
 }
 
+/// Generate a fresh cookie-reply nonce.
+fn fresh_cookie_nonce() -> [u8; sizes::COOKIE_NONCE] {
+    let mut nonce = [0u8; sizes::COOKIE_NONCE];
+    OsRng.try_fill_bytes(&mut nonce).expect("system rng");
+    nonce
+}
+
+/// The address tag of an initiation: the first 16 bytes of
+/// HMAC-SHA-256 keyed by the responder's identity, over the whole
+/// message with both authentication tags zeroed.
+///
+/// The key depends only on public material, so anyone can compute the
+/// tag; what it proves is that the message names this responder and
+/// reaches it unmodified. The message ends with the two tag fields, so
+/// the MAC streams the bytes before them and feeds the zeroed tail
+/// without copying the message.
+pub fn initiation_mac1(responder: &PeerId, message: &[u8]) -> [u8; sizes::HANDSHAKE_MAC] {
+    let tail = sizes::HANDSHAKE_MAC * 2;
+    let mut mac = <Hmac<Sha256>>::new_from_slice(&mac_key(responder)).expect("hmac");
+    mac.update(&message[..message.len() - tail]);
+    mac.update(&[0u8; 2 * sizes::HANDSHAKE_MAC]);
+    truncated(mac)
+}
+
+/// The cookie tag of an initiation: the first 16 bytes of
+/// HMAC-SHA-256 keyed by the cookie, over the whole message with the
+/// cookie tag zeroed — the address tag stands filled.
+///
+/// The tag proves the source of the message received the cookie from
+/// the responder; see `docs/PROTOCOL.md`.
+pub fn initiation_mac2(cookie: &[u8; sizes::COOKIE], message: &[u8]) -> [u8; sizes::HANDSHAKE_MAC] {
+    let tail = sizes::HANDSHAKE_MAC;
+    let mut mac = <Hmac<Sha256>>::new_from_slice(cookie).expect("hmac");
+    mac.update(&message[..message.len() - tail]);
+    mac.update(&[0u8; sizes::HANDSHAKE_MAC]);
+    truncated(mac)
+}
+
+/// The key of the address tag: SHA-256 of the label and the
+/// responder's identity.
+fn mac_key(responder: &PeerId) -> [u8; sizes::AES_KEY] {
+    let mut hash = Sha256::new();
+    hash.update(labels::MAC);
+    hash.update(responder);
+    let mut key = [0u8; sizes::AES_KEY];
+    key.copy_from_slice(&hash.finalize());
+    key
+}
+
+/// Bake one cookie: SHA-256 of the label, this node's identity, and
+/// the reply nonce, truncated to 16 bytes.
+///
+/// The identity and the nonce bind the cookie to this responder and
+/// this one reply, so a cookie of another node serves nowhere else.
+pub fn bake_cookie(identity: &PeerId, nonce: &[u8; sizes::COOKIE_NONCE]) -> [u8; sizes::COOKIE] {
+    let mut hash = Sha256::new();
+    hash.update(labels::COOKIE);
+    hash.update(identity);
+    hash.update(nonce);
+    let mut cookie = [0u8; sizes::COOKIE];
+    cookie.copy_from_slice(&hash.finalize()[..sizes::COOKIE]);
+    cookie
+}
+
+/// The AES-256 key that seals one cookie reply: SHA-256 of the label
+/// and the address tag of the initiation the reply answers.
+///
+/// The initiator that computed that address tag knows it, so it
+/// derives the same key; a party that never saw the initiation cannot
+/// open the reply.
+fn cookie_reply_key(address_tag: &[u8; sizes::HANDSHAKE_MAC]) -> [u8; sizes::AES_KEY] {
+    let mut hash = Sha256::new();
+    hash.update(labels::COOKIE_REPLY);
+    hash.update(address_tag);
+    let mut key = [0u8; sizes::AES_KEY];
+    key.copy_from_slice(&hash.finalize());
+    key
+}
+
+/// Seal one cookie reply: the cookie under AES-256-GCM with the reply
+/// nonce, keyed by the address tag of the answered initiation.
+///
+/// Returns the 32-byte ciphertext: the encrypted cookie plus the tag.
+pub fn seal_cookie_reply(
+    identity: &PeerId,
+    address_tag: &[u8; sizes::HANDSHAKE_MAC],
+) -> (
+    [u8; sizes::COOKIE_NONCE],
+    [u8; sizes::COOKIE + sizes::AES_TAG],
+) {
+    let nonce = fresh_cookie_nonce();
+    let cookie = bake_cookie(identity, &nonce);
+    let key = cookie_reply_key(address_tag);
+    let cipher = Aes256Gcm::new_from_slice(&key).expect("the cookie reply key length");
+    let mut sealed = [0u8; sizes::COOKIE + sizes::AES_TAG];
+    sealed[..sizes::COOKIE].copy_from_slice(&cookie);
+    let tag = cipher
+        .encrypt_inout_detached(
+            &Nonce::from(nonce),
+            b"",
+            InOutBuf::from(&mut sealed[..sizes::COOKIE]),
+        )
+        .expect("aes-gcm encryption cannot fail with a valid key and nonce");
+    sealed[sizes::COOKIE..].copy_from_slice(tag.as_slice());
+    (nonce, sealed)
+}
+
+/// Open one cookie reply: the cookie under the key the address tag of
+/// the sent initiation names. Returns `None` when the reply's tag
+/// rejects it.
+pub fn open_cookie_reply(
+    address_tag: &[u8; sizes::HANDSHAKE_MAC],
+    nonce: &[u8; sizes::COOKIE_NONCE],
+    sealed: &[u8],
+) -> Option<[u8; sizes::COOKIE]> {
+    if sealed.len() != sizes::COOKIE + sizes::AES_TAG {
+        return None;
+    }
+    let key = cookie_reply_key(address_tag);
+    let cipher = Aes256Gcm::new_from_slice(&key).expect("the cookie reply key length");
+    let mut buffer = [0u8; sizes::COOKIE + sizes::AES_TAG];
+    buffer.copy_from_slice(sealed);
+    let (message, tag) = buffer.split_at_mut(sizes::COOKIE);
+    let mut expected = [0u8; sizes::AES_TAG];
+    expected.copy_from_slice(tag);
+    cipher
+        .decrypt_inout_detached(
+            &Nonce::from(*nonce),
+            b"",
+            InOutBuf::from(&mut *message),
+            &Tag::<Aes256Gcm>::from(expected),
+        )
+        .ok()?;
+    let mut cookie = [0u8; sizes::COOKIE];
+    cookie.copy_from_slice(message);
+    Some(cookie)
+}
+
+/// The first 16 bytes of an HMAC-SHA-256 result.
+fn truncated(mac: Hmac<Sha256>) -> [u8; sizes::HANDSHAKE_MAC] {
+    let bytes = mac.finalize().into_bytes();
+    let mut out = [0u8; sizes::HANDSHAKE_MAC];
+    out.copy_from_slice(&bytes[..sizes::HANDSHAKE_MAC]);
+    out
+}
+
 impl std::fmt::Debug for InitiatorSecrets {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InitiatorSecrets").finish_non_exhaustive()
@@ -443,5 +595,84 @@ impl std::fmt::Debug for InitiatorSecrets {
 impl std::fmt::Debug for ResponderSecrets {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ResponderSecrets").finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_cookie_reply_round_trips_for_the_addressed_initiator() {
+        let identity = NodeSecrets::generate().identity();
+        let tag = [0x42u8; sizes::HANDSHAKE_MAC];
+        let (nonce, sealed) = seal_cookie_reply(&identity, &tag);
+        assert_eq!(
+            open_cookie_reply(&tag, &nonce, &sealed),
+            Some(bake_cookie(&identity, &nonce))
+        );
+    }
+
+    #[test]
+    fn a_cookie_reply_for_another_address_tag_stays_closed() {
+        let identity = NodeSecrets::generate().identity();
+        let (nonce, sealed) = seal_cookie_reply(&identity, &[0x42u8; sizes::HANDSHAKE_MAC]);
+        assert!(open_cookie_reply(&[0x00u8; sizes::HANDSHAKE_MAC], &nonce, &sealed).is_none());
+    }
+
+    #[test]
+    fn a_tampered_cookie_reply_stays_closed() {
+        let identity = NodeSecrets::generate().identity();
+        let tag = [0x42u8; sizes::HANDSHAKE_MAC];
+        let (nonce, mut sealed) = seal_cookie_reply(&identity, &tag);
+        sealed[0] ^= 1;
+        assert!(open_cookie_reply(&tag, &nonce, &sealed).is_none());
+    }
+
+    #[test]
+    fn a_short_cookie_reply_is_rejected() {
+        let identity = NodeSecrets::generate().identity();
+        let (_, sealed) = seal_cookie_reply(&identity, &[0x42u8; sizes::HANDSHAKE_MAC]);
+        assert!(open_cookie_reply(
+            &[0x42u8; sizes::HANDSHAKE_MAC],
+            &[0u8; sizes::COOKIE_NONCE],
+            &sealed[..sizes::COOKIE]
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn the_address_tag_rejects_another_responder() {
+        let one = [1u8; sizes::ED_PUB];
+        let two = [2u8; sizes::ED_PUB];
+        let message = b"a message that is long enough to matter".to_vec();
+        let tag = initiation_mac1(&one, &message);
+        let other = initiation_mac1(&two, &message);
+        assert_ne!(tag, other);
+    }
+
+    #[test]
+    fn the_address_tag_ignores_the_two_tag_fields() {
+        let responder = [1u8; sizes::ED_PUB];
+        let message = vec![7u8; 100];
+        // A filled tail and a zeroed one give the same tag, because the
+        // MAC reads the message with both tag fields zeroed.
+        let zeroed = initiation_mac1(&responder, &message);
+        let mut filled = message.clone();
+        filled[message.len() - 32..].fill(0xff);
+        assert_eq!(zeroed, initiation_mac1(&responder, &filled));
+    }
+
+    #[test]
+    fn the_cookie_tag_ignores_only_the_cookie_field() {
+        let cookie = [0x42u8; sizes::COOKIE];
+        let mut message = vec![7u8; 100];
+        let one = initiation_mac2(&cookie, &message);
+        // Changing the address-tag half of the tail changes the
+        // cookie tag, which MACs everything but the cookie field.
+        let start = message.len() - 32;
+        let end = message.len() - 16;
+        message[start..end].fill(0xff);
+        assert_ne!(one, initiation_mac2(&cookie, &message));
     }
 }
