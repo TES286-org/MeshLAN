@@ -778,7 +778,7 @@ mod tests {
                     addr: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 0)),
                     prefix: 24,
                 },
-                gateway: Some(IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0xab, 0xcd))),
+                gateway: Some(IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0xabcd))),
             }
         );
     }
@@ -803,7 +803,7 @@ mod tests {
     #[test]
     fn a_host_route_takes_the_full_length() {
         // No netmask: the prefix is the host length.
-        let addrs = 0x05; // dst | gateway
+        let addrs = 0x03; // dst | gateway
         let (header, message) = route_message(
             addrs,
             &[&sockaddr_v4([192, 0, 2, 77]), &sockaddr_v4([192, 0, 2, 9])],
