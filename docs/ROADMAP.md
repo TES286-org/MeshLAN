@@ -6,11 +6,16 @@ not scheduled; `docs/STATUS.md` records what is implemented.
 
 ## Platform layers
 
-- **IPv6 addresses on the Windows layer.** The Wintun layer assigns
-  IPv4 addresses only; IPv6 needs the IP Helper entry API.
-- **A Wintun smoke test with the library present.** The layer loads
-  `wintun.dll` and runs its session; a CI job that places the library
-  would prove the adapter beyond the compile check.
+- **A Windows smoke test with the TAP driver or the Wintun library
+  present.** Both devices need a component the hosted runners do not
+  install — the tap-windows6 driver in the store, `wintun.dll` on
+  disk — so the layers prove themselves through their unit tests
+  only. A runner that places either component would prove the
+  adapter beyond the compile and unit checks.
+- **IPv6 addresses on the Wintun fallback.** The TAP adapter assigns
+  IPv4 and IPv6 addresses over `netsh`; the Wintun fallback assigns
+  IPv4 through its library and skips IPv6 with a warning. The
+  fallback needs the IP Helper entry API for the other family.
 
 ## Transport features
 

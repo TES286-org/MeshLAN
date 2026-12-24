@@ -96,17 +96,27 @@ versioning.
   workflow runs it and the criterion micro benchmarks of the seal and
   open paths. The candidate walk of the receive window no longer
   allocates the candidate vector per packet.
-- The macOS and Windows interface layers. Neither system exposes a
-  layer-2 device the daemon could open — macOS carries its `utun`
-  kernel-control packets as IP datagrams behind a family header, and
-  the Windows standard is the Wintun adapter, a layer-3 TUN driver —
-  so the layers bridge the gap at the local edge through
+- The macOS and Windows interface layers, one real layer-2 device
+  each. macOS crosses a pair of the kernel's fake Ethernet interfaces
+  — the driver-specific peer command of `bsd/net/if_fake.c` — with
+  the public end carrying the overlay's MAC, addresses, and routes
+  and the address-less service end carrying the daemon's I/O: one
+  BPF read drains every frame the store holds — a batch, where the
+  `utun` device gave one packet per read — and one `AF_NDRV` write
+  injects each frame the engine queued. Windows opens the TAP adapter
+  of the `tap-windows6` driver, a real Ethernet adapter: the daemon
+  finds it by the connection name, creates one through the setup API
+  when the driver is installed, applies the configured MAC through
+  the driver's registry keyword and one adapter restart, and assigns
+  IPv4 and IPv6 addresses over `netsh`. Without the driver the layer
+  falls back to the Wintun adapter — a layer-3 TUN device — through
   `mlan::platform::packet_device`: the Ethernet header is synthesized
-  around every packet from the neighbour facts the engine installs
-  and stripped on the way back, the interface MAC is synthetic, and
-  the overlay between peers stays layer 2. The layers carry smoke
-  tests that run on their targets in the cross-platform CI job, and
-  Windows assigns IPv4 addresses only.
+  around every packet from the next hop of the kernel routes that
+  point at the adapter and stripped on the way back, the fallback's
+  interface MAC is synthetic, and the overlay between peers stays
+  layer 2 either way. The layers carry unit tests that run on their
+  targets in the cross-platform CI job, and the fallback assigns IPv4
+  addresses only.
 - A criterion benchmark of the daemon path: two drive loops over
   loopback UDP sockets and mock interfaces measure the payload rate
   without the platform device. A run that loses datagrams ends at a

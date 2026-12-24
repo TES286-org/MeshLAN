@@ -40,11 +40,15 @@ plans.
   time; the seal encrypts in place with the tag in the reserved tail,
   and the open decrypts one copy of the packet in place across the
   candidate counters.
-- The TAP reader's buffer covers the largest frame the kernel hands
-  over — a TSO super-frame plus its virtio net header — and the
-  daemon caps the device's GSO size at the largest frame one giant
-  data packet carries, turning TSO off when the kernel refuses the
-  cap.
+- The Linux TAP reader's buffer covers the largest frame the kernel
+  hands over — a TSO super-frame plus its virtio net header — and
+  the daemon caps the device's GSO size at the largest frame one
+  giant data packet carries, turning TSO off when the kernel refuses
+  the cap.
+- The macOS feth reader: one BPF read drains every frame the store
+  holds — the 128 KiB buffer carries dozens of full-size frames —
+  and one `AF_NDRV` write injects each frame the engine queued in
+  one pass.
 - A correct GSO split for the paths without the merge: every
   sub-frame stands alone with its own IP length and transport
   checksum, following RFC 793 and RFC 8200 section 8.1.
@@ -85,19 +89,22 @@ plans.
 | Platform | Runtime support | Notes |
 | --- | --- | --- |
 | Linux | full | TAP device, offloads, netlink setup, neighbour entries |
-| Windows | runs, packet device | Wintun adapter, route-aware Ethernet synthesis, IPv4 addresses |
-| macOS | runs, packet device | utun device, route-aware Ethernet synthesis, IPv4 and IPv6 addresses |
+| Windows | full with the TAP driver, layer-3 without it | tap-windows6 adapter, both address families; the Wintun fallback |
+| macOS | layer 2, no offloads | feth pair device, BPF and NDRV I/O, both address families |
 
 The pure protocol crate and its tests run on all three platforms.
-macOS exposes no layer-2 device the daemon could open, and the
-supported Windows tunnel adapter, Wintun, is layer 3, so their layers
-adapt the packet device to the engine's frames: the overlay between
-peers stays layer 2, and the Ethernet header is synthesized at the
-local edge — on the way in from the route's next hop, resolved from
-the kernel routes that point at the device, and stripped on the way
-out. The interface MAC is synthetic. Both carry no offloads,
-and Windows assigns IPv4 addresses only; see `docs/CONFIGURATION.md`
-for the Wintun library the Windows layer loads.
+Every platform opens a real Ethernet device: Linux its TAP, macOS a
+pair of the kernel's fake Ethernet interfaces, Windows the
+`tap-windows6` adapter — the kernel runs the whole Ethernet stack on
+each, so ARP and NDP requests reach the daemon as frames and the
+engine answers them from the neighbour facts the handshakes
+declared. The Windows driver arrives with the `OpenVPN` installer;
+without it the Windows layer falls back to the Wintun adapter, a
+layer-3 device whose edge synthesizes the Ethernet header with the
+frame's destination resolved from the route's next hop — see
+`docs/ARCHITECTURE.md`. Neither macOS nor the Windows devices carry
+offloads, and the driver accepts a locally administered unicast
+`interface.mac` only; see `docs/CONFIGURATION.md` for both installs.
 
 ## Not carried over the overlay
 

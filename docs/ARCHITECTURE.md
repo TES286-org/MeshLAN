@@ -135,38 +135,83 @@ taken. The TAP writer drains the frames the engine queued in one pass
 per writability, so a received burst costs one channel wait instead of
 one per frame.
 
-## The packet-device platforms: macOS and Windows
+## The platform devices
 
-The overlay protocol stays layer 2 between peers everywhere. The
-macOS and Windows interface layers, however, drive devices that
-carry IP packets, not Ethernet frames. The `utun` kernel-control
-socket of macOS prefixes every IP datagram with a four-byte
-address-family header, and the kernel exposes no TAP device. The
-Wintun adapter of Windows — the layer-3 tunnel device of the
-WireGuard project — hands bare IP packets to its session. Neither
-system offers the daemon a frame device, so the platform layers
-bridge the gap at the local edge: the wire, the sessions, and every
-peer still see pure Ethernet frames.
+The overlay protocol stays layer 2 between peers everywhere, and every
+platform opens a real Ethernet device for its end. Linux has its TAP
+device. macOS crosses a pair of the kernel's fake Ethernet
+interfaces: the driver-specific peer command crosses two `feth`
+clones — `IFT_ETHER` interfaces — so a frame one end transmits enters
+the other as input with its Ethernet header intact
+(`bsd/net/if_fake.c` of XNU). Windows opens the TAP adapter of the
+`tap-windows6` driver — the `tap0901` NDIS device of the `OpenVPN`
+project — which the kernel treats as a real Ethernet adapter.
+
+On a real Ethernet device the kernel resolves the next hop itself:
+ARP and NDP requests for the peer-declared addresses reach the daemon
+as frames over the device, the engine answers them from the neighbour
+facts the handshakes declared, and broadcast and multicast frames
+cross as frames. The Linux layer installs permanent kernel neighbour
+entries as well; macOS and Windows offer no entry the daemon could
+install without a subprocess, so their kernel caches hold what the
+proxy answers leave there.
+
+The macOS pair lives at `mlan::platform::macos`. The configured name
+hashes to a unit of the daemon's own range, so an unchanged
+configuration owns the same pair across restarts: the public end
+`feth<unit>` carries the overlay's MAC, addresses, and routes, and
+the address-less service end `feth<unit + 5000>` carries the
+daemon's I/O. The daemon raises the driver's global MTU ceiling
+first — the pair captures it at creation — destroys a stale pair at
+the same units, creates both ends, sets the public MAC over
+`SIOCSIFLLADDR`, peers the ends over the `SIOCSDRVSPEC` command,
+assigns the addresses, and brings both up. Frames the kernel sends
+arrive on the service end through a BPF file: the capture runs
+promiscuous because the frames carry the peers' MACs, and
+`BIOCSSEESENT` with zero keeps the daemon's own injections from
+echoing back through it. One read drains every frame the store
+holds. Frames the daemon writes cross through an `AF_NDRV` socket
+bound to the service end, which takes the raw frame without the size
+cap the BPF write path carries.
+
+The Windows adapter lives at `mlan::platform::tap_win`. The daemon
+finds the adapter by the connection name the configuration asks
+for, creates one when the driver is installed and no adapter carries
+the name, and opens its exclusive device
+`\\.\\Global\\{GUID}.tap`: one `ReadFile` returns one frame the
+kernel sent, one `WriteFile` injects one frame, and the media-status
+ioctl connects the link. The configured MAC reaches the adapter
+through the `NetworkAddress` registry keyword the driver reads at
+initialisation, which one adapter restart applies. IPv4 and IPv6
+addresses and the interface MTU arrive over `netsh`.
+
+The driver, however, is an install of its own — it arrives with the
+`OpenVPN` installer — and without it the Windows layer falls back to
+the Wintun adapter, the layer-3 TUN driver of the `WireGuard`
+project, which hands the daemon bare IP packets. The fallback
+bridges the gap at the local edge through
+`mlan::platform::packet_device`, and the rest of this section
+describes that bridge.
 
 The shared `mlan::platform::packet_device` module holds the bridge.
 It synthesizes the Ethernet header around every packet the kernel
-sends into the device. A kernel with a layer-2 device resolves the
-next hop before it writes a frame — the gateway of the route that
+sends into the Wintun device. A kernel with a layer-2 device resolves
+the next hop before it writes a frame — the gateway of the route that
 covers the destination, or the destination itself on a direct route —
-so the adaptation does the same: each platform keeps the kernel
-routes that point at the device in a shared table, refreshed once a
-second — over the routing `sysctl` on macOS and the IP Helper table
-on Windows — and the next hop maps through the neighbour facts the
-engine installs, which these platforms keep in a shared index instead
-of a kernel table. A routed next hop, `192.168.1.0/24` via a peer's
-link-local, therefore reaches that peer with the destination intact
-in the payload, and the far side routes or forwards the packet. The
-module strips the header from every frame the engine reconstructed
-before the write onto the device. The interface MAC is synthetic,
-stable for an unchanged configuration, and declared in the handshakes;
-the interface never changes it, so no MAC watch exists. Neither
-platform carries offloads; `mlan::platform::windows` documents the
-Wintun library it loads.
+so the adaptation does the same: the fallback keeps the kernel
+routes that point at the adapter in a shared table, refreshed once a
+second over the IP Helper table, and the next hop maps through the
+neighbour facts the engine installs, which the fallback keeps in a
+shared index instead of a kernel table. A routed next hop,
+`192.168.1.0/24` via a peer's link-local, therefore reaches that peer
+with the destination intact in the payload, and the far side routes or
+forwards the packet. The module strips the header from every frame
+the engine reconstructed before the write onto the device. The
+fallback's interface MAC is synthetic, stable for an unchanged
+configuration, and declared in the handshakes; the interface never
+changes it, so no MAC watch exists. Neither macOS nor the Windows
+devices carry offloads; `mlan::platform::windows` documents the
+Wintun library the fallback loads.
 
 ## Several networks in one process
 
@@ -217,11 +262,13 @@ metadata it arrived with, and the kernel's receive offload merges
 the segments back.
 
 The Windows and macOS builds compile the same daemon around the
-engine over their packet devices; `platform::packet_device` carries
-the shared adaptation, and the section above records what the
-adaptation changes for an operator. `platform::open_interface`
-refuses a configuration that asks for offloads on either platform,
-because their devices carry no offload metadata.
+engine over their devices: macOS over the feth pair, Windows over
+the TAP adapter, or the Wintun fallback with
+`platform::packet_device` carrying the adaptation. The section above
+records what the fallback changes for an operator.
+`platform::open_interface` refuses a configuration that asks for
+offloads on either platform, because their devices carry no offload
+metadata.
 
 ## Key material
 
