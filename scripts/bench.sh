@@ -180,23 +180,45 @@ run_iperf wireguard 10.90.0.2 5205 "$NS_B"
 # the name and the userspace one dies. Each side takes its own name,
 # because the uapi socket of wireguard-go is named after the
 # interface and one mount namespace serves both network namespaces.
+# The `wg` tool reaches the daemon through that socket, so the
+# configuration waits for it to appear; a daemon that never opens it
+# skips its row with its last words printed, and the rest of the
+# benchmark runs on.
 if command -v wireguard-go >/dev/null 2>&1; then
     in_a ip link del wg0 2>/dev/null || true
     in_b ip link del wg0 2>/dev/null || true
     WG_NAME_A=wg1a
     WG_NAME_B=wg1b
+    wggo_names_ready() {
+        [ -S "/var/run/wireguard/$1.sock" ]
+    }
     in_a wireguard-go "$WG_NAME_A" >"$TMP/wireguard-go-a.log" 2>&1 &
     SERVER_PIDS="$SERVER_PIDS $!"
     in_b wireguard-go "$WG_NAME_B" >"$TMP/wireguard-go-b.log" 2>&1 &
     SERVER_PIDS="$SERVER_PIDS $!"
-    sleep 1
-    in_a wg setconf "$WG_NAME_A" <(printf '[Interface]\nListenPort = 5310\nPrivateKey = %s\n[Peer]\nPublicKey = %s\nEndpoint = 198.18.0.2:5311\nAllowedIPs = 10.91.0.2/32\n' "$PRIV_A" "$PUB_B")
-    in_b wg setconf "$WG_NAME_B" <(printf '[Interface]\nListenPort = 5311\nPrivateKey = %s\n[Peer]\nPublicKey = %s\nEndpoint = 198.18.0.1:5310\nAllowedIPs = 10.91.0.1/32\n' "$PRIV_B" "$PUB_A")
+    for _ in $(seq 30); do
+        if wggo_names_ready "$WG_NAME_A" && wggo_names_ready "$WG_NAME_B"; then
+            break
+        fi
+        sleep 0.1
+    done
+    wggo_failed=0
+    in_a wg setconf "$WG_NAME_A" <(printf '[Interface]\nListenPort = 5310\nPrivateKey = %s\n[Peer]\nPublicKey = %s\nEndpoint = 198.18.0.2:5311\nAllowedIPs = 10.91.0.2/32\n' "$PRIV_A" "$PUB_B") \
+        || wggo_failed=1
+    in_b wg setconf "$WG_NAME_B" <(printf '[Interface]\nListenPort = 5311\nPrivateKey = %s\n[Peer]\nPublicKey = %s\nEndpoint = 198.18.0.1:5310\nAllowedIPs = 10.91.0.1/32\n' "$PRIV_B" "$PUB_A") \
+        || wggo_failed=1
     in_a ip addr add 10.91.0.1/30 dev "$WG_NAME_A"
     in_b ip addr add 10.91.0.2/30 dev "$WG_NAME_B"
     in_a ip link set "$WG_NAME_A" up
     in_b ip link set "$WG_NAME_B" up
-    run_iperf wireguard-go 10.91.0.2 5206 "$NS_B"
+    if [ "$wggo_failed" -ne 0 ]; then
+        echo "--- wireguard-go: a side refused its configuration. The daemons said:" >&2
+        tail -n 8 "$TMP"/wireguard-go-*.log >&2
+        printf '%-12s %s\n' wireguard-go "skipped: the configuration was refused" \
+            | tee -a "$RESULTS"
+    else
+        run_iperf wireguard-go 10.91.0.2 5206 "$NS_B"
+    fi
     rm -f "$TMP"/wireguard-go-*.log
 else
     printf '%-12s %s\n' wireguard-go "skipped: not installed" | tee -a "$RESULTS"
@@ -211,6 +233,16 @@ mlan_pair() {
     port_a=$3
     port_b=$4
     extra=$5
+    # The previous pair's TAP must be gone before TUNSETIFF may take
+    # the name again: the unregister that follows the daemon's death
+    # can lag the kill.
+    for _ in $(seq 30); do
+        if ! in_a ip link show mlanx >/dev/null 2>&1 \
+            && ! in_b ip link show mlany >/dev/null 2>&1; then
+            break
+        fi
+        sleep 0.1
+    done
     "$MLAN" genkey --output "$TMP/keys-x.toml" >"$TMP/peer-x.txt"
     "$MLAN" genkey --output "$TMP/keys-y.toml" >"$TMP/peer-y.txt"
     ID_X=$(sed -n 's/^id = "\(.*\)"$/\1/p' "$TMP/peer-x.txt")
