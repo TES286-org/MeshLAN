@@ -26,6 +26,14 @@ not scheduled; `docs/STATUS.md` records what is implemented.
 
 ## Transport features
 
+- **A peer-path merge probe.** The giant path probes the merge on the
+  node's own address, and the local delivery always answers yes: the
+  loopback segments nothing. A path between peers can refuse the
+  merge — the veth underlay of `scripts/bench.sh` does — and a giant
+  data packet then dies as segments no receiver recombines, which the
+  giant row of the overlay benchmark measures as the collapse it is.
+  A probe the peers exchange at handshake would measure the path in
+  use, and a refusal could fall the network back to the split.
 - **Path MTU adaptation.** Derive the overlay MTU from the observed
   path MTU rather than the configured assumption.
 - **Receive-window resynchronization.** A loss burst wider than the

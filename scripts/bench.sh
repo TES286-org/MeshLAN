@@ -223,7 +223,25 @@ if command -v wireguard-go >/dev/null 2>&1; then
     in_b ip link set "$WG_NAME_B" up
     if [ "$wggo_failed" -ne 0 ]; then
         echo "--- wireguard-go: a side refused its configuration. The daemons said:" >&2
-        tail -n 8 "$TMP"/wireguard-go-*.log >&2
+        tail -n 12 "$TMP"/wireguard-go-*.log >&2
+        echo "--- wireguard-go: the socket paths, as the host sees them:" >&2
+        ls -la /var/run/wireguard /run/wireguard 2>&1 | sed 's/^/  /' >&2
+        echo "--- wireguard-go: the socket paths, as namespace $NS_A sees them:" >&2
+        ip netns exec "$NS_A" sh -c 'ls -la /var/run/wireguard /run/wireguard' \
+            2>&1 | sed 's/^/  /' >&2
+        echo "--- wireguard-go: a raw connect probe from inside namespace $NS_A:" >&2
+        ip netns exec "$NS_A" python3 - <<'PYEOF' 2>&1 | sed 's/^/  /' >&2
+import socket
+
+for path in ("/var/run/wireguard/wg1a.sock", "/run/wireguard/wg1a.sock"):
+    s = socket.socket(socket.AF_UNIX)
+    try:
+        s.connect(path)
+        print(path, "connects")
+        s.close()
+    except OSError as error:
+        print(path, "refuses:", error)
+PYEOF
         printf '%-12s %s\n' wireguard-go "skipped: the configuration was refused" \
             | tee -a "$RESULTS"
     else
