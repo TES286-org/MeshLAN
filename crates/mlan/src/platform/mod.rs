@@ -4,9 +4,9 @@
 //! channel plumbing: a receiver that yields frames the local kernel
 //! sent, a sender that writes frames back onto the device, and a
 //! sender that installs permanent neighbour entries. Linux has its
-//! TAP device; macOS and Windows expose no layer-2 device, so their
-//! layers adapt the packet device through `platform::packet_device`.
-//! See `docs/ARCHITECTURE.md`.
+//! TAP device; macOS crosses a pair of the kernel's fake Ethernet
+//! interfaces; Windows adapts the Wintun packet device through
+//! `platform::packet_device`. See `docs/ARCHITECTURE.md`.
 
 use std::net::IpAddr;
 use std::time::Duration;
@@ -142,7 +142,7 @@ pub async fn open_interface(
     addresses: &[IpNet],
 ) -> anyhow::Result<InterfaceIo> {
     if offload {
-        anyhow::bail!("the layer-3 interface of this platform has no offloads");
+        anyhow::bail!("the feth interface of this platform carries no offloads");
     }
     crate::platform::macos::open(name, mac, mtu, offload, gso_cap, addresses).await
 }

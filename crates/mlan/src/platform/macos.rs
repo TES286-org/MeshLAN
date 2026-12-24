@@ -1,70 +1,99 @@
 //! The macOS platform layer.
 //!
-//! A `utun` kernel-control socket gives one IP packet per read and
-//! takes one per write, each prefixed with a four-byte address family
-//! — the layer-3 shape. The daemon opens the control socket, brings
-//! the interface up over its control ioctls, and synthesizes the
-//! Ethernet frame around every packet through
-//! [`super::packet_device`], with the frame's destination resolved
-//! from the next hop of the kernel routes that point at the interface
-//! — a watcher thread re-dumps them over `sysctl` every second. The
-//! interface MAC is synthetic and never changes, so the MAC watch of
-//! the Linux layer has no counterpart here. See
-//! `docs/ARCHITECTURE.md`.
+//! XNU's fake Ethernet driver gives macOS the layer-2 device: a
+//! `feth` interface is an `IFT_ETHER` clone, and the driver-specific
+//! peer command crosses two of them, so a frame one end transmits
+//! enters the other as input with its Ethernet header intact
+//! (`bsd/net/if_fake.c` of XNU). The daemon owns such a pair: the
+//! public end carries the overlay's MAC, addresses, and routes, and
+//! the service end stays address-less and carries the daemon's I/O.
+//! Frames the kernel sends arrive on the service end through a BPF
+//! file, and frames the daemon writes into an `AF_NDRV` socket attached
+//! to the service end enter the kernel through the public end.
+//!
+//! The public end is a real Ethernet interface, so the kernel
+//! resolves the next hop itself: ARP and NDP requests for the
+//! peer-declared addresses reach the daemon over the device, the
+//! engine answers them from the neighbour facts the handshakes
+//! declared, and broadcast and multicast frames cross as frames. The
+//! macOS layer installs no permanent neighbour entries — no macOS
+//! interface offers them — and the kernel cache holds what the
+//! answers leave there. See `docs/ARCHITECTURE.md`.
 
 use std::collections::VecDeque;
+use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::os::fd::AsRawFd;
-use std::time::Duration;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::OpenOptionsExt;
 
-use anyhow::{anyhow, Context};
-use socket2::{Domain, Protocol, Socket, Type};
+use anyhow::{anyhow, bail, Context};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc;
-use tracing::{debug, warn};
+use tracing::{debug, trace, warn};
 
 use mlan_core::frame::VnetHeader;
 use mlan_core::{IpNet, Mac};
 
 use super::capacity;
-use super::packet_device::{self, NeighborIndex, Route, RouteTable, Routes};
+use super::packet_device;
 use super::{InterfaceIo, NeighborCommand};
 
-/// The kernel-control name of the utun driver.
-const UTUN_CONTROL_NAME: &str = "com.apple.net.utun_control";
+/// The unit range the daemon's public feth interfaces occupy. The
+/// configured name maps to one unit of the range; the service end
+/// sits 5000 units above it, so the pair covers units 100 through
+/// 9999 and never meets the low units a hand-built `feth0` pair of a
+/// test script takes.
+const UNIT_BASE: u32 = 100;
+const UNIT_SPAN: u32 = 4900;
+const SERVICE_OFFSET: u32 = 5000;
 
-/// `UTUN_OPT_IFNAME`: the socket option that reads the interface name
-/// back, of `net/if_utun.h`, which the libc crate does not define.
-const UTUN_OPT_IFNAME: libc::c_int = 2;
+/// `IF_FAKE_S_CMD_SET_PEER` of `bsd/net/if_fake_var.h`: the driver
+/// command that crosses two feth interfaces.
+const IF_FAKE_S_CMD_SET_PEER: libc::c_ulong = 1;
 
-/// How many packets one readiness wait drains from the device before
-/// the reader re-awaits.
-const UTUN_READ_BUDGET: usize = 64;
+/// The largest MTU a feth interface accepts: `FETH_MAX_MTU_MAX` of
+/// `bsd/net/if_fake.c`, 16 KiB minus the Ethernet header.
+const FETH_MAX_MTU: u32 = 16 * 1024 - 14;
 
-/// How often the route watcher re-dumps the kernel's routing table.
-const ROUTE_REFRESH: Duration = Duration::from_secs(1);
+/// The BPF read buffer. One read drains every frame the store holds,
+/// so the size pays for the batching: 128 KiB holds dozens of
+/// full-size frames per call.
+const BPF_BUFFER: usize = 128 * 1024;
 
-/// The largest packet the device hands the reader, with the family
-/// prefix: an IP packet is bounded by the interface MTU, which the
-/// daemon clamps to the giant budget.
-const UTUN_READ_BUFFER: usize = 64 * 1024 + 4;
+/// How many frames one readiness wait hands to the engine before the
+/// reader re-awaits, keeping one task from monopolising the runtime.
+const READ_BUDGET: usize = 64;
 
-/// The address family prefix the device puts in front of every
-/// packet.
-struct FamilyPrefix([u8; 4]);
+/// How many queued frames one writer pass takes from the channel.
+const WRITE_BUDGET: usize = 256;
 
-impl FamilyPrefix {
-    fn new(family: libc::c_int) -> FamilyPrefix {
-        FamilyPrefix(
-            u32::try_from(family)
-                .expect("an address family is positive")
-                .to_ne_bytes(),
-        )
-    }
+/// How many BPF devices the open loop tries before it gives up.
+const BPF_DEVICES: u32 = 256;
+
+/// `struct if_fake_request` of `bsd/net/if_fake_var.h`: four reserved
+/// words that must be zero and a 128-byte union that carries the
+/// peer's name. The kernel copies all 160 bytes in, so the buffer
+/// keeps the union's full size.
+#[repr(C)]
+#[derive(Debug)]
+struct IfFakeRequest {
+    iffr_reserved: [u64; 4],
+    iffr_u: [u8; 128],
 }
 
-/// Create the utun device and run the interface plumbing.
+/// `struct ifdrv` of `sys/sockio.h`: the `SIOCSDRVSPEC` carrier.
+/// The field names follow the kernel's spelling.
+#[repr(C)]
+#[allow(clippy::struct_field_names)]
+struct IfDrv {
+    ifd_name: [std::os::raw::c_char; libc::IFNAMSIZ],
+    ifd_cmd: libc::c_ulong,
+    ifd_len: usize,
+    ifd_data: *mut IfFakeRequest,
+}
+
+/// Create the feth pair and run the interface plumbing.
 pub async fn open(
     name: &str,
     mac: Option<Mac>,
@@ -73,27 +102,50 @@ pub async fn open(
     _gso_cap: Option<u32>,
     addresses: &[IpNet],
 ) -> anyhow::Result<InterfaceIo> {
-    // The interface name the configuration asks for is a request the
-    // platform cannot honour: the kernel numbers utun devices on its
-    // own, so the daemon uses the synthetic identity of the
-    // configuration to derive the MAC and ignores the name.
-    let _ = name;
-    let device = tokio::task::spawn_blocking(create_utun)
-        .await
-        .context("the utun creation task failed")??;
+    // The kernel numbers feth interfaces itself; the configured name
+    // names the pair instead. The daemon maps it to a unit of its own
+    // range — the public end `feth<unit>`, the service end
+    // `feth<unit + 5000>` — so an unchanged configuration owns the
+    // same pair across restarts, and distinct names own distinct
+    // pairs.
+    let unit = unit_of(name);
+    let public = format!("feth{unit}");
+    let service = format!("feth{}", unit + SERVICE_OFFSET);
 
-    let control = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
-        .context("the interface control socket")?;
-    set_mtu(&control, &device.name, mtu)?;
-    set_up(&control, &device.name)?;
-    for net in addresses {
-        assign_address(&control, &device.name, net)?;
-    }
+    // The feth driver caps the interface MTU at 16 KiB minus the
+    // header; a configuration that asks for more runs clamped, and
+    // the frames beyond the cap would not cross the overlay anyway
+    // without the Linux offload path.
+    let mtu = if u32::from(mtu) > FETH_MAX_MTU {
+        warn!(
+            requested = mtu,
+            cap = FETH_MAX_MTU,
+            "clamping the overlay MTU to the feth cap"
+        );
+        u16::try_from(FETH_MAX_MTU).expect("the feth cap fits a u16")
+    } else {
+        mtu
+    };
 
-    let name = device.name.clone();
-    let mac = mac.unwrap_or_else(|| packet_device::synthetic_mac(&name, addresses));
-    let index = NeighborIndex::new();
-    let io = spawn_utun_tasks(device, name, mac, index.clone())?;
+    let chosen_mac = mac.unwrap_or_else(|| packet_device::synthetic_mac(name, addresses));
+    let setup_public = public.clone();
+    let setup_service = service.clone();
+    let setup_addresses = addresses.to_vec();
+    tokio::task::spawn_blocking(move || {
+        create_pair(
+            &setup_public,
+            &setup_service,
+            chosen_mac,
+            mtu,
+            &setup_addresses,
+        )
+    })
+    .await
+    .context("the feth pair creation task failed")??;
+
+    let bpf = open_bpf(&service)?;
+    let ndrv = open_ndrv(&service)?;
+    let io = spawn_tasks(bpf, ndrv, public.clone(), &service, chosen_mac)?;
 
     debug!(
         name = %io.name,
@@ -101,119 +153,225 @@ pub async fn open(
         mtu,
         "overlay interface up"
     );
-    let _ = index;
     Ok(io)
 }
 
-/// The connected utun control socket and the interface the kernel
-/// named for it.
-struct UtunDevice {
-    name: String,
-    socket: Socket,
+/// The feth unit a configured name maps to: the name hashes into the
+/// daemon's range, the same name lands on the same unit, and two
+/// names land apart with overwhelming probability.
+fn unit_of(name: &str) -> u32 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in name.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x1000_0000_01b3);
+    }
+    UNIT_BASE + u32::try_from(hash % u64::from(UNIT_SPAN)).expect("the unit fits a u32")
 }
 
-/// Open the utun control socket: a `PF_SYSTEM` socket, the control
-/// info of the utun driver, and a connect that makes the kernel create
-/// the interface.
-fn create_utun() -> anyhow::Result<UtunDevice> {
-    let socket = Socket::new(
-        Domain::from(libc::AF_SYSTEM),
-        Type::DGRAM,
-        Some(Protocol::from(libc::SYSPROTO_CONTROL)),
+/// Create the pair, configure the public end, and bring both ends up.
+fn create_pair(
+    public: &str,
+    service: &str,
+    mac: Mac,
+    mtu: u16,
+    addresses: &[IpNet],
+) -> anyhow::Result<()> {
+    let control = control_socket()?;
+    // The pair captures the driver's MTU ceiling at creation, so the
+    // sysctl that carries the ceiling rises first.
+    raise_max_mtu(u32::from(mtu))?;
+    // A unit the daemon used before a crash stays behind as a stale
+    // pair; the daemon owns this range, so it clears both ends before
+    // it creates them again.
+    destroy_interface(&control, service);
+    destroy_interface(&control, public);
+    create_interface(&control, service)?;
+    create_interface(&control, public)?;
+    set_lladdr(&control, public, mac)?;
+    set_peer(&control, service, public)?;
+    set_mtu(&control, public, mtu)?;
+    set_mtu(&control, service, mtu)?;
+    for net in addresses {
+        assign_address(&control, public, net)?;
+    }
+    set_up(&control, public)?;
+    set_up(&control, service)?;
+    Ok(())
+}
+
+/// The `AF_INET` datagram socket that carries the interface ioctls.
+fn control_socket() -> anyhow::Result<socket2::Socket> {
+    socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
     )
-    .context("the utun control socket")?;
-    let mut info: libc::ctl_info = unsafe { std::mem::zeroed() };
-    // The name byte cast below is sound: the control name is ASCII.
+    .context("the interface control socket")
+}
+
+/// Raise the feth driver's global MTU ceiling when the overlay MTU
+/// needs more than it holds, over the `net.link.fake.max_mtu`
+/// sysctl. The ceiling caps at `FETH_MAX_MTU` in the kernel, and the
+/// call needs the privileges the feth creation needs anyway.
+fn raise_max_mtu(mtu: u32) -> anyhow::Result<()> {
+    let name = b"net.link.fake.max_mtu\0";
+    let mut current: libc::c_uint = 0;
+    let mut length = std::mem::size_of::<libc::c_uint>();
+    // SAFETY: the name is NUL-terminated, and the value buffer
+    // outlives the call.
+    let result = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr().cast(),
+            std::ptr::from_mut(&mut current).cast(),
+            std::ptr::from_mut(&mut length),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if result != 0 {
+        return Err(anyhow!(
+            "reading net.link.fake.max_mtu failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let needed = mtu.min(FETH_MAX_MTU);
+    if u64::from(current) >= u64::from(needed) {
+        return Ok(());
+    }
+    let mut new: libc::c_uint = needed;
+    // SAFETY: the name is NUL-terminated, and the new value buffer
+    // outlives the call.
+    let result = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr().cast(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::from_mut(&mut new).cast(),
+            std::mem::size_of::<libc::c_uint>(),
+        )
+    };
+    if result != 0 {
+        return Err(anyhow!(
+            "raising net.link.fake.max_mtu failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+/// Create one feth interface by name, over `SIOCIFCREATE`.
+fn create_interface(control: &socket2::Socket, name: &str) -> anyhow::Result<()> {
+    let mut request: libc::ifreq = ifreq_of(name);
+    // SAFETY: the request outlives the call.
+    let result = unsafe { libc::ioctl(control.as_raw_fd(), libc::SIOCIFCREATE, &mut request) };
+    if result < 0 {
+        return Err(anyhow!(
+            "creating {name} failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+/// Destroy one feth interface by name, over `SIOCIFDESTROY`. A stale
+/// end is the normal leftover of a crashed daemon; anything else
+/// logs and moves on, because the creation that follows reports the
+/// state that matters.
+fn destroy_interface(control: &socket2::Socket, name: &str) {
+    let mut request: libc::ifreq = ifreq_of(name);
+    // SAFETY: the request outlives the call.
+    let result = unsafe { libc::ioctl(control.as_raw_fd(), libc::SIOCIFDESTROY, &mut request) };
+    if result < 0 {
+        debug!(
+            error = %std::io::Error::last_os_error(),
+            "destroying {name} left nothing; it was already gone"
+        );
+    }
+}
+
+/// Set the public end's MAC over `SIOCSIFLLADDR`.
+fn set_lladdr(control: &socket2::Socket, name: &str, mac: Mac) -> anyhow::Result<()> {
+    let mut request: libc::ifreq = ifreq_of(name);
+    let mut address: libc::sockaddr = unsafe { std::mem::zeroed() };
+    // The kernel reads the link-layer address from `sa_data` and its
+    // length from `sa_len`; the family fills the shape. A MAC octet
+    // above 127 wraps negative in the signed `sa_data` field, which
+    // is the field's own encoding.
+    address.sa_len = 6;
+    address.sa_family = u8::try_from(libc::AF_LINK).expect("AF_LINK fits a u8");
     #[allow(clippy::cast_possible_wrap)]
-    for (slot, byte) in info.ctl_name.iter_mut().zip(UTUN_CONTROL_NAME.as_bytes()) {
+    {
+        for (slot, byte) in address.sa_data.iter_mut().zip(mac.iter()) {
+            *slot = *byte as std::os::raw::c_char;
+        }
+    }
+    request.ifr_ifru.ifru_addr = address;
+    // SAFETY: the request outlives the call.
+    let result = unsafe { libc::ioctl(control.as_raw_fd(), libc::SIOCSIFLLADDR, &mut request) };
+    if result < 0 {
+        return Err(anyhow!(
+            "SIOCSIFLLADDR failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+/// Cross the service end with the public end, over the
+/// `SIOCSDRVSPEC` driver-specific ioctl: the command takes the peer's
+/// name in a `struct if_fake_request`, and the driver peers both ends
+/// symmetrically.
+fn set_peer(control: &socket2::Socket, service: &str, public: &str) -> anyhow::Result<()> {
+    let mut request = IfFakeRequest {
+        iffr_reserved: [0; 4],
+        iffr_u: [0; 128],
+    };
+    for (slot, byte) in request.iffr_u.iter_mut().zip(public.as_bytes()) {
+        *slot = *byte;
+    }
+    let mut driver = IfDrv {
+        ifd_name: [0; libc::IFNAMSIZ],
+        ifd_cmd: IF_FAKE_S_CMD_SET_PEER,
+        ifd_len: std::mem::size_of::<IfFakeRequest>(),
+        ifd_data: std::ptr::from_mut(&mut request),
+    };
+    // The name byte cast below is sound: the interface names of this
+    // layer are `feth` plus digits.
+    #[allow(clippy::cast_possible_wrap)]
+    for (slot, byte) in driver.ifd_name.iter_mut().zip(service.as_bytes()) {
         *slot = *byte as std::os::raw::c_char;
     }
-    // SAFETY: the info outlives the call and the kernel fills it.
-    let result = unsafe { libc::ioctl(socket.as_raw_fd(), libc::CTLIOCGINFO, &mut info) };
+    // SAFETY: the driver request outlives the call.
+    let result = unsafe { libc::ioctl(control.as_raw_fd(), libc::SIOCSDRVSPEC, &mut driver) };
     if result < 0 {
         return Err(anyhow!(
-            "CTLIOCGINFO failed: {}",
+            "peering {service} with {public} failed: {}",
             std::io::Error::last_os_error()
         ));
     }
-
-    let address = libc::sockaddr_ctl {
-        sc_len: u8::try_from(std::mem::size_of::<libc::sockaddr_ctl>())
-            .expect("the sockaddr_ctl size fits a u8"),
-        sc_family: u8::try_from(libc::AF_SYSTEM).expect("AF_SYSTEM fits a u8"),
-        ss_sysaddr: libc::c_ushort::try_from(libc::AF_SYS_CONTROL)
-            .expect("AF_SYS_CONTROL fits a c_ushort"),
-        sc_id: info.ctl_id,
-        sc_unit: 0,
-        sc_reserved: [0; 5],
-    };
-    // SAFETY: the address outlives the call.
-    let result = unsafe {
-        libc::connect(
-            socket.as_raw_fd(),
-            std::ptr::from_ref(&address).cast(),
-            libc::socklen_t::try_from(std::mem::size_of::<libc::sockaddr_ctl>())
-                .expect("the sockaddr_ctl size fits a socklen_t"),
-        )
-    };
-    if result < 0 {
-        return Err(anyhow!(
-            "the utun connect failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-
-    let name = interface_name(&socket)?;
-    Ok(UtunDevice { name, socket })
-}
-
-/// Read the interface name of a connected utun socket from
-/// `UTUN_OPT_IFNAME`.
-fn interface_name(socket: &Socket) -> anyhow::Result<String> {
-    let mut name = [0u8; libc::IFNAMSIZ];
-    let mut length = libc::socklen_t::try_from(name.len()).expect("the name fits a socklen_t");
-    // SAFETY: the name buffer outlives the call.
-    let result = unsafe {
-        libc::getsockopt(
-            socket.as_raw_fd(),
-            libc::SYSPROTO_CONTROL,
-            UTUN_OPT_IFNAME,
-            name.as_mut_ptr().cast(),
-            std::ptr::addr_of_mut!(length),
-        )
-    };
-    if result < 0 {
-        return Err(anyhow!(
-            "reading the utun interface name failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    let end = name
-        .iter()
-        .position(|byte| *byte == 0)
-        .unwrap_or(name.len());
-    String::from_utf8(name[..end].to_vec()).context("the interface name is not UTF-8")
+    Ok(())
 }
 
 /// Set the interface MTU over the `SIOCSIFMTU` ioctl.
-fn set_mtu(control: &Socket, name: &str, mtu: u16) -> anyhow::Result<()> {
+fn set_mtu(control: &socket2::Socket, name: &str, mtu: u16) -> anyhow::Result<()> {
+    if mtu == 0 {
+        return Ok(());
+    }
     let mut request: libc::ifreq = ifreq_of(name);
-    if mtu > 0 {
-        request.ifr_ifru.ifru_mtu = libc::c_int::from(i32::from(mtu));
-        // SAFETY: the request outlives the call.
-        let result = unsafe { libc::ioctl(control.as_raw_fd(), libc::SIOCSIFMTU, &mut request) };
-        if result < 0 {
-            return Err(anyhow!(
-                "SIOCSIFMTU failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
+    request.ifr_ifru.ifru_mtu = libc::c_int::from(i32::from(mtu));
+    // SAFETY: the request outlives the call.
+    let result = unsafe { libc::ioctl(control.as_raw_fd(), libc::SIOCSIFMTU, &mut request) };
+    if result < 0 {
+        return Err(anyhow!(
+            "SIOCSIFMTU failed: {}",
+            std::io::Error::last_os_error()
+        ));
     }
     Ok(())
 }
 
 /// Bring the interface up over the `SIOCSIFFLAGS` ioctl.
-fn set_up(control: &Socket, name: &str) -> anyhow::Result<()> {
+fn set_up(control: &socket2::Socket, name: &str) -> anyhow::Result<()> {
     let mut request: libc::ifreq = ifreq_of(name);
     request.ifr_ifru.ifru_flags = i16::try_from(libc::IFF_UP).expect("IFF_UP fits an i16");
     // SAFETY: the request outlives the call.
@@ -229,9 +387,9 @@ fn set_up(control: &Socket, name: &str) -> anyhow::Result<()> {
 
 /// Assign one overlay address over the alias ioctls: `SIOCAIFADDR`
 /// for IPv4 and `SIOCAIFADDR_IN6` for IPv6.
-fn assign_address(control: &Socket, name: &str, net: &IpNet) -> anyhow::Result<()> {
+fn assign_address(control: &socket2::Socket, name: &str, net: &IpNet) -> anyhow::Result<()> {
     match net.addr {
-        std::net::IpAddr::V4(address) => {
+        IpAddr::V4(address) => {
             let mut request: libc::ifaliasreq = unsafe { std::mem::zeroed() };
             copy_name(&mut request.ifra_name, name);
             request.ifra_addr = sockaddr_of_v4(address);
@@ -246,7 +404,7 @@ fn assign_address(control: &Socket, name: &str, net: &IpNet) -> anyhow::Result<(
                 ));
             }
         }
-        std::net::IpAddr::V6(address) => {
+        IpAddr::V6(address) => {
             let mut request: libc::in6_aliasreq = unsafe { std::mem::zeroed() };
             copy_name(&mut request.ifra_name, name);
             request.ifra_addr = sockaddr_of_v6(address);
@@ -266,6 +424,389 @@ fn assign_address(control: &Socket, name: &str, net: &IpNet) -> anyhow::Result<(
     Ok(())
 }
 
+/// Open a free BPF device and attach it to the service end.
+///
+/// A BPF file is exclusive while open, so the loop takes the first
+/// free device. The store buffer covers a batch of frames, immediate
+/// mode wakes the reader per arrival, the interface filter names the
+/// service end, and promiscuous mode captures the frames the public
+/// end sends toward the peers: they are addressed to the peers'
+/// MACs, which the address-less service end would otherwise drop.
+/// `BIOCSSEESENT` with zero keeps the frames the daemon itself
+/// injects from echoing back through the capture.
+fn open_bpf(service: &str) -> anyhow::Result<File> {
+    for index in 0..BPF_DEVICES {
+        let path = format!("/dev/bpf{index}");
+        let file = match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(error)
+                if error.raw_os_error() == Some(libc::EBUSY)
+                    || error.raw_os_error() == Some(libc::ENOENT) =>
+            {
+                // The device another capture holds, or one the system
+                // did not create: try the next.
+                continue;
+            }
+            Err(error) => {
+                return Err(anyhow!("opening {path} failed: {error}"));
+            }
+        };
+        configure_bpf(&file, service)?;
+        return Ok(file);
+    }
+    bail!("no free BPF device was found for {service}")
+}
+
+/// Configure one BPF file for the service end.
+fn configure_bpf(file: &File, service: &str) -> anyhow::Result<()> {
+    let fd = file.as_raw_fd();
+    // SAFETY: every value buffer outlives its call.
+    unsafe {
+        let store = u32::try_from(BPF_BUFFER).expect("the BPF buffer size fits a u32");
+        if libc::ioctl(
+            fd,
+            libc::BIOCSBLEN,
+            std::ptr::from_ref(&store).cast::<libc::c_void>(),
+        ) < 0
+        {
+            return Err(anyhow!(
+                "BIOCSBLEN failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let immediate: libc::c_uint = 1;
+        if libc::ioctl(
+            fd,
+            libc::BIOCIMMEDIATE,
+            std::ptr::from_ref(&immediate).cast::<libc::c_void>(),
+        ) < 0
+        {
+            return Err(anyhow!(
+                "BIOCIMMEDIATE failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let seen_sent: libc::c_uint = 0;
+        if libc::ioctl(
+            fd,
+            libc::BIOCSSEESENT,
+            std::ptr::from_ref(&seen_sent).cast::<libc::c_void>(),
+        ) < 0
+        {
+            return Err(anyhow!(
+                "BIOCSSEESENT failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let mut request: libc::ifreq = ifreq_of(service);
+        if libc::ioctl(fd, libc::BIOCSETIF, &mut request) < 0 {
+            return Err(anyhow!(
+                "attaching the BPF capture to {service} failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let promiscuous: libc::c_uint = 1;
+        if libc::ioctl(
+            fd,
+            libc::c_ulong::from(libc::BIOCPROMISC),
+            std::ptr::from_ref(&promiscuous).cast::<libc::c_void>(),
+        ) < 0
+        {
+            return Err(anyhow!(
+                "BIOCPROMISC failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The `AF_NDRV` socket that injects frames into the service end.
+///
+/// The NDRV socket takes the raw frame per write — no size cap the
+/// BPF write path carries — and binds to the service end both ways,
+/// so a write transmits on the service end and crosses to the public
+/// end as input.
+fn open_ndrv(service: &str) -> anyhow::Result<OwnedFd> {
+    // SAFETY: the socket descriptor is owned from creation.
+    let fd = unsafe { libc::socket(libc::AF_NDRV, libc::SOCK_RAW, 0) };
+    if fd < 0 {
+        return Err(anyhow!(
+            "the AF_NDRV socket failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let address = sockaddr_ndrv_of(service);
+    // SAFETY: the address outlives each call.
+    let bind = unsafe {
+        libc::bind(
+            fd,
+            std::ptr::from_ref(&address).cast(),
+            libc::socklen_t::try_from(std::mem::size_of::<libc::sockaddr_ndrv>())
+                .expect("the sockaddr_ndrv size fits a socklen_t"),
+        )
+    };
+    if bind < 0 {
+        let error = std::io::Error::last_os_error();
+        // SAFETY: the descriptor the failed setup leaves is closed.
+        unsafe { libc::close(fd) };
+        return Err(anyhow!(
+            "binding the AF_NDRV socket to {service} failed: {error}"
+        ));
+    }
+    // SAFETY: the address outlives the call.
+    let connect = unsafe {
+        libc::connect(
+            fd,
+            std::ptr::from_ref(&address).cast(),
+            libc::socklen_t::try_from(std::mem::size_of::<libc::sockaddr_ndrv>())
+                .expect("the sockaddr_ndrv size fits a socklen_t"),
+        )
+    };
+    if connect < 0 {
+        let error = std::io::Error::last_os_error();
+        // SAFETY: the descriptor the failed setup leaves is closed.
+        unsafe { libc::close(fd) };
+        return Err(anyhow!(
+            "connecting the AF_NDRV socket to {service} failed: {error}"
+        ));
+    }
+    // SAFETY: the descriptor moves into the owner that closes it.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// The `sockaddr_ndrv` that names the service end.
+fn sockaddr_ndrv_of(name: &str) -> libc::sockaddr_ndrv {
+    let mut address: libc::sockaddr_ndrv = unsafe { std::mem::zeroed() };
+    address.snd_len = u8::try_from(std::mem::size_of::<libc::sockaddr_ndrv>())
+        .expect("the sockaddr_ndrv size fits a u8");
+    address.snd_family = u8::try_from(libc::AF_NDRV).expect("AF_NDRV fits a u8");
+    for (slot, byte) in address.snd_name.iter_mut().zip(name.as_bytes()) {
+        *slot = *byte;
+    }
+    address
+}
+
+/// Wire the BPF and NDRV files into the daemon's channel plumbing.
+fn spawn_tasks(
+    bpf: File,
+    ndrv: OwnedFd,
+    public: String,
+    service: &str,
+    mac: Mac,
+) -> anyhow::Result<InterfaceIo> {
+    let (frames_tx, frames) = mpsc::channel::<(Vec<u8>, VnetHeader)>(capacity::FRAMES);
+    let (writer, mut writer_rx) = mpsc::channel::<(Vec<u8>, VnetHeader)>(capacity::WRITER);
+    let (neighbors, mut neighbors_rx) = mpsc::channel::<NeighborCommand>(capacity::NEIGHBORS);
+    // The pair's MAC is one the daemon itself set, so no sender ever
+    // reports a change.
+    let (_mac_tx, mac_changes) = mpsc::channel::<Mac>(capacity::MAC_CHANGES);
+
+    let async_reader = register_fd(bpf)?;
+    tokio::spawn(async move {
+        let reader = async_reader;
+        let mut buffer = vec![0u8; BPF_BUFFER];
+        loop {
+            let mut guard = match reader.readable().await {
+                Ok(guard) => guard,
+                Err(error) => {
+                    debug!(%error, "the BPF read readiness closed");
+                    return;
+                }
+            };
+            // One readiness wait covers every frame the store holds:
+            // each read carries a batch of frames, and the budget
+            // counts frames so one task cannot monopolise the runtime
+            // between awaits.
+            let mut drained = 0;
+            loop {
+                let read = guard
+                    .try_io(|inner| inner.get_ref().read(&mut buffer))
+                    .map(|result| match result {
+                        Ok(count) => Ok(count),
+                        Err(error) => Err(error),
+                    });
+                match read {
+                    Ok(Ok(count)) if count > 0 => {
+                        let frames = parse_bpf_frames(&buffer[..count]);
+                        for frame in frames.iter().cloned() {
+                            if frames_tx.send((frame, VnetHeader::ZERO)).await.is_err() {
+                                return;
+                            }
+                        }
+                        drained += frames.len();
+                        if drained >= READ_BUDGET {
+                            break;
+                        }
+                    }
+                    Ok(Ok(_)) => return,
+                    Ok(Err(error)) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Ok(Err(error)) => {
+                        debug!(%error, "the BPF read failed");
+                        return;
+                    }
+                    Err(_would_block) => break,
+                }
+            }
+        }
+    });
+
+    let async_writer = register_fd(ndrv)?;
+    let destroy_public = public.clone();
+    let destroy_service = service.to_string();
+    tokio::spawn(async move {
+        let writer = async_writer;
+        // Drain the channel: every frame already queued crosses in one
+        // pass, and the writer re-awaits writability only when the
+        // device actually refuses.
+        while let Some((frame, _)) = writer_rx.recv().await {
+            let mut queue = VecDeque::from([frame]);
+            while queue.len() < WRITE_BUDGET {
+                match writer_rx.try_recv() {
+                    Ok((frame, _)) => queue.push_back(frame),
+                    Err(_) => break,
+                }
+            }
+            for frame in queue {
+                'frame: loop {
+                    let mut guard = match writer.writable().await {
+                        Ok(guard) => guard,
+                        Err(error) => {
+                            debug!(%error, "the NDRV write readiness closed");
+                            return;
+                        }
+                    };
+                    // SAFETY: the frame outlives the call.
+                    let written = guard
+                        .try_io(|inner| unsafe {
+                            let count = libc::write(
+                                inner.get_ref().as_raw_fd(),
+                                frame.as_ptr().cast(),
+                                frame.len(),
+                            );
+                            if count < 0 {
+                                Err(std::io::Error::last_os_error())
+                            } else {
+                                Ok(usize::try_from(count).expect("the write count fits a usize"))
+                            }
+                        })
+                        .map(|result| match result {
+                            Ok(count) => Ok(count),
+                            Err(error) => Err(error),
+                        });
+                    match written {
+                        Ok(Ok(count)) if count == frame.len() => break 'frame,
+                        Ok(Ok(_)) => {
+                            debug!("drop: a partial NDRV write");
+                            break 'frame;
+                        }
+                        Ok(Err(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                        Ok(Err(error)) => {
+                            debug!(%error, "the NDRV write failed");
+                            return;
+                        }
+                        Err(_would_block) => {}
+                    }
+                }
+            }
+        }
+        // The writer channel closed, so the network is shutting down:
+        // take the pair with it, so the units are free for the next
+        // start.
+        if let Ok(control) = control_socket() {
+            destroy_interface(&control, &destroy_service);
+            destroy_interface(&control, &destroy_public);
+        }
+    });
+
+    tokio::spawn(async move {
+        // The kernel resolves the next hop itself over the public end:
+        // it asks, the engine's ARP and NDP answers reply, and the
+        // kernel cache keeps what the answers left. No macOS interface
+        // offers a permanent entry the daemon could install, so the
+        // commands close the channel without touching the kernel.
+        while let Some(command) = neighbors_rx.recv().await {
+            trace!(
+                ?command,
+                "the kernel cache needs no entry; the answers hold it"
+            );
+        }
+    });
+
+    Ok(InterfaceIo {
+        name: public,
+        mac,
+        frames,
+        writer,
+        neighbors,
+        mac_changes,
+    })
+}
+
+/// The frames one BPF read carried: each sits behind a
+/// `struct bpf_hdr`, the next frame starts at the next four-byte
+/// boundary, and a frame the store truncated — its capture length
+/// fell short of its data length — is skipped while the walk goes on.
+fn parse_bpf_frames(buffer: &[u8]) -> Vec<Vec<u8>> {
+    let align = |value: usize| (value + 3) & !3;
+    let mut frames = Vec::new();
+    let mut offset = 0;
+    while let Some(rest) = buffer.get(offset..) {
+        // The record header: the timestamp, the capture length, the
+        // data length, and the header's own size, in that order of
+        // `struct bpf_hdr` of `net/bpf.h`.
+        let Some(caplen) = rest
+            .get(8..12)
+            .map(|field| u32::from_ne_bytes(field.try_into().expect("four bytes")))
+        else {
+            break;
+        };
+        let Some(datalen) = rest
+            .get(12..16)
+            .map(|field| u32::from_ne_bytes(field.try_into().expect("four bytes")))
+        else {
+            break;
+        };
+        let Some(hdrlen) = rest
+            .get(16..18)
+            .map(|field| u16::from_ne_bytes(field.try_into().expect("two bytes")))
+        else {
+            break;
+        };
+        let (caplen, datalen, hdrlen) = (
+            usize::try_from(caplen).expect("the capture length fits a usize"),
+            usize::try_from(datalen).expect("the data length fits a usize"),
+            usize::from(hdrlen),
+        );
+        let start = offset + hdrlen;
+        if start + caplen > buffer.len() {
+            // The record ends past the read: the rest is not a frame.
+            break;
+        }
+        if caplen == datalen && caplen > 0 {
+            frames.push(buffer[start..start + caplen].to_vec());
+        } else {
+            trace!(caplen, datalen, "drop: a frame the BPF store truncated");
+        }
+        offset = align(offset + hdrlen + caplen);
+    }
+    frames
+}
+
+/// Register a file descriptor with the tokio reactor.
+///
+/// `AsyncFd::new` is deprecated for its I/O-safety review; this use is
+/// sound because the descriptor is exclusively owned here.
+fn register_fd<F: AsRawFd>(fd: F) -> anyhow::Result<AsyncFd<F>> {
+    #[allow(deprecated)]
+    AsyncFd::new(fd).context("registering a descriptor with the reactor")
+}
+
 /// Build an `ifreq` that names one interface.
 fn ifreq_of(name: &str) -> libc::ifreq {
     let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
@@ -275,7 +816,7 @@ fn ifreq_of(name: &str) -> libc::ifreq {
 
 /// Copy an interface name into a fixed `ifra_name` field.
 // The name byte cast below is sound: the interface names of this
-// layer come from the kernel, which assigns ASCII.
+// layer are `feth` plus digits.
 #[allow(clippy::cast_possible_wrap)]
 fn copy_name(field: &mut [std::os::raw::c_char; libc::IFNAMSIZ], name: &str) {
     for (slot, byte) in field.iter_mut().zip(name.as_bytes()) {
@@ -284,7 +825,7 @@ fn copy_name(field: &mut [std::os::raw::c_char; libc::IFNAMSIZ], name: &str) {
 }
 
 /// The `sockaddr` of one IPv4 address.
-fn sockaddr_of_v4(address: std::net::Ipv4Addr) -> libc::sockaddr {
+fn sockaddr_of_v4(address: Ipv4Addr) -> libc::sockaddr {
     let inner = libc::sockaddr_in {
         sin_len: u8::try_from(std::mem::size_of::<libc::sockaddr_in>())
             .expect("the sockaddr_in size fits a u8"),
@@ -307,11 +848,11 @@ fn sockaddr_mask_v4(prefix: u8) -> libc::sockaddr {
     } else {
         !0u32 << (32 - u32::from(prefix))
     };
-    sockaddr_of_v4(std::net::Ipv4Addr::from(value.to_ne_bytes()))
+    sockaddr_of_v4(Ipv4Addr::from(value.to_ne_bytes()))
 }
 
 /// The `sockaddr_in6` of one IPv6 address.
-fn sockaddr_of_v6(address: std::net::Ipv6Addr) -> libc::sockaddr_in6 {
+fn sockaddr_of_v6(address: Ipv6Addr) -> libc::sockaddr_in6 {
     let mut inner: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
     inner.sin6_len = u8::try_from(std::mem::size_of::<libc::sockaddr_in6>())
         .expect("the sockaddr_in6 size fits a u8");
@@ -335,481 +876,112 @@ fn sockaddr_mask_v6(prefix: u8) -> libc::sockaddr_in6 {
             !(0xffu8 >> remaining)
         };
     }
-    let mut inner = sockaddr_of_v6(std::net::Ipv6Addr::from(mask));
+    let mut inner = sockaddr_of_v6(Ipv6Addr::from(mask));
     inner.sin6_addr = libc::in6_addr { s6_addr: mask };
     inner
-}
-
-/// Wire the utun device into the daemon's channel plumbing.
-fn spawn_utun_tasks(
-    device: UtunDevice,
-    name: String,
-    mac: Mac,
-    index: std::sync::Arc<NeighborIndex>,
-) -> anyhow::Result<InterfaceIo> {
-    let (frames_tx, frames) = mpsc::channel::<(Vec<u8>, VnetHeader)>(capacity::FRAMES);
-    let (writer, mut writer_rx) = mpsc::channel::<(Vec<u8>, VnetHeader)>(capacity::WRITER);
-    let (neighbors, mut neighbors_rx) = mpsc::channel::<NeighborCommand>(capacity::NEIGHBORS);
-    // A layer-3 interface has no hardware address to watch: the MAC is
-    // synthetic, so no sender ever reports a change.
-    let (_mac_tx, mac_changes) = mpsc::channel::<Mac>(capacity::MAC_CHANGES);
-
-    // The routes of the interface, refreshed in the background: the
-    // reader resolves every packet's next hop from them.
-    let routes = Routes::shared();
-    let Some(ifindex) = interface_index(&name) else {
-        anyhow::bail!("the kernel named no interface index for {name}");
-    };
-    let watcher_routes = std::sync::Arc::clone(&routes);
-    std::thread::Builder::new()
-        .name("mlan-route-watch".into())
-        .spawn(move || watch_routes(ifindex, watcher_routes))
-        .context("spawning the route watcher")?;
-
-    let reader_file = device
-        .socket
-        .try_clone()
-        .context("duplicating the utun socket")?;
-    let reader_mac = mac;
-    let reader_index = std::sync::Arc::clone(&index);
-    let reader_routes = std::sync::Arc::clone(&routes);
-    tokio::spawn(async move {
-        let reader = match register_fd(reader_file) {
-            Ok(reader) => reader,
-            Err(error) => {
-                warn!(%error, "registering the utun reader failed");
-                return;
-            }
-        };
-        let mut buffer = vec![0u8; UTUN_READ_BUFFER];
-        loop {
-            let mut guard = match reader.readable().await {
-                Ok(guard) => guard,
-                Err(error) => {
-                    debug!(%error, "utun read readiness closed");
-                    break;
-                }
-            };
-            let mut drained = 0;
-            loop {
-                let read = guard
-                    .try_io(|inner| inner.get_ref().read(&mut buffer))
-                    .map(|result| match result {
-                        Ok(count) => Ok(count),
-                        Err(error) => Err(error),
-                    });
-                match read {
-                    Ok(Ok(count)) if count > 4 => {
-                        let family =
-                            u32::from_ne_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]);
-                        let packet = &buffer[4..count];
-                        if family != libc::AF_INET as u32 && family != libc::AF_INET6 as u32 {
-                            debug!("drop: a utun packet of an unsupported family");
-                            continue;
-                        }
-                        let Some((frame, _)) = packet_device::synthesize_frame(
-                            &reader_routes,
-                            &reader_index,
-                            packet,
-                            reader_mac,
-                        ) else {
-                            continue;
-                        };
-                        if frames_tx.send((frame, VnetHeader::ZERO)).await.is_err() {
-                            return;
-                        }
-                        drained += 1;
-                        if drained >= UTUN_READ_BUDGET {
-                            break;
-                        }
-                    }
-                    Ok(Ok(_)) => return,
-                    Ok(Err(error)) if error.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Ok(Err(error)) => {
-                        debug!(%error, "utun read failed");
-                        return;
-                    }
-                    Err(_would_block) => break,
-                }
-            }
-        }
-    });
-
-    let writer_socket = device.socket;
-    tokio::spawn(async move {
-        while let Some(frame) = writer_rx.recv().await {
-            let mut queue = VecDeque::from([frame]);
-            while queue.len() < capacity::WRITER {
-                match writer_rx.try_recv() {
-                    Ok(frame) => queue.push_back(frame),
-                    Err(_) => break,
-                }
-            }
-            for (frame, _vnet) in queue {
-                let Some(packet) = packet_device::strip_frame(&frame) else {
-                    debug!("drop: a frame the layer-3 device cannot carry");
-                    continue;
-                };
-                let version = u8::from(packet.first().is_some_and(|byte| byte >> 4 == 4));
-                let family = if version == 1 {
-                    libc::AF_INET
-                } else {
-                    libc::AF_INET6
-                };
-                let prefix = FamilyPrefix::new(family);
-                let mut datagram = Vec::with_capacity(4 + packet.len());
-                datagram.extend_from_slice(&prefix.0);
-                datagram.extend_from_slice(packet);
-                // SAFETY: the datagram outlives the call.
-                let result = unsafe {
-                    libc::send(
-                        writer_socket.as_raw_fd(),
-                        datagram.as_ptr().cast(),
-                        datagram.len(),
-                        0,
-                    )
-                };
-                if result < 0 {
-                    debug!(
-                        error = %std::io::Error::last_os_error(),
-                        "utun write failed"
-                    );
-                }
-            }
-        }
-    });
-
-    tokio::spawn(async move {
-        while let Some(command) = neighbors_rx.recv().await {
-            index.apply(command);
-        }
-    });
-
-    Ok(InterfaceIo {
-        name,
-        mac,
-        frames,
-        writer,
-        neighbors,
-        mac_changes,
-    })
-}
-
-/// Register a utun socket with the tokio reactor.
-///
-/// `AsyncFd::new` is deprecated for its I/O-safety review; this use is
-/// sound because the descriptor is exclusively owned here.
-fn register_fd(socket: Socket) -> anyhow::Result<AsyncFd<Socket>> {
-    #[allow(deprecated)]
-    AsyncFd::new(socket).context("registering the utun socket")
-}
-
-/// The interface index the kernel gave the device's name.
-fn interface_index(name: &str) -> Option<u32> {
-    if name.len() >= libc::IFNAMSIZ {
-        return None;
-    }
-    let mut with_zero = name.as_bytes().to_vec();
-    with_zero.push(0);
-    // SAFETY: the name is NUL-terminated and outlives the call.
-    let index = unsafe { libc::if_nametoindex(with_zero.as_ptr().cast()) };
-    u32::try_from(index).ok().filter(|index| *index != 0)
-}
-
-/// Keep the shared route table current: dump the kernel's routes for
-/// `ifindex`, replace the table, sleep, and repeat. A dump that fails
-/// keeps the previous table and logs.
-fn watch_routes(ifindex: u32, routes: std::sync::Arc<Routes>) {
-    loop {
-        match dump_routes(ifindex) {
-            Ok(table) => routes.replace(table),
-            Err(error) => debug!(%error, "the route dump failed; keeping the last table"),
-        }
-        std::thread::sleep(ROUTE_REFRESH);
-    }
-}
-
-/// Dump the kernel routes that point at `ifindex`, over the routing
-/// `sysctl` (`net.route` of `bsd/net/route.h`).
-///
-/// The kernel answers with a buffer of `rt_msghdr` messages, each
-/// carrying its sockaddrs after the header, selected by the
-/// `rtm_addrs` bitmask in the socket-address order of `sys/socket.h`:
-/// destination, gateway, netmask, and the rest. The sockaddrs are
-/// packed to a multiple of eight bytes — the `u_long` alignment the
-/// kernel writes them with. An interface route names its gateway as an
-/// `AF_LINK` sockaddr, which carries no address a peer could declare,
-/// so a direct route keeps a gateway of `None`.
-fn dump_routes(ifindex: u32) -> std::io::Result<RouteTable> {
-    let mib = [libc::CTL_NET, libc::PF_ROUTE, 0, 0, libc::NET_RT_DUMP, 0];
-    let mut length = 0;
-    // SAFETY: the mib outlives the call; a null buffer asks for the
-    // size only.
-    let result = unsafe {
-        libc::sysctl(
-            mib.as_ptr() as *mut libc::c_int,
-            mib.len() as libc::c_uint,
-            std::ptr::null_mut(),
-            &mut length,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if result < 0 || length == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let mut buffer = vec![0u8; length];
-    let mut filled = length;
-    // SAFETY: the mib and the buffer outlive the call.
-    let result = unsafe {
-        libc::sysctl(
-            mib.as_ptr() as *mut libc::c_int,
-            mib.len() as libc::c_uint,
-            buffer.as_mut_ptr().cast(),
-            &mut filled,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if result < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    buffer.truncate(filled);
-
-    let mut routes = Vec::new();
-    let mut cursor = 0;
-    while cursor + std::mem::size_of::<libc::rt_msghdr>() <= buffer.len() {
-        // SAFETY: the message length bounds the header, and the header
-        // is a plain byte struct the kernel wrote.
-        let header = unsafe {
-            std::ptr::read_unaligned(buffer.as_ptr().add(cursor) as *const libc::rt_msghdr)
-        };
-        let message_len = usize::from(header.rtm_msglen);
-        if message_len == 0 || cursor + message_len > buffer.len() {
-            break;
-        }
-        let message = &buffer[cursor..cursor + message_len];
-        cursor += message_len;
-        if u32::from(header.rtm_index) != ifindex {
-            continue;
-        }
-        let route = parse_route_message(&header, message);
-        routes.extend(route);
-    }
-    Ok(RouteTable::new(routes))
-}
-
-/// Parse one route message into a route, when it is a network or host
-/// route with an address the peer could have declared.
-fn parse_route_message(header: &libc::rt_msghdr, message: &[u8]) -> Option<Route> {
-    /// `RTAX_*` of `sys/socket.h`: the socket-address slots a route
-    /// message carries, in order.
-    const RTAX_DST: usize = 0;
-    const RTAX_GATEWAY: usize = 1;
-    const RTAX_NETMASK: usize = 2;
-
-    let mut dst = None;
-    let mut gateway = None;
-    let mut mask = None;
-    let mut cursor = std::mem::size_of::<libc::rt_msghdr>();
-    for rtax in 0..8 {
-        if header.rtm_addrs & (1 << rtax) == 0 {
-            continue;
-        }
-        if message.len() < cursor + 2 {
-            return None;
-        }
-        let family = message[cursor + 1];
-        let sockaddr_len = message[cursor] as usize;
-        let end = (cursor + sockaddr_len).min(message.len());
-        match rtax {
-            RTAX_DST => dst = sockaddr_ip(family, &message[cursor..end]),
-            RTAX_GATEWAY => gateway = sockaddr_ip(family, &message[cursor..end]),
-            RTAX_NETMASK => mask = sockaddr_ip(family, &message[cursor..end]),
-            _ => {}
-        }
-        // The kernel packs the sockaddrs to the `u_long` alignment:
-        // a multiple of eight bytes, and never fewer than that.
-        cursor += ((sockaddr_len + 7) & !7).max(8);
-    }
-    let dst = dst?;
-    let prefix = match mask {
-        Some(IpAddr::V4(mask)) => u32::from(mask).count_ones() as u8,
-        Some(IpAddr::V6(mask)) => 128 - u128::from(mask).trailing_zeros() as u8,
-        // A host route: the kernel flags it `RTF_HOST` and carries no
-        // netmask.
-        _ => match dst {
-            IpAddr::V4(_) => 32,
-            IpAddr::V6(_) => 128,
-        },
-    };
-    Some(Route {
-        net: IpNet { addr: dst, prefix },
-        gateway,
-    })
-}
-
-/// The IP address one sockaddr carries, by its family. An `AF_LINK`
-/// sockaddr — the interface itself, the gateway of a direct route —
-/// has no address a peer could declare, and answers `None`.
-fn sockaddr_ip(family: u8, sockaddr: &[u8]) -> Option<IpAddr> {
-    if family == libc::AF_INET as u8 {
-        let octets: [u8; 4] = sockaddr.get(4..8)?.try_into().expect("four octets");
-        Some(IpAddr::V4(Ipv4Addr::from(octets)))
-    } else if family == libc::AF_INET6 as u8 {
-        let octets: [u8; 16] = sockaddr.get(8..24)?.try_into().expect("sixteen octets");
-        Some(IpAddr::V6(Ipv6Addr::from(octets)))
-    } else {
-        None
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The utun control socket opens on this account or names the
-    /// privilege it lacks. The kernel numbers the interface on its
-    /// own, and the option reads the name back.
+    /// The request the peer command carries matches the kernel's
+    /// layout: 160 bytes for the request, 40 for the `ifdrv` that
+    /// names it.
     #[test]
-    fn the_utun_control_socket_opens_and_names_itself() {
-        let device = match create_utun() {
-            Ok(device) => device,
-            Err(error) => {
-                // The runner may deny the kernel-control socket; the
-                // layer reports that plainly.
-                let text = format!("{error:#}");
-                assert!(
-                    text.contains("the utun control socket")
-                        || text.contains("CTLIOCGINFO")
-                        || text.contains("the utun connect"),
-                    "unexpected failure: {text}"
-                );
-                return;
-            }
-        };
-        assert!(
-            device.name.starts_with("utun"),
-            "the name is {}",
-            device.name
-        );
+    fn the_ioctl_layouts_match_the_kernel() {
+        assert_eq!(std::mem::size_of::<IfFakeRequest>(), 160);
+        assert_eq!(std::mem::size_of::<IfDrv>(), 40);
     }
 
-    /// The synthetic MAC of the layer-3 platforms is locally
-    /// administered and stable.
+    /// The configured name lands on one unit of the daemon's range,
+    /// the same name on the same unit, and the service end sits 5000
+    /// units above it.
     #[test]
-    fn the_synthetic_mac_is_locally_administered() {
-        let addresses = vec![IpNet {
-            addr: std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1)),
-            prefix: 24,
-        }];
-        let mac = packet_device::synthetic_mac("utun9", &addresses);
-        assert_eq!(mac[0] & 0x03, 0x02);
-        assert_eq!(mac, packet_device::synthetic_mac("utun9", &addresses));
-    }
-
-    /// Build one route message: the header flags and addrs bitmask, then
-    /// the packed sockaddrs the kernel would have written.
-    fn route_message(addrs: libc::c_int, sockaddrs: &[&[u8]]) -> (libc::rt_msghdr, Vec<u8>) {
-        let header = libc::rt_msghdr {
-            rtm_addrs: addrs,
-            ..unsafe { std::mem::zeroed() }
-        };
-        let mut message = Vec::new();
-        message.extend_from_slice(&vec![0u8; std::mem::size_of::<libc::rt_msghdr>()]);
-        for sockaddr in sockaddrs {
-            message.extend_from_slice(sockaddr);
-            let stride = ((sockaddr.len() + 7) & !7).max(8);
-            message.resize(message.len() + stride - sockaddr.len(), 0);
+    fn the_name_maps_to_a_stable_pair() {
+        for name in ["mlan0", "net1", "backbone"] {
+            let unit = unit_of(name);
+            assert!((UNIT_BASE..UNIT_BASE + UNIT_SPAN).contains(&unit));
+            assert_eq!(unit_of(name), unit);
+            assert!(unit + SERVICE_OFFSET < 10_000);
         }
-        (header, message)
+        assert_ne!(unit_of("mlan0"), unit_of("mlan1"));
+        assert_ne!(unit_of("mlan0"), unit_of("mlan00"));
     }
 
-    /// An IPv4 `sockaddr_in` as the kernel writes it: the length, the
-    /// family, the port, and the address.
-    fn sockaddr_v4(addr: [u8; 4]) -> Vec<u8> {
-        let mut out = vec![16u8, libc::AF_INET as u8, 0, 0];
-        out.extend_from_slice(&addr);
-        out.extend_from_slice(&[0u8; 8]);
-        out
-    }
-
-    /// An IPv6 `sockaddr_in6`: the length, the family, the port, the
-    /// flow label, the address, and the scope.
-    fn sockaddr_v6(addr: [u8; 16], scope: u32) -> Vec<u8> {
-        let mut out = vec![28u8, libc::AF_INET6 as u8, 0, 0, 0, 0, 0, 0];
-        out.extend_from_slice(&addr);
-        out.extend_from_slice(&scope.to_be_bytes());
-        out
-    }
-
-    /// The mask of a `prefix` length: the family, then the mask bytes in
-    /// place of the address.
-    fn sockaddr_v4_mask(prefix: u8) -> Vec<u8> {
-        let mask = if prefix == 0 {
-            0
-        } else {
-            u32::MAX << (32 - prefix)
-        };
-        sockaddr_v4(mask.to_be_bytes())
-    }
-
-    #[test]
-    fn a_routed_network_message_parses_with_its_gateway() {
-        // The route the operator wrote: 192.168.1.0/24 via fe80::abcd,
-        // with the link-local gateway carrying the interface scope.
-        let addrs = 0x07; // dst | gateway | netmask
-        let (header, message) = route_message(
-            addrs,
-            &[
-                &sockaddr_v4([192, 168, 1, 0]),
-                &sockaddr_v6(
-                    [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xab, 0xcd],
-                    9,
-                ),
-                &sockaddr_v4_mask(24),
-            ],
-        );
-        let route = parse_route_message(&header, &message).expect("the route parses");
-        assert_eq!(
-            route,
-            Route {
-                net: IpNet {
-                    addr: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 0)),
-                    prefix: 24,
-                },
-                gateway: Some(IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0xabcd))),
+    /// The capture record the kernel writes: a 20-byte header, the
+    /// frame, and padding to the next four-byte boundary; one read
+    /// walks the whole store.
+    fn bpf_read(frames: &[&[u8]]) -> Vec<u8> {
+        let mut buffer = Vec::new();
+        for frame in frames {
+            buffer.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
+            buffer.extend_from_slice(&u32::try_from(frame.len()).unwrap().to_ne_bytes());
+            buffer.extend_from_slice(&u32::try_from(frame.len()).unwrap().to_ne_bytes());
+            buffer.extend_from_slice(&20u16.to_ne_bytes());
+            buffer.extend_from_slice(frame);
+            while buffer.len() % 4 != 0 {
+                buffer.push(0);
             }
-        );
+        }
+        buffer
     }
 
     #[test]
-    fn a_direct_route_keeps_no_gateway() {
-        // The connected route of the interface's own prefix: the
-        // gateway slot carries an AF_LINK sockaddr, which answers no
-        // address.
-        let addrs = 0x07;
-        let mut link = vec![20u8, libc::AF_LINK as u8];
-        link.extend_from_slice(&vec![0u8; 18]);
-        let (header, message) = route_message(
-            addrs,
-            &[&sockaddr_v4([192, 0, 2, 0]), &link, &sockaddr_v4_mask(24)],
-        );
-        let route = parse_route_message(&header, &message).expect("the route parses");
-        assert_eq!(route.gateway, None);
-        assert_eq!(route.net.prefix, 24);
+    fn one_read_yields_every_frame() {
+        let one: Vec<u8> = vec![0x02, 0, 0, 0, 0, 1, 0x08, 0, 0x45, 0, 0];
+        let two: Vec<u8> = vec![0xff; 70];
+        let buffer = bpf_read(&[&one, &two]);
+        assert_eq!(parse_bpf_frames(&buffer), vec![one.clone(), two]);
     }
 
     #[test]
-    fn a_host_route_takes_the_full_length() {
-        // No netmask: the prefix is the host length.
-        let addrs = 0x03; // dst | gateway
-        let (header, message) = route_message(
-            addrs,
-            &[&sockaddr_v4([192, 0, 2, 77]), &sockaddr_v4([192, 0, 2, 9])],
+    fn a_truncated_tail_ends_the_walk() {
+        let frame: Vec<u8> = vec![0x02, 0, 0, 0, 0, 2, 0x86, 0xdd];
+        let mut buffer = bpf_read(&[&frame]);
+        // A header that promises more than the read carried.
+        buffer.extend_from_slice(&[0u8; 16]);
+        assert_eq!(parse_bpf_frames(&buffer), vec![frame]);
+    }
+
+    #[test]
+    fn a_truncated_frame_is_skipped_not_parsed() {
+        // The capture length falls short of the data length: the
+        // frame is corrupt, and the walk still reaches the next one.
+        let whole: Vec<u8> = vec![0x33; 30];
+        let mut buffer = bpf_read(&[&whole]);
+        let short = bpf_read(&[&whole]);
+        // Rewrite the first record's capture length to 10.
+        buffer[8..12].copy_from_slice(&10u32.to_ne_bytes());
+        assert_eq!(parse_bpf_frames(&buffer), vec![whole]);
+        assert_eq!(parse_bpf_frames(&short).len(), 1);
+    }
+
+    #[test]
+    fn an_empty_read_yields_no_frames() {
+        assert_eq!(parse_bpf_frames(&[]).len(), 0);
+        assert_eq!(parse_bpf_frames(&[0u8; 10]).len(), 0);
+    }
+
+    /// The NDRV address names the service end: the length covers the
+    /// struct, the family is `AF_NDRV`, and the name fills the field.
+    #[test]
+    fn the_ndrv_address_names_the_service_end() {
+        let address = sockaddr_ndrv_of("feth5100");
+        assert_eq!(
+            u16::from(address.snd_len),
+            u16::try_from(std::mem::size_of::<libc::sockaddr_ndrv>()).unwrap()
         );
-        let route = parse_route_message(&header, &message).expect("the route parses");
-        assert_eq!(route.net.prefix, 32);
-        assert_eq!(route.gateway, Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9))));
+        assert_eq!(
+            u16::from(address.snd_family),
+            u16::try_from(libc::AF_NDRV).unwrap()
+        );
+        let name: Vec<u8> = address
+            .snd_name
+            .iter()
+            .take_while(|byte| **byte != 0)
+            .copied()
+            .collect();
+        assert_eq!(name, b"feth5100".to_vec());
     }
 }
