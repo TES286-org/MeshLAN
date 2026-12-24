@@ -209,6 +209,10 @@ pub struct SocketSet {
     /// Whether every bound socket proved the underlay path merges the
     /// segments of a UDP-GSO datagram back into one.
     giant: bool,
+    /// The reusable scatter-gather structures of the Linux send
+    /// groups.
+    #[cfg(target_os = "linux")]
+    send: linux_io::LinuxSendBatch,
 }
 
 impl SocketSet {
@@ -234,7 +238,13 @@ impl SocketSet {
                 IpAddr::V6(_) => v6 = Some(Arc::new(socket)),
             }
         }
-        Ok(SocketSet { v4, v6, giant })
+        Ok(SocketSet {
+            v4,
+            v6,
+            giant,
+            #[cfg(target_os = "linux")]
+            send: linux_io::LinuxSendBatch::new(),
+        })
     }
 
     /// Whether the underlay proved it merges the segments of one
@@ -254,8 +264,9 @@ impl SocketSet {
     /// the order within a family is preserved. A batch naming a
     /// family no socket serves is one error for the whole call, which
     /// the configuration validation makes unreachable for peer
-    /// endpoints.
-    pub async fn send_batch(&self, packets: &[(SocketAddr, Vec<u8>)]) -> io::Result<()> {
+    /// endpoints. The send structures live in the set and refill per
+    /// group, so a group costs no scatter-gather allocation.
+    pub async fn send_batch(&mut self, packets: &[(SocketAddr, Vec<u8>)]) -> io::Result<()> {
         let mut v4: Vec<(SocketAddr, &Vec<u8>)> = Vec::new();
         let mut v6: Vec<(SocketAddr, &Vec<u8>)> = Vec::new();
         for (to, bytes) in packets {
@@ -264,6 +275,20 @@ impl SocketSet {
                 IpAddr::V6(_) => v6.push((*to, bytes)),
             }
         }
+        #[cfg(target_os = "linux")]
+        for (family, group) in [(self.v4.as_ref(), &v4), (self.v6.as_ref(), &v6)] {
+            if group.is_empty() {
+                continue;
+            }
+            let socket = family.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "no socket of the destination's family is bound",
+                )
+            })?;
+            socket.send_many(group, &mut self.send).await?;
+        }
+        #[cfg(not(target_os = "linux"))]
         for (family, group) in [(self.v4.as_ref(), &v4), (self.v6.as_ref(), &v6)] {
             if group.is_empty() {
                 continue;
@@ -452,11 +477,15 @@ impl FamilySocket {
     /// platform provides. A datagram larger than the wire budget
     /// segments with UDP GSO on Linux: the kernel splits it into
     /// path-sized datagrams the receiving offload merges back.
-    async fn send_many(&self, packets: &[(SocketAddr, &Vec<u8>)]) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    async fn send_many(
+        &self,
+        packets: &[(SocketAddr, &Vec<u8>)],
+        batch: &mut linux_io::LinuxSendBatch,
+    ) -> io::Result<()> {
         if packets.is_empty() {
             return Ok(());
         }
-        #[cfg(target_os = "linux")]
         match &self.io {
             SocketIo::Linux(fd) => {
                 let budget = self.wire_budget;
@@ -470,7 +499,9 @@ impl FamilySocket {
                         match guard.try_io(|inner| {
                             // SAFETY: the batch lives for the duration of the
                             // call and the kernel reads its lists in place.
-                            unsafe { sendmmsg_batch(inner.get_ref().as_raw_fd(), slice, budget) }
+                            unsafe {
+                                sendmmsg_batch(inner.get_ref().as_raw_fd(), slice, budget, batch)
+                            }
                         }) {
                             Ok(result) => match result {
                                 Ok(count) => break count,
@@ -509,7 +540,15 @@ impl FamilySocket {
                 Ok(())
             }
         }
-        #[cfg(not(target_os = "linux"))]
+    }
+
+    /// Send a group of datagrams of one family, one call per
+    /// datagram: the platform's send path.
+    #[cfg(not(target_os = "linux"))]
+    async fn send_many(&self, packets: &[(SocketAddr, &Vec<u8>)]) -> io::Result<()> {
+        if packets.is_empty() {
+            return Ok(());
+        }
         match &self.io {
             SocketIo::Other(socket) => {
                 for (to, bytes) in packets {
@@ -808,6 +847,48 @@ mod linux_io {
         Ok(usize::try_from(filled).expect("a filled count fits a usize"))
     }
 
+    /// The reusable message structures of one `sendmmsg` group: the
+    /// scatter-gather headers, the address slots, and the
+    /// segmentation controls. Every group clears and refills them,
+    /// so the scatter-gather setup of a group costs no allocation
+    /// once the first group sized the structures.
+    ///
+    /// The structures hold raw pointers and plain values only — the
+    /// borrows they encode live within one `sendmmsg` call — so the
+    /// batch keeps its allocation across calls.
+    #[derive(Clone)]
+    pub(super) struct LinuxSendBatch {
+        headers: Vec<libc::mmsghdr>,
+        iovecs: Vec<libc::iovec>,
+        names: Vec<libc::sockaddr_storage>,
+        controls: Vec<Option<SegmentControl>>,
+    }
+
+    // The batch holds raw pointers the kernel reads through, which
+    // makes it not `Send` by default. Moving it between calls is
+    // sound, because every `sendmmsg` call re-points the scatter-
+    // gather lists at the current group before the kernel sees them,
+    // and no pointer is read after the call returns.
+    unsafe impl Send for LinuxSendBatch {}
+
+    impl std::fmt::Debug for LinuxSendBatch {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("LinuxSendBatch").finish_non_exhaustive()
+        }
+    }
+
+    impl LinuxSendBatch {
+        /// Build the empty structures one group fills.
+        pub(super) fn new() -> LinuxSendBatch {
+            LinuxSendBatch {
+                headers: Vec::with_capacity(DATAGRAM_BATCH),
+                iovecs: Vec::with_capacity(DATAGRAM_BATCH),
+                names: Vec::with_capacity(DATAGRAM_BATCH),
+                controls: Vec::with_capacity(DATAGRAM_BATCH),
+            }
+        }
+    }
+
     /// Send one group of datagrams with `sendmmsg`, without blocking.
     /// Returns how many datagrams the call sent, so the caller resumes
     /// the group from there.
@@ -821,11 +902,18 @@ mod linux_io {
         fd: std::os::fd::RawFd,
         packets: &[(SocketAddr, &Vec<u8>)],
         wire_budget: usize,
+        batch: &mut LinuxSendBatch,
     ) -> io::Result<usize> {
-        let mut headers = Vec::with_capacity(packets.len());
-        let mut iovecs = Vec::with_capacity(packets.len());
-        let mut names = Vec::with_capacity(packets.len());
-        let mut controls: Vec<Option<SegmentControl>> = Vec::with_capacity(packets.len());
+        let LinuxSendBatch {
+            headers,
+            iovecs,
+            names,
+            controls,
+        } = batch;
+        headers.clear();
+        iovecs.clear();
+        names.clear();
+        controls.clear();
         for (to, bytes) in packets {
             let (storage, namelen) = socket_addr_as_sockaddr(*to);
             names.push(storage);
@@ -878,6 +966,7 @@ mod linux_io {
     /// size it carries, and the padding to the space the message
     /// needs, aligned the way a `cmsghdr` requires.
     #[repr(C, align(8))]
+    #[derive(Clone)]
     struct SegmentControl {
         header: libc::cmsghdr,
         value: libc::c_ushort,
@@ -1049,7 +1138,11 @@ mod tests {
     /// Send one datagram from `sender` to `receiver`'s socket of the
     /// family `to` names, and return the address the datagram arrived
     /// from.
-    async fn round_trip(sender: &SocketSet, receiver: &SocketSet, to: SocketAddr) -> SocketAddr {
+    async fn round_trip(
+        sender: &mut SocketSet,
+        receiver: &SocketSet,
+        to: SocketAddr,
+    ) -> SocketAddr {
         let bytes = vec![0x5a; 64];
         sender
             .send_batch(&[(to, bytes.clone())])
@@ -1111,14 +1204,14 @@ mod tests {
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             IpAddr::V6(Ipv6Addr::LOCALHOST),
         ];
-        let sender = SocketSet::bind(&binds, 24901, 1500).expect("bind the sender set");
+        let mut sender = SocketSet::bind(&binds, 24901, 1500).expect("bind the sender set");
         let receiver = SocketSet::bind(&binds, 24900, 1500).expect("bind the receiver set");
         let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 24900);
         let v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 24900);
-        let from_v4 = round_trip(&sender, &receiver, v4).await;
+        let from_v4 = round_trip(&mut sender, &receiver, v4).await;
         assert_eq!(from_v4.port(), 24901);
         assert!(from_v4.ip().is_ipv4());
-        let from_v6 = round_trip(&sender, &receiver, v6).await;
+        let from_v6 = round_trip(&mut sender, &receiver, v6).await;
         assert_eq!(from_v6.port(), 24901);
         assert!(from_v6.ip().is_ipv6());
         assert_eq!(receiver.sockets().count(), 2);
@@ -1127,7 +1220,7 @@ mod tests {
     #[tokio::test]
     async fn a_batch_larger_than_one_call_crosses() {
         let binds = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
-        let sender = SocketSet::bind(&binds, 24910, 1500).expect("bind the sender set");
+        let mut sender = SocketSet::bind(&binds, 24910, 1500).expect("bind the sender set");
         let receiver = SocketSet::bind(&binds, 24911, 1500).expect("bind the receiver set");
         let to = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 24911);
         // More datagrams than one batched call carries, so the sender
@@ -1156,7 +1249,7 @@ mod tests {
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             IpAddr::V6(Ipv6Addr::LOCALHOST),
         ];
-        let sender = SocketSet::bind(&binds, 24920, 1500).expect("bind the sender set");
+        let mut sender = SocketSet::bind(&binds, 24920, 1500).expect("bind the sender set");
         let receiver = SocketSet::bind(&binds, 24921, 1500).expect("bind the receiver set");
         let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 24921);
         let v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 24921);
@@ -1187,7 +1280,7 @@ mod tests {
     #[tokio::test]
     async fn an_oversized_datagram_segments_on_the_wire() {
         let binds = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
-        let sender = SocketSet::bind(&binds, 24940, 1500).expect("bind the sender set");
+        let mut sender = SocketSet::bind(&binds, 24940, 1500).expect("bind the sender set");
         let receiver = SocketSet::bind(&binds, 24941, 1500).expect("bind the receiver set");
         let to = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 24941);
         // Two full segments and a tail beyond the 1472-byte wire
@@ -1230,14 +1323,14 @@ mod tests {
     #[tokio::test]
     async fn an_empty_batch_is_a_no_op() {
         let binds = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
-        let sender = SocketSet::bind(&binds, 24930, 1500).expect("bind the sender set");
+        let mut sender = SocketSet::bind(&binds, 24930, 1500).expect("bind the sender set");
         sender.send_batch(&[]).await.expect("the empty batch sends");
     }
 
     #[tokio::test]
     async fn a_family_no_socket_serves_is_an_error() {
         let binds = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
-        let sender = SocketSet::bind(&binds, 24931, 1500).expect("bind the sender set");
+        let mut sender = SocketSet::bind(&binds, 24931, 1500).expect("bind the sender set");
         let v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 24930);
         let error = sender.send_batch(&[(v6, vec![0; 8])]).await;
         assert!(error.is_err());

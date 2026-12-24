@@ -8,6 +8,11 @@ versioning.
 
 ### Changed
 
+- The Linux send groups reuse their scatter-gather structures. One
+  `sendmmsg` call built its message headers, address slots, and
+  segmentation controls fresh — four allocations per group, per
+  chunk, per retry — which the structures now carry across calls in
+  the socket set and refill per group.
 - The Linux receive path hands the datagrams over in the slots they
   arrived in. The batched receive copied every datagram out of its
   fixed buffer — one allocation and one copy per datagram — because

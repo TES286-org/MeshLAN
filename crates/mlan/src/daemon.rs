@@ -174,6 +174,7 @@ pub async fn drive(
     io: InterfaceIo,
     sockets: SocketSet,
 ) -> anyhow::Result<()> {
+    let mut sockets = sockets;
     let mac = io.mac;
     let mut engine = mlan_core::Engine::new(config, secrets, mac)?;
 
