@@ -441,7 +441,7 @@ pub fn fresh_token() -> Token {
 }
 
 /// Generate a fresh cookie-reply nonce.
-fn fresh_cookie_nonce() -> [u8; sizes::COOKIE_NONCE] {
+pub fn fresh_cookie_nonce() -> [u8; sizes::COOKIE_NONCE] {
     let mut nonce = [0u8; sizes::COOKIE_NONCE];
     OsRng.try_fill_bytes(&mut nonce).expect("system rng");
     nonce
@@ -519,23 +519,22 @@ fn cookie_reply_key(address_tag: &[u8; sizes::HANDSHAKE_MAC]) -> [u8; sizes::AES
     key
 }
 
-/// Seal one cookie reply: the cookie under AES-256-GCM with the reply
-/// nonce, keyed by the address tag of the answered initiation.
-///
-/// Returns the 32-byte ciphertext: the encrypted cookie plus the tag.
-pub fn seal_cookie_reply(
-    identity: &PeerId,
+/// Seal one cookie under AES-256-GCM for a cookie reply: the reply
+/// nonce, and the 32-byte ciphertext of the cookie plus its tag. The
+/// key is the address tag of the answered initiation; see
+/// `cookie_reply_key`.
+pub fn seal_cookie(
+    cookie: &[u8; sizes::COOKIE],
     address_tag: &[u8; sizes::HANDSHAKE_MAC],
 ) -> (
     [u8; sizes::COOKIE_NONCE],
     [u8; sizes::COOKIE + sizes::AES_TAG],
 ) {
     let nonce = fresh_cookie_nonce();
-    let cookie = bake_cookie(identity, &nonce);
     let key = cookie_reply_key(address_tag);
     let cipher = Aes256Gcm::new_from_slice(&key).expect("the cookie reply key length");
     let mut sealed = [0u8; sizes::COOKIE + sizes::AES_TAG];
-    sealed[..sizes::COOKIE].copy_from_slice(&cookie);
+    sealed[..sizes::COOKIE].copy_from_slice(cookie);
     let tag = cipher
         .encrypt_inout_detached(
             &Nonce::from(nonce),
@@ -605,26 +604,26 @@ mod tests {
     #[test]
     fn the_cookie_reply_round_trips_for_the_addressed_initiator() {
         let identity = NodeSecrets::generate().identity();
+        let cookie = bake_cookie(&identity, &[7u8; sizes::COOKIE_NONCE]);
         let tag = [0x42u8; sizes::HANDSHAKE_MAC];
-        let (nonce, sealed) = seal_cookie_reply(&identity, &tag);
-        assert_eq!(
-            open_cookie_reply(&tag, &nonce, &sealed),
-            Some(bake_cookie(&identity, &nonce))
-        );
+        let (nonce, sealed) = seal_cookie(&cookie, &tag);
+        assert_eq!(open_cookie_reply(&tag, &nonce, &sealed), Some(cookie));
     }
 
     #[test]
     fn a_cookie_reply_for_another_address_tag_stays_closed() {
         let identity = NodeSecrets::generate().identity();
-        let (nonce, sealed) = seal_cookie_reply(&identity, &[0x42u8; sizes::HANDSHAKE_MAC]);
+        let cookie = bake_cookie(&identity, &[7u8; sizes::COOKIE_NONCE]);
+        let (nonce, sealed) = seal_cookie(&cookie, &[0x42u8; sizes::HANDSHAKE_MAC]);
         assert!(open_cookie_reply(&[0x00u8; sizes::HANDSHAKE_MAC], &nonce, &sealed).is_none());
     }
 
     #[test]
     fn a_tampered_cookie_reply_stays_closed() {
         let identity = NodeSecrets::generate().identity();
+        let cookie = bake_cookie(&identity, &[7u8; sizes::COOKIE_NONCE]);
         let tag = [0x42u8; sizes::HANDSHAKE_MAC];
-        let (nonce, mut sealed) = seal_cookie_reply(&identity, &tag);
+        let (nonce, mut sealed) = seal_cookie(&cookie, &tag);
         sealed[0] ^= 1;
         assert!(open_cookie_reply(&tag, &nonce, &sealed).is_none());
     }
@@ -632,11 +631,12 @@ mod tests {
     #[test]
     fn a_short_cookie_reply_is_rejected() {
         let identity = NodeSecrets::generate().identity();
-        let (_, sealed) = seal_cookie_reply(&identity, &[0x42u8; sizes::HANDSHAKE_MAC]);
+        let cookie = bake_cookie(&identity, &[7u8; sizes::COOKIE_NONCE]);
+        let (_, sealed) = seal_cookie(&cookie, &[0x42u8; sizes::HANDSHAKE_MAC]);
         assert!(open_cookie_reply(
             &[0x42u8; sizes::HANDSHAKE_MAC],
             &[0u8; sizes::COOKIE_NONCE],
-            &sealed[..sizes::COOKIE]
+            &sealed[..sizes::COOKIE],
         )
         .is_none());
     }

@@ -1058,3 +1058,190 @@ fn an_unchanged_mac_is_ignored() {
     pair.a.on_mac_change(pair.now, MAC_A);
     assert!(pair.a.take_actions().is_empty());
 }
+
+#[test]
+fn an_initiation_with_a_wrong_address_tag_is_dropped_silently() {
+    let mut pair = Pair::build();
+    pair.tap_a(&data_frame(MAC_B, MAC_A, b"hello"));
+    let packets = pair.outbound_a();
+    assert_eq!(packets.len(), 1);
+    let intact = packets.into_iter().next().unwrap().1;
+
+    // One flipped body byte leaves the address tag stale, and the
+    // responder drops the message before any cryptographic work.
+    let mut tampered = intact.clone();
+    tampered[5] ^= 1;
+    pair.b.on_udp_packet(pair.now, ADDR_A, &tampered);
+    assert!(pair.b.take_actions().is_empty());
+    assert!(!pair.b.session_established(&pair.a.identity()));
+
+    // The intact message still completes the handshake.
+    pair.b.on_udp_packet(pair.now, ADDR_A, &intact);
+    pair.drain_b();
+    pair.drain_a();
+    assert!(pair.b.session_established(&pair.a.identity()));
+}
+
+/// Flood the responder with initiations that carry a fresh token, a
+/// valid address tag, and a broken signature: each spends the claimed
+/// source's allowance before the signature rejects it.
+fn flood_allowance(pair: &mut Pair, sample: &[u8], count: u8) {
+    for index in 1..=count {
+        let mut bogus = mlan_core::wire::Initiation::decode(sample).expect("the sample decodes");
+        bogus.token = [index; 32];
+        bogus.signature[0] ^= 1;
+        let bytes = bogus.encode(&pair.b.identity(), None);
+        pair.b.on_udp_packet(pair.now, ADDR_A, &bytes);
+    }
+}
+
+#[test]
+fn a_flood_demands_return_routability_and_the_cookie_completes_it() {
+    let mut pair = Pair::build();
+
+    // One real initiation, recorded for the flood to mutate.
+    pair.tap_a(&data_frame(MAC_B, MAC_A, b"hello"));
+    let packets = pair.outbound_a();
+    let sample = packets.into_iter().next().unwrap().1;
+    pair.b.on_udp_packet(pair.now, ADDR_A, &sample);
+    pair.drain_b();
+    pair.drain_a();
+    assert!(pair.b.session_established(&pair.a.identity()));
+
+    // The flood: every message decodes, names a whitelisted initiator,
+    // and carries a fresh token, so each spends the source's allowance
+    // and the rest receive a cookie instead of a handshake.
+    flood_allowance(&mut pair, &sample, 200);
+    let held_back = pair
+        .b
+        .take_actions()
+        .into_iter()
+        .filter_map(|action| match action {
+            Action::SendPacket { bytes, .. } => Some(bytes),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        held_back.len() > 100,
+        "a source past its allowance gets a cookie per initiation"
+    );
+    for bytes in &held_back {
+        assert_eq!(bytes[0], mlan_core::wire::MSG_COOKIE_REPLY);
+    }
+    assert!(
+        pair.b.session_established(&pair.a.identity()),
+        "the flood replaces nothing"
+    );
+
+    // The real node now redeclares its MAC, and its initiation from the
+    // flooded source receives a cookie reply rather than a response.
+    let new_mac: Mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x0f];
+    pair.a.on_mac_change(pair.now, new_mac);
+    let initiation = pair
+        .outbound_a()
+        .into_iter()
+        .map(|(_, bytes)| bytes)
+        .next()
+        .expect("a redeclaration initiation");
+    pair.b.on_udp_packet(pair.now, ADDR_A, &initiation);
+    let answers = pair
+        .b
+        .take_actions()
+        .into_iter()
+        .filter_map(|action| match action {
+            Action::SendPacket { bytes, .. } => Some(bytes),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(answers.len(), 1, "one reply, and it is a cookie");
+    assert_eq!(answers[0][0], mlan_core::wire::MSG_COOKIE_REPLY);
+    assert_eq!(
+        pair.b.endpoint_of(&pair.a.identity()),
+        Some(ADDR_A),
+        "a held-back initiation moves no endpoint"
+    );
+
+    // The initiator opens the cookie, fills the cookie tag, and resends
+    // the same signed message; the responder verifies the tag, bypasses
+    // the allowance, and answers the handshake.
+    let reply = answers.into_iter().next().unwrap();
+    pair.a.on_udp_packet(pair.now, ADDR_B, &reply);
+    let resent = pair
+        .outbound_a()
+        .into_iter()
+        .map(|(_, bytes)| bytes)
+        .next()
+        .expect("the initiation resent with its cookie tag");
+    let decoded = mlan_core::wire::Initiation::decode(&resent).expect("the resend decodes");
+    assert_ne!(decoded.mac2, [0u8; mlan_core::sizes::HANDSHAKE_MAC]);
+    pair.b.on_udp_packet(pair.now, ADDR_A, &resent);
+    pair.drain_b();
+    pair.drain_a();
+    assert!(pair.a.session_established(&pair.b.identity()));
+    assert!(pair.b.session_established(&pair.a.identity()));
+    assert_eq!(
+        pair.b.neighbor_of(&pair.a.identity()),
+        Some((Some(new_mac), vec![IpAddr::V4(V4_A), IpAddr::V6(V6_A)]))
+    );
+
+    // The cookie survives for the next handshake of the same pair: a
+    // fresh initiation carries a valid cookie tag and needs no round.
+    let fresh_mac: Mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x1f];
+    pair.a.on_mac_change(pair.now, fresh_mac);
+    let again = pair
+        .outbound_a()
+        .into_iter()
+        .map(|(_, bytes)| bytes)
+        .next()
+        .expect("another redeclaration initiation");
+    let decoded = mlan_core::wire::Initiation::decode(&again).expect("the initiation decodes");
+    assert_ne!(decoded.mac2, [0u8; mlan_core::sizes::HANDSHAKE_MAC]);
+    pair.b.on_udp_packet(pair.now, ADDR_A, &again);
+    pair.drain_b();
+    pair.drain_a();
+    assert_eq!(
+        pair.b.neighbor_of(&pair.a.identity()),
+        Some((Some(fresh_mac), vec![IpAddr::V4(V4_A), IpAddr::V6(V6_A)]))
+    );
+}
+
+#[test]
+fn a_cookie_reply_that_matches_no_pending_handshake_is_dropped() {
+    let mut pair = Pair::build();
+    establish_session(&mut pair);
+
+    // A cookie reply whose token matches nothing: the engine has no
+    // pending initiation, so nothing changes and nothing is sent.
+    let reply = mlan_core::wire::CookieReply {
+        token: [0x55u8; 32],
+        nonce: [0x33u8; 12],
+        sealed: [0x11u8; 32],
+    };
+    pair.a.on_udp_packet(pair.now, ADDR_B, &reply.encode());
+    assert!(pair.a.take_actions().is_empty());
+}
+
+#[test]
+fn a_forged_cookie_reply_fails_its_tag() {
+    let mut pair = Pair::build();
+    // A holds a pending initiation toward B with no session yet: the
+    // first frame starts the handshake, and the response is withheld.
+    pair.tap_a(&data_frame(MAC_B, MAC_A, b"hello"));
+    let initiation = pair
+        .outbound_a()
+        .into_iter()
+        .map(|(_, bytes)| bytes)
+        .next()
+        .expect("an initiation");
+    // A party that never saw the initiation cannot forge the reply's
+    // sealed cookie: the pending message's address tag names the key.
+    let forged = mlan_core::wire::CookieReply {
+        token: mlan_core::wire::Initiation::decode(&initiation)
+            .expect("the initiation decodes")
+            .token,
+        nonce: [0x33u8; 12],
+        sealed: [0x11u8; 32],
+    };
+    pair.a.on_udp_packet(pair.now, ADDR_B, &forged.encode());
+    assert!(pair.a.take_actions().is_empty());
+}
