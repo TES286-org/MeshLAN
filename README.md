@@ -29,6 +29,11 @@ file per host, and one firewall rule for the whole overlay.
 - **Hybrid post-quantum key agreement.** Each handshake combines X25519
   (RFC 7748) with ML-KEM-768 (FIPS 203), so a captured handshake stays
   secret as long as either scheme holds.
+- **A handshake that holds up under floods.** An initiation ends with
+  an authentication tag the responder checks with one hash, a source
+  that proves no return routability spends a bounded allowance, and a
+  spoofed flood receives a cookie it can never answer. See
+  `docs/PROTOCOL.md`.
 - **Lazy connections.** A node establishes a session only when a frame
   needs it. The mesh reaches at most one session per pair of peers, and
   idle pairs cost nothing.

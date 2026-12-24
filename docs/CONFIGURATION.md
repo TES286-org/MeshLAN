@@ -141,7 +141,9 @@ endpoint = "198.51.100.7:4700"
   setting on them.
 - `addresses` — the overlay addresses, with prefix length, that the
   daemon assigns to the interface and declares to peers in every
-  handshake.
+  handshake. The initiation carries them all, so the daemon refuses
+  more than ten: an address list beyond that exceeds a 1500-byte
+  underlay datagram.
 
 ### `[underlay]`
 

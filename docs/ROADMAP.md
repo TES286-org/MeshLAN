@@ -12,18 +12,6 @@ not scheduled; `docs/STATUS.md` records what is implemented.
   `wintun.dll` and runs its session; a CI job that places the library
   would prove the adapter beyond the compile check.
 
-## Protocol hardening
-
-- **Return-routability check for initiations.** A cookie exchange,
-  in the style of WireGuard's cookie mechanism, would let a responder
-  discard spoofed initiations before it pays for the ML-KEM
-  decapsulation.
-- **Source penalty after failed data decryptions.** A short-lived
-  drop before the cryptographic work would blunt the spoofed-source
-  amplification described in `docs/SECURITY.md`.
-- **Neighbour entry reconciliation.** Remove kernel neighbour entries
-  when a peer withdraws an address in a later handshake.
-
 ## Transport features
 
 - **A peer-path merge probe.** The giant path probes the merge on the

@@ -25,6 +25,7 @@ Every control message starts with a discriminator in its first byte:
 
 - `0x01` — handshake initiation
 - `0x02` — handshake response
+- `0x03` — cookie reply
 
 A data packet carries the first byte of an EtherType instead, which is
 at least 0x06 for real traffic (IANA registry). An Ethernet frame that
@@ -71,7 +72,7 @@ it are dropped.
  0                   1                   2                   3
  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
 +---------------+-----------------------------------------------+
-| type = 0x01   |              version = 2                     |
+| type = 0x01   |              version = 3                     |
 +---------------+-----------------------------------------------+
 |                                                               |
 |                 token (32 bytes, random)                      |
@@ -95,7 +96,11 @@ it are dropped.
 |                 signature (64 bytes)                          |
 |                 Ed25519 over the initiation transcript         |
 |                                                               |
-+---------------------------------------------------------------+
++---------------+-----------------------------------------------+
+|                 address tag (16 bytes)                        |
++---------------+-----------------------------------------------+
+|                 cookie tag (16 bytes)                        |
++---------------+-----------------------------------------------+
 ```
 
 - **token**: random bytes chosen by the initiator. It identifies the
@@ -109,9 +114,18 @@ it are dropped.
   initiator's interface. Each entry is one family byte (`4` or `6`)
   followed by 4 or 16 address bytes. The count byte bounds the list.
 - **signature**: covers the transcript below.
+- **address tag**: the first 16 bytes of HMAC-SHA-256 over the whole
+  message with both trailing tags zeroed, keyed by SHA-256 of the
+  label and the responder's identity. See "Return routability".
+- **cookie tag**: the same MAC keyed by a cookie the responder handed
+  the initiator, over the message with the cookie tag alone zeroed.
+  It is all zeros while the initiator holds no cookie.
 
 An initiation that declares no MAC and no addresses is valid; the
 sender then accepts traffic but declares no neighbour facts.
+
+The signature covers neither trailing tag, so the retry a cookie reply
+triggers resends the same signed bytes with the cookie tag filled.
 
 ### Response
 
@@ -119,7 +133,7 @@ sender then accepts traffic but declares no neighbour facts.
  0                   1                   2                   3
  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
 +---------------+-----------------------------------------------+
-| type = 0x02   |              version = 2                      |
+| type = 0x02   |              version = 3                      |
 +---------------+-----------------------------------------------+
 |                 token (32 bytes, echoed from the initiation) |
 |                                                               |
@@ -184,6 +198,79 @@ The confirmation field is the first 16 bytes of
 `HMAC-SHA-256(k_confirm, H2)`. The initiator checks it after checking
 the response signature; it proves the responder derived the same
 secrets.
+
+A response carries no address or cookie tag. The initiator accepts it
+only against the token of its pending initiation, and a replayed
+response is inert once that first copy consumed the pending
+initiation, so the message has no spoofing surface that a tag would
+close.
+
+## Return routability
+
+The initiation is the only message whose processing is expensive: the
+responder pays an Ed25519 verification and an ML-KEM decapsulation
+for every initiation that reaches it, and an attacker who holds no
+keys can only replay recorded ones. Three mechanisms shape that cost,
+in the order the responder applies them.
+
+**The address tag.** The responder checks it first, at the price of
+one HMAC. The tag is keyed by the responder's own identity, so every
+message not addressed to this node — a replayed initiation aimed at
+another node, or garbage with a random tag — dies before any
+signature or decapsulation work.
+
+**The allowance.** An initiation that passes the whitelist, token,
+and crossed-initiation checks presents either a valid cookie tag or
+it spends the claimed source's allowance: sixteen unverified
+initiations, refilled at four per second, with a separate budget of
+sixty-four unverified initiations per second across every source. A
+source past either receives no handshake at all.
+
+**The cookie reply.** Instead, the responder sends one cookie reply
+and drops the initiation:
+
+```text
+ 0                   1                   2                   3
+ 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
++---------------+-----------------------------------------------+
+| type = 0x03   |              version = 3                      |
++---------------+-----------------------------------------------+
+|                 token (32 bytes, echoed from the initiation) |
+|                                                               |
++---------------------------------------------------------------+
+|                 nonce (12 bytes, random)                     |
++---------------+-----------------------------------------------+
+|                 sealed cookie (32 bytes)                      |
++---------------+-----------------------------------------------+
+```
+
+The cookie is the first 16 bytes of SHA-256 of a label, the
+responder's identity, and the nonce. The reply seals it under
+AES-256-GCM keyed by SHA-256 of a label and the address tag of the
+initiation it answers, so only the initiator that computed that tag —
+the sender of the initiation — can read the cookie. A party that
+never saw the initiation cannot forge a reply the initiator accepts,
+and an on-path replay of an old cookie reply costs the initiator one
+rejected cookie tag and a fresh round.
+
+The initiator stores the cookie, fills the cookie tag of the same
+signed initiation, and resends it at once. The responder verifies the
+tag against the cookies it baked — bypassing the allowance — and the
+handshake proceeds.
+
+The responder bakes a fresh cookie at most every sixty seconds, and
+replies within the window reuse the current cookie, so concurrent
+initiators all hold one that verifies. It remembers each cookie for
+twice the initiator's two-minute lifetime, so a cookie handed out
+just before a rotation still serves its holder's next handshake. An
+initiator that keeps its cookie past its lifetime drops it silently,
+and its next initiation spends the allowance like a first one.
+
+What remains is the honest cost: an attacker speaking from an address
+it owns receives the cookie, completes the round, and buys one full
+handshake per initiation at the same price a real peer pays. The
+cookie reply mechanism follows the cookie exchange of the WireGuard
+protocol (https://www.wireguard.com/protocol/).
 
 ## Data packets
 
@@ -316,6 +403,18 @@ cover true packet duplication on the underlay. The counter window
 accepts replayed packets by design: anti-replay is the job of upper
 layers, which carry their own sequence numbers and checksums.
 
+A packet whose first byte names no control message and whose data
+attempt fails every candidate costs the receiver the full window of
+AES-GCM attempts, and a spoofed source can send those at line rate.
+The receiver counts such packets per session endpoint, and after
+thirty-two of them it skips the data attempt entirely for one
+second — the control parse still runs, so a re-handshake still lands
+and ends the penalty, and one delivered packet clears the count. The
+window trades the session's real traffic against the spoofed for one
+second; a loss burst wider than the forward window engages the same
+penalty on traffic that no longer decrypts anyway, which the skip
+spares the receiver from burning the attempts on.
+
 ## Giant frames
 
 A data packet larger than the underlay path budget travels only
@@ -384,7 +483,10 @@ declared at handshake time:
   keyed by MAC, plus the reverse mapping from each address to the MAC.
 - The daemon installs the addresses as permanent kernel neighbour
   entries on its own interface, so the kernel resolves overlay
-  destinations without broadcasting anything.
+  destinations without broadcasting anything. A peer that withdraws
+  an address in a later handshake — one that restarts with a shorter
+  address list — takes its kernel entry with it; an address another
+  peer took over keeps the newer entry.
 - If the kernel asks anyway — the first frame to an address with no
   entry yet — the daemon answers the ARP request (RFC 826) or the
   neighbour solicitation (RFC 4861) locally from its cache and starts
@@ -469,7 +571,9 @@ A session lives through these events:
   cache forgets it reinstalls a session the attacker cannot use, which
   interrupts traffic until the next periodic handshake; this is an
   availability risk recorded in `docs/SECURITY.md`, not a
-  confidentiality break.
+  confidentiality break. The cookie round trips nothing for a replay
+  that arrives while the receiver is flooded: the replay spends the
+  allowance or answers a cookie reply the spoofed source never sees.
 - **Teardown.** Sessions have no idle timeout in this version, so a
   session survives until the daemon stops or a new handshake replaces
   it.
@@ -483,10 +587,10 @@ The on-wire sizes follow from the primitives:
 - ML-KEM-768 ciphertext 1088, shared secret 32 (FIPS 203)
 - AES-256-GCM key 32, nonce 12, tag 16 (NIST SP 800-38D)
 
-An initiation is 1258 bytes plus 17 bytes per IPv6 address and 5 bytes
+An initiation is 1291 bytes plus 17 bytes per IPv6 address and 5 bytes
 per IPv4 address; it fits one 1500-byte underlay datagram with up to
-12 declared IPv6 addresses. A response is 186 bytes plus its address
-list.
+10 declared IPv6 addresses. A response is 187 bytes plus its address
+list. A cookie reply is 79 bytes.
 
 The overhead a data packet spends on the underlay depends on the
 family it travels over:

@@ -50,6 +50,16 @@ plans.
   checksum, following RFC 793 and RFC 8200 section 8.1.
 - Periodic re-handshake, crossed-initiation tie-break, duplicate
   initiation suppression.
+- Return routability for initiations: every initiation ends with an
+  address tag the responder checks for one HMAC, a source that
+  presents no cookie spends a per-address allowance and a global
+  budget, and a source past either receives a cookie reply it must
+  answer before the handshake proceeds. See `docs/PROTOCOL.md`.
+- A source penalty after failed data decryptions: thirty-two
+  undecryptable, unparsable packets from one session endpoint skip
+  the data attempt for one second; a fresh handshake clears it.
+- Neighbour entry reconciliation: a peer that withdraws an address in
+  a later handshake takes its kernel neighbour entry with it.
 - One UDP port for the whole overlay; endpoint learning only from
   handshakes.
 - IPv4 and IPv6 underlays, including a dual-stack bind that reaches

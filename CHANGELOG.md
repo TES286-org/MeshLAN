@@ -111,6 +111,29 @@ versioning.
   loopback UDP sockets and mock interfaces measure the payload rate
   without the platform device. A run that loses datagrams ends at a
   bounded silence, and the rate covers the frames that crossed.
+- Return routability for initiations, in the style of the WireGuard
+  cookie exchange. Every initiation ends with an address tag — an
+  HMAC keyed by the responder's identity over the message — that
+  costs one HMAC to check and drops every message not addressed to
+  the node before any cryptographic work. A source that presents no
+  cookie spends a per-address allowance of sixteen initiations and a
+  global budget of sixty-four per second; past either, the responder
+  answers with a cookie reply sealed under the address tag, and only
+  a source that receives it completes the handshake. The initiator
+  keeps the cookie for two minutes and the responder remembers it for
+  twice that, so a later handshake under load carries a valid cookie
+  tag and skips the round. The protocol version rises to 3.
+- A source penalty after failed data decryptions: a packet from a
+  session's endpoint that decrypts as no data and parses as no
+  control message is the work of nobody the engine knows, and each
+  cost the receiver a window's worth of failed AES-GCM tags.
+  Thirty-two of them from one endpoint skip the data attempt for one
+  second; the control parse still runs, and a delivered packet or a
+  fresh session clears the count.
+- Neighbour entry reconciliation: a peer that withdraws an address in
+  a later handshake — by restarting with a shorter address list —
+  takes its kernel neighbour entry with it, over netlink on Linux
+  and from the packet-device index on the layer-3 platforms.
 
 ### Fixed
 

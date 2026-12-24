@@ -87,14 +87,22 @@ pub enum Action {
     SendPacket { to: SocketAddr, bytes: Vec<u8> },
     WriteFrame { frame: Vec<u8>, vnet: mlan_core::frame::VnetHeader },
     InstallNeighbor { ip: IpAddr, mac: Mac },
+    RemoveNeighbor { ip: IpAddr },
 }
 ```
 
 `SendPacket` becomes one UDP datagram, `WriteFrame` becomes one TAP
-write, and `InstallNeighbor` becomes one netlink neighbour replacement.
-The engine decides what happens; the daemon moves bytes. All time
-enters the engine as the `now` argument, so tests drive protocol
-timers without sleeping.
+write, `InstallNeighbor` becomes one netlink neighbour replacement, and
+`RemoveNeighbor` becomes one netlink neighbour removal — the withdrawal
+of an address a later handshake no longer declares. The engine decides
+what happens; the daemon moves bytes. All time enters the engine as
+the `now` argument, so tests drive protocol timers without sleeping.
+
+The engine also carries the return-routability machinery of the
+initiation path — the address-tag check, the per-source allowance, the
+baked cookies, and the per-endpoint data-failure penalty — all of it
+advanced by the same `now` and reclaimed on the tick; see
+`docs/PROTOCOL.md` for what each one does.
 
 ## Daemon tasks
 
