@@ -18,7 +18,11 @@ Three kinds of measurement exist:
   frame stream in one direction, and the payload rate the path
   delivers. It measures everything the overlay does per packet except
   the platform device, so it separates the engine, the channels, and
-  the crypto from the interface syscalls.
+  the crypto from the interface syscalls. A run whose receiving kernel
+  buffer drops datagrams — a saturated host exhausts it — ends at a
+  bounded silence instead of a stall, and the rate covers the frames
+  that crossed, so loss reads as a lower rate rather than as a
+  twenty-second wait.
 - The overlay throughput of `scripts/bench.sh`: one TCP stream for a
   fixed time across the overlay, against the alternatives a tunnel
   competes with:
@@ -91,12 +95,13 @@ decide where tuning pays:
   per-packet time on the syscalls of the underlay and the interface,
   the channel hops between the tasks, and the allocations of the
   buffers that cross them. The batching addresses the first two: one
-  event carries a whole receive burst, one send group carries the
-  datagrams of one engine turn, and the writer takes a frame without
-  a timer when it has room. The underlay sockets carry deep buffers,
-  and a send group the output queue refuses retries before it drops,
-  because a gap wider than the counter window silences the session's
-  receive side until the next rekey.
+  event carries a whole receive burst or a whole queue of interface
+  frames, one send group carries the datagrams of one engine turn,
+  and the writer takes a frame without a timer when it has room. The
+  underlay sockets carry deep buffers, and a send group the output
+  queue refuses retries before it drops, because a gap wider than
+  the counter window silences the session's receive side until the
+  next rekey.
 
 The platform device sets the floor the daemon path cannot reach: the
 TAP device of Linux costs one read and one write per frame, and the

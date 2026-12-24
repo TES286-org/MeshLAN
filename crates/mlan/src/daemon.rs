@@ -38,6 +38,12 @@ enum Event {
 /// How often the timer drives `Engine::on_tick`.
 const TICK_PERIOD: Duration = Duration::from_millis(250);
 
+/// How many queued interface frames one engine event carries. The
+/// platform readers drain a burst of frames per readiness, and this
+/// bound lets the forwarder carry what they queued without waiting
+/// for frames that have not arrived yet.
+const TAP_EVENT_BUDGET: usize = 64;
+
 /// Run every network of the configuration.
 ///
 /// Each network gets its own interface, its own socket set, and its own
@@ -197,12 +203,21 @@ pub async fn drive(
         });
     }
 
-    // Interface frame forwarder.
+    // Interface frame forwarder. The frames the reader queued cross
+    // as one event, so a burst costs one channel hop and one clock
+    // reading instead of one per frame.
     let mut frames = io.frames;
     let tap_events = events_tx.clone();
     tokio::spawn(async move {
         while let Some(frame) = frames.recv().await {
-            if tap_events.send(Event::Tap(vec![frame])).await.is_err() {
+            let mut batch = vec![frame];
+            while batch.len() < TAP_EVENT_BUDGET {
+                match frames.try_recv() {
+                    Ok(frame) => batch.push(frame),
+                    Err(_) => break,
+                }
+            }
+            if tap_events.send(Event::Tap(batch)).await.is_err() {
                 break;
             }
         }

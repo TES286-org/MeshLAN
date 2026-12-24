@@ -75,7 +75,13 @@ fn start_node(
     Ok(Node { handle, kernel })
 }
 
-/// Run one measurement: `frames` full-MTU frames from A's kernel to
+/// How long a delivered stream may stay silent before the measurement
+/// calls it the end: a run that loses datagrams — the kernel drops
+/// what an exhausted receive buffer cannot hold — reports the frames
+/// that crossed instead of waiting out the watchdog on the rest.
+const IDLE_GRACE: Duration = Duration::from_millis(500);
+
+/// The measurement: `frames` full-MTU frames from A's kernel to
 /// B's, and the payload bytes per second the path delivered.
 async fn run_once(port_a: u16, port_b: u16, frames: usize, frame: &[u8]) -> f64 {
     let secrets_a = NodeSecrets::generate();
@@ -114,7 +120,10 @@ async fn run_once(port_a: u16, port_b: u16, frames: usize, frame: &[u8]) -> f64 
     // The measurement: a feeder task pushes the frames as fast as the
     // channel takes them, and the measurement counts the frames that
     // arrive at B's interface — a plain receive per frame, so the
-    // harness adds no per-frame timer of its own.
+    // harness adds no per-frame timer of its own. A silence longer
+    // than the grace period ends the count: the frames still missing
+    // crossed into a receive buffer that had no room, and waiting
+    // them out reports the delivery, not the stall.
     let start = Instant::now();
     let feeder = {
         let frames_tx = a.kernel.frames_tx.clone();
@@ -129,22 +138,32 @@ async fn run_once(port_a: u16, port_b: u16, frames: usize, frame: &[u8]) -> f64 
         })
     };
     let mut delivered = 0;
-    let watchdog = tokio::time::Instant::now() + Duration::from_secs(20);
-    while delivered < frames {
-        match tokio::time::timeout_at(watchdog, b.kernel.written.recv()).await {
-            // A watchdog timeout or a closed receiver ends the
-            // measurement with the frames that arrived; the rate
-            // carries the shortfall.
-            Ok(Some(_)) => delivered += 1,
+    let mut last_delivery = Instant::now();
+    let watchdog = last_delivery + Duration::from_secs(20);
+    while delivered < frames && last_delivery < watchdog {
+        match tokio::time::timeout_at(
+            tokio::time::Instant::from_std(last_delivery) + IDLE_GRACE,
+            b.kernel.written.recv(),
+        )
+        .await
+        {
+            Ok(Some(_)) => {
+                delivered += 1;
+                last_delivery = Instant::now();
+            }
             Ok(None) | Err(_) => break,
         }
     }
     feeder.abort();
-    let elapsed = start.elapsed();
+    let elapsed = last_delivery.duration_since(start);
     a.handle.abort();
     b.handle.abort();
-    f64::from(u32::try_from(delivered * frame.len()).expect("the bytes fit a u32"))
-        / elapsed.as_secs_f64()
+    if elapsed.as_secs_f64() > 0.0 {
+        f64::from(u32::try_from(delivered * frame.len()).expect("the bytes fit a u32"))
+            / elapsed.as_secs_f64()
+    } else {
+        0.0
+    }
 }
 
 /// The daemon path benchmark: two nodes, one frame direction, full-MTU

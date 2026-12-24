@@ -26,7 +26,15 @@ never the reverse.
 A network binds one UDP socket per address family named in
 `underlay.bind`, all on the network's single port: `mlan::transport::
 SocketSet` builds them and keeps one IPv4 and one IPv6 socket at
-most. The IPv6 socket is IPv6-only, which is what lets it share the
+most. Each socket asks for deep buffers, which keep a receive burst
+from costing the receiver a gap wider than the counter window; on
+Linux the kernel clamps a plain request to `net.core.rmem_max` — a
+fraction of the request on a default system — so the bind raises the
+sizes again with the force variants, `SO_RCVBUFFORCE` and
+`SO_SNDBUFFORCE`, which require `CAP_NET_ADMIN`, the capability the
+daemon holds for its interface anyway. Without the capability, a
+process that runs only the socket tests, the clamped sizes stay. The
+IPv6 socket is IPv6-only, which is what lets it share the
 port with the IPv4 socket on Linux, Windows, and macOS. A datagram
 leaves on the socket of its destination's family, so a dual-stack
 node reaches IPv4 peers over IPv4 and IPv6 peers over IPv6 from the
@@ -100,7 +108,10 @@ around the engine:
   channel hop and one clock reading.
 - **TAP task** — owns the interface file descriptor. One readiness
   wait drains every frame the kernel queued, up to a budget that keeps
-  one burst from monopolising the task between channel sends.
+  one burst from monopolising the task between channel sends. The
+  forwarder that hands the frames to the engine batches what the
+  reader queued into one event, so a burst costs one channel hop and
+  one clock reading instead of one per frame.
 - **Timer task** — calls `on_tick` at a fixed interval, which is
   granular enough for the seconds-scale timers the protocol uses.
 - **Engine task** — runs the engine under a channel multiplexer, drains

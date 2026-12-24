@@ -40,6 +40,45 @@ fn is_transient(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::WouldBlock || error.raw_os_error() == Some(libc::ENOBUFS)
 }
 
+/// Raise one socket's buffers past the kernel's per-socket clamp,
+/// Linux only.
+///
+/// `net.core.rmem_max` caps `SO_RCVBUF` and `net.core.wmem_max` caps
+/// `SO_SNDBUF` — 208KB each on a default system, a fraction of the
+/// depth a batched receive needs, and the kernel clamps the plain
+/// requests above without a word. The force variants skip the clamp
+/// and require `CAP_NET_ADMIN`, which the daemon holds on Linux for
+/// the interface anyway. A process without the capability — one that
+/// runs only the socket tests — keeps the clamped sizes.
+#[cfg(target_os = "linux")]
+fn force_deep_buffers(socket: &Socket) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let fd = socket.as_raw_fd();
+    for option in [libc::SO_RCVBUFFORCE, libc::SO_SNDBUFFORCE] {
+        let size: libc::c_int =
+            i32::try_from(SOCKET_BUFFER).expect("the socket buffer size fits an int");
+        // SAFETY: the value outlives the call.
+        let result = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                option,
+                std::ptr::from_ref(&size).cast(),
+                u32::try_from(std::mem::size_of_val(&size)).expect("a socklen_t"),
+            )
+        };
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            // Without `CAP_NET_ADMIN` the force variants refuse; the
+            // clamped sizes the plain requests left stay in place.
+            if error.raw_os_error() != Some(libc::EPERM) {
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The sockets of one network, by address family.
 #[derive(Debug, Clone)]
 pub struct SocketSet {
@@ -203,10 +242,13 @@ impl FamilySocket {
         let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
         socket.set_nonblocking(true)?;
         // Deep socket buffers keep a burst from costing the receiver a
-        // gap wider than the counter window: the kernel clamps each
-        // request to the system maximum, so the sizes are best effort.
+        // gap wider than the counter window. The kernel clamps each
+        // request to the system maximum; on Linux, the force variants
+        // raise the clamp under the daemon's capability.
         socket.set_recv_buffer_size(SOCKET_BUFFER)?;
         socket.set_send_buffer_size(SOCKET_BUFFER)?;
+        #[cfg(target_os = "linux")]
+        force_deep_buffers(&socket)?;
         if only_v6 {
             // Sharing the port with the IPv4 socket of the same network
             // requires this socket to refuse IPv4-mapped traffic.
