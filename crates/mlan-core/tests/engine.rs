@@ -1245,3 +1245,84 @@ fn a_forged_cookie_reply_fails_its_tag() {
     pair.a.on_udp_packet(pair.now, ADDR_B, &forged.encode());
     assert!(pair.a.take_actions().is_empty());
 }
+
+#[test]
+fn failed_data_attempts_engage_a_penalty_on_their_endpoint() {
+    let mut pair = Pair::build();
+    establish_session(&mut pair);
+
+    // A real frame crosses to advance the counters.
+    pair.tap_a(&data_frame(MAC_B, MAC_A, b"hello"));
+    let (_, packet) = pair.outbound_a().into_iter().next().expect("a data packet");
+    pair.b.on_udp_packet(pair.now, ADDR_A, &packet);
+    pair.drain_b();
+    assert_eq!(pair.frames_to_b.len(), 1);
+
+    // Spoofed-source garbage from the session's endpoint: no candidate
+    // counter opens it and no control message parses from it.
+    let garbage = [0x04u8; 64];
+    for _ in 0..64 {
+        pair.b.on_udp_packet(pair.now, ADDR_A, &garbage);
+    }
+
+    // The endpoint sits out its penalty window: even the session's real
+    // traffic drops without an attempt.
+    pair.tap_a(&data_frame(MAC_B, MAC_A, b"real"));
+    let (_, packet) = pair.outbound_a().into_iter().next().expect("a data packet");
+    pair.b.on_udp_packet(pair.now, ADDR_A, &packet);
+    assert_eq!(
+        pair.frames_to_b.len(),
+        1,
+        "the real frame drops while the penalty holds"
+    );
+
+    // The window passes and the traffic flows again.
+    pair.now += Duration::from_secs(2);
+    pair.tap_a(&data_frame(MAC_B, MAC_A, b"after"));
+    let (_, packet) = pair.outbound_a().into_iter().next().expect("a data packet");
+    pair.b.on_udp_packet(pair.now, ADDR_A, &packet);
+    pair.drain_b();
+    assert_eq!(pair.frames_to_b.len(), 2);
+}
+
+#[test]
+fn a_fresh_handshake_clears_the_penalty_at_once() {
+    let mut pair = Pair::build();
+    establish_session(&mut pair);
+
+    // Engage the penalty on the endpoint.
+    let garbage = [0x04u8; 64];
+    for _ in 0..64 {
+        pair.b.on_udp_packet(pair.now, ADDR_A, &garbage);
+    }
+
+    // A redeclaration handshake lands while the penalty holds: the
+    // control parse runs despite it, the session replaces, and the
+    // penalty clears with the fresh counters — no window to wait out.
+    let new_mac: Mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x0f];
+    pair.a.on_mac_change(pair.now, new_mac);
+    let initiation = pair
+        .outbound_a()
+        .into_iter()
+        .map(|(_, bytes)| bytes)
+        .next()
+        .expect("a redeclaration initiation");
+    pair.b.on_udp_packet(pair.now, ADDR_A, &initiation);
+    pair.drain_b();
+    pair.drain_a();
+    assert_eq!(
+        pair.b.neighbor_of(&pair.a.identity()),
+        Some((Some(new_mac), vec![IpAddr::V4(V4_A), IpAddr::V6(V6_A)]))
+    );
+
+    // The same instant, the real traffic crosses.
+    pair.tap_a(&frame::build(MAC_B, new_mac, ETHERTYPE_IPV4, b"after"));
+    let (_, packet) = pair.outbound_a().into_iter().next().expect("a data packet");
+    pair.b.on_udp_packet(pair.now, ADDR_A, &packet);
+    pair.drain_b();
+    assert_eq!(
+        pair.frames_to_b.len(),
+        1,
+        "the fresh session carries traffic"
+    );
+}

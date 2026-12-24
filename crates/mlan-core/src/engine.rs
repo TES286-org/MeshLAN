@@ -63,6 +63,17 @@ const ALLOWANCE_CAP: usize = 4096;
 /// flood that rotates its claimed sources.
 const GLOBAL_UNVERIFIED_BUDGET: usize = 64;
 
+/// How many data attempts from one endpoint may fail before the engine
+/// stops decrypting from it. A spoofed-source packet that names a real
+/// session costs the receiver a window's worth of failed tags per
+/// packet; the penalty bounds that burn.
+const DATA_FAILURES_BEFORE_PENALTY: u32 = 32;
+
+/// How long an endpoint past its failure count stays penalised. The
+/// window is a trade — the session's real traffic drops with the
+/// spoofed — and a re-handshake ends it at once.
+const DATA_PENALTY_PERIOD: Duration = Duration::from_secs(1);
+
 /// Bytes the sealed unicast packet of one frame with `vnet` offload
 /// metadata spends on the wire: the `EtherType`, the tag, and — for a
 /// frame with metadata — the marker and the virtio net header, beyond
@@ -135,6 +146,11 @@ struct Peer {
     pending: Option<PendingInit>,
     /// The cookie this node holds from the peer, and when it arrived.
     cookie: Option<([u8; sizes::COOKIE], Instant)>,
+    /// Consecutive data attempts from the endpoint that failed every
+    /// counter candidate and parsed as no control message.
+    data_failures: u32,
+    /// While set, data attempts from the endpoint are skipped.
+    penalty_until: Option<Instant>,
     rekey_at: Instant,
 }
 
@@ -282,6 +298,8 @@ impl Engine {
                 session: None,
                 pending: None,
                 cookie: None,
+                data_failures: 0,
+                penalty_until: None,
                 rekey_at: Instant::now(),
             });
         }
@@ -347,10 +365,23 @@ impl Engine {
             self.dispatch_control(now, from, bytes);
             return;
         };
-        if self.try_deliver_data(idx, bytes) {
+        // An endpoint past its failure count sits out its penalty
+        // window: the data attempt is skipped, and the control parse
+        // still runs, so a re-handshake still lands and ends the
+        // penalty.
+        if self.penalty_engaged(idx, now) {
+            self.dispatch_control(now, from, bytes);
             return;
         }
-        self.dispatch_control(now, from, bytes);
+        if self.try_deliver_data(idx, bytes) {
+            self.clear_data_failures(idx);
+            return;
+        }
+        if is_control_discriminator(bytes) {
+            self.dispatch_control(now, from, bytes);
+            return;
+        }
+        self.note_data_failure(idx, now);
     }
 
     /// The peer a datagram from `from` belongs to, when that peer
@@ -1025,6 +1056,9 @@ impl Engine {
                 Role::Initiator => self.config.session.handshake_period,
                 Role::Responder => self.config.session.responder_period(),
             };
+        // A fresh session means fresh counters; whatever the old one's
+        // endpoint failed belongs to it.
+        self.clear_data_failures(idx);
         if replaced.is_some() {
             info!(
                 peer = hex::encode(self.peers[idx].keys.id),
@@ -1198,6 +1232,33 @@ impl Engine {
         });
     }
 
+    /// Count one more data failure from a peer's endpoint and engage
+    /// the penalty once the failures pass the threshold.
+    fn note_data_failure(&mut self, idx: usize, now: Instant) {
+        self.peers[idx].data_failures += 1;
+        if self.peers[idx].data_failures >= DATA_FAILURES_BEFORE_PENALTY {
+            self.peers[idx].penalty_until = Some(now + DATA_PENALTY_PERIOD);
+            debug!(
+                peer = hex::encode(self.peers[idx].keys.id),
+                "drop: data attempts from the endpoint now skip the decryption"
+            );
+        }
+    }
+
+    /// Whether the endpoint of peer `idx` sits out its penalty window.
+    fn penalty_engaged(&self, idx: usize, now: Instant) -> bool {
+        self.peers[idx]
+            .penalty_until
+            .is_some_and(|until| now < until)
+    }
+
+    /// Forget the endpoint's failures: one delivered packet or one
+    /// fresh session pays for them all.
+    fn clear_data_failures(&mut self, idx: usize) {
+        self.peers[idx].data_failures = 0;
+        self.peers[idx].penalty_until = None;
+    }
+
     fn trigger_discovery(&mut self, now: Instant, key: DiscoveryKey) {
         if let Some(last) = self.discovery_limiter.get(&key) {
             if now.duration_since(*last) < DISCOVERY_LIMIT {
@@ -1222,4 +1283,14 @@ impl std::fmt::Debug for Engine {
             .field("peers", &self.peers.len())
             .finish_non_exhaustive()
     }
+}
+
+/// Whether a packet's first byte names a control message. A packet
+/// that decrypts as no data and parses as no control message is the
+/// work of nobody the engine knows: its source pays one failure.
+fn is_control_discriminator(bytes: &[u8]) -> bool {
+    matches!(
+        bytes.first(),
+        Some(&wire::MSG_INITIATION | &wire::MSG_RESPONSE | &wire::MSG_COOKIE_REPLY)
+    )
 }
