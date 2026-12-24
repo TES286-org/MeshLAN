@@ -10,10 +10,16 @@ versioning.
 
 - The GSO split of a super-frame on a path without the merge built
   sub-frames no receiver accepted: each carried the IP length and the
-  partial transport checksum of the whole super-frame. The split now
-  rewrites the IP length, the IPv4 header checksum, and the full TCP
-  checksum per sub-frame, following RFC 793 and RFC 8200 section 8.1,
-  and only TCP GSO splits.
+  partial transport checksum of the whole super-frame, and repeated
+  the super-frame's TCP sequence number, identification, and FIN and
+  PSH flags. The split now rewrites the IP length, the IPv4 header
+  checksum, and the full TCP checksum per sub-frame, advances the
+  sequence number past the body the earlier sub-frames took, clears
+  FIN and PSH on every sub-frame but the last, advances the IPv4
+  identification by one per sub-frame, and refuses to split a
+  super-frame that carries a SYN segment, following the kernel's GSO
+  segmentation, RFC 793, and RFC 8200 section 8.1, so the receiver's
+  GRO merges the sub-frames back.
 - The TAP reader's buffer truncated the largest TSO super-frame the
   kernel hands over in place. The buffer now covers the super-frame
   plus its virtio net header.

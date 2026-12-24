@@ -850,14 +850,31 @@ fn a_gso_super_frame_splits_without_the_giant_path() {
     // and a TCP checksum of its own; the bodies rebuild the
     // super-frame's.
     let mut rebuilt = Vec::new();
-    for sub_frame in &pair.frames_to_b {
+    let mut body_offset = 0usize;
+    for (index, sub_frame) in pair.frames_to_b.iter().enumerate() {
         let view = frame::parse(sub_frame).unwrap();
         assert_eq!(view.dst, MAC_B);
         assert_eq!(view.src, MAC_A);
         assert_eq!(view.ethertype, ETHERTYPE_IPV4);
         let total = u16::from_be_bytes([sub_frame[16], sub_frame[17]]);
         assert_eq!(usize::from(total), sub_frame.len() - 14);
+        // The sequence number covers the sub-frame's own body, the
+        // identification advances one per sub-frame, and every
+        // sub-frame but the last clears the FIN and PSH flags.
+        let sequence =
+            u32::from_be_bytes([sub_frame[38], sub_frame[39], sub_frame[40], sub_frame[41]]);
+        assert_eq!(sequence, 1000 + u32::try_from(body_offset).unwrap());
+        let identification = u16::from_be_bytes([sub_frame[18], sub_frame[19]]);
+        assert_eq!(identification, u16::try_from(1 + index).unwrap());
+        if index + 1 < pair.frames_to_b.len() {
+            assert_eq!(
+                sub_frame[47] & 0x09,
+                0,
+                "a non-final sub-frame clears PSH and FIN"
+            );
+        }
         rebuilt.extend_from_slice(&view.payload[40..]);
+        body_offset += sub_frame.len() - 54;
     }
     assert_eq!(rebuilt, body);
 }
@@ -876,13 +893,14 @@ fn tcp_super_frame(dst: Mac, src: Mac, body: &[u8]) -> Vec<u8> {
     frame.extend_from_slice(&V4_A.octets());
     frame.extend_from_slice(&V4_B.octets());
     // Source port, destination port, sequence, acknowledgment, data
-    // offset 5, flags, window, checksum, urgent.
+    // offset 5, flags PSH and ACK, window, checksum, urgent. The
+    // kernel never hands a SYN segment over as GSO.
     frame.extend_from_slice(&1234u16.to_be_bytes());
     frame.extend_from_slice(&80u16.to_be_bytes());
     frame.extend_from_slice(&1000u32.to_be_bytes());
     frame.extend_from_slice(&2000u32.to_be_bytes());
     frame.push(5 << 4);
-    frame.push(0x02);
+    frame.push(0x18);
     frame.extend_from_slice(&1024u16.to_be_bytes());
     frame.extend_from_slice(&[0, 0]);
     frame.extend_from_slice(&[0, 0]);
