@@ -181,5 +181,17 @@ versioning.
   the open decrypts one copy of the packet in place across the
   candidate counters, so the data path builds no cipher schedule per
   packet and copies the ciphertext once.
+- The packet-device platforms synthesize the frame's destination from
+  the route's next hop, not from the packet's destination address. A
+  kernel with a layer-2 device resolves the next hop before it writes
+  a frame — the gateway of the covering route, or the destination
+  itself on a direct route — and the adaptation now does the same:
+  each platform reads the kernel routes that point at the device into
+  a shared table (the routing `sysctl` on macOS, the IP Helper table
+  on Windows, refreshed once a second) and maps the hop through the
+  neighbour index. A routed next hop such as
+  `192.168.1.0/24 via fe80::abcd` now reaches the peer that declared
+  `fe80::abcd` with the destination intact, so the far side routes or
+  forwards the packet, where the address-keyed synthesis dropped it.
 
 [Keep a Changelog]: https://keepachangelog.com/en/1.1.0/

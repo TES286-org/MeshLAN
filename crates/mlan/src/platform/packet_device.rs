@@ -13,21 +13,27 @@
 //!
 //! The way in, [`synthesize_frame`]: the platform wraps every packet
 //! the local kernel sends into the device with an Ethernet header. A
-//! unicast destination takes the MAC of the peer that declared its
-//! address — the [`mlan_core::Action::InstallNeighbor`] commands
-//! reach the platform, which keeps them in the [`NeighborIndex`] this
-//! module provides — and a destination nothing declared takes the
-//! zero MAC, which no peer owns: the engine drops the frame and
-//! starts discovery, the documented lazy-establishment behaviour. The
-//! way out, [`strip_frame`]: the platform removes the header from a
-//! frame the engine reconstructed before the write onto the device.
-//! The interface MAC is [`synthetic_mac`]: locally administered,
-//! stable for an unchanged configuration, and declared in the
-//! handshakes. See `docs/ARCHITECTURE.md`.
+//! kernel with a layer-2 device would have resolved the next hop
+//! first — the gateway of the route that covers the destination, or
+//! the destination itself on a direct route — and addressed the frame
+//! to that hop's MAC, so the adaptation does the same: the routes of
+//! the local kernel that point at the device live in the [`Routes`]
+//! this module provides, a platform watcher keeps them current, and
+//! the next hop maps through the [`NeighborIndex`] the engine's
+//! neighbour commands fill. A hop nothing declared takes the zero
+//! MAC, which no peer owns: the engine drops the frame and starts
+//! discovery, the documented lazy-establishment behaviour. A routed
+//! next hop — `192.168.1.0/24 via fe80::abcd` — therefore reaches the
+//! peer that declared `fe80::abcd`, which forwards the packet with
+//! its destination intact. The way out, [`strip_frame`]: the platform
+//! removes the header from a frame the engine reconstructed before
+//! the write onto the device. The interface MAC is [`synthetic_mac`]:
+//! locally administered, stable for an unchanged configuration, and
+//! declared in the handshakes. See `docs/ARCHITECTURE.md`.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use mlan_core::frame::{self, EthFrameView};
 use mlan_core::{IpNet, Mac};
@@ -78,22 +84,94 @@ impl NeighborIndex {
     }
 }
 
+/// One route of the local kernel that points at the packet device:
+/// the destination prefix it covers, and the gateway it names when the
+/// route is not direct.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Route {
+    /// The destination prefix the route covers.
+    pub net: IpNet,
+    /// The gateway the route names; `None` on a direct route.
+    pub gateway: Option<IpAddr>,
+}
+
+/// The routes of the local kernel that point at the packet device.
+///
+/// A platform watcher reads them from the kernel and swaps a fresh
+/// set in; the reader consults the set once per packet.
+#[derive(Debug, Default)]
+pub struct RouteTable {
+    routes: Vec<Route>,
+}
+
+impl RouteTable {
+    /// A table of the given routes.
+    pub fn new(routes: Vec<Route>) -> RouteTable {
+        RouteTable { routes }
+    }
+
+    /// The next hop toward a destination: the gateway of the most
+    /// specific route that covers it, or the destination itself on a
+    /// direct route. `None` when no route covers the destination.
+    fn next_hop(&self, dst: IpAddr) -> Option<IpAddr> {
+        self.routes
+            .iter()
+            .filter(|route| route.net.contains(dst))
+            .max_by_key(|route| route.net.prefix)
+            .map(|route| route.gateway.unwrap_or(dst))
+    }
+}
+
+/// The route table the reader consults and the watcher replaces,
+/// shared between the two.
+#[derive(Debug, Default)]
+pub struct Routes {
+    table: RwLock<RouteTable>,
+}
+
+impl Routes {
+    /// An empty table the watcher fills in.
+    pub fn shared() -> Arc<Routes> {
+        Arc::new(Routes::default())
+    }
+
+    /// Replace the whole table with a fresh dump.
+    pub fn replace(&self, table: RouteTable) {
+        *self.table.write().expect("the route table") = table;
+    }
+
+    /// The next hop toward a destination, in the table or — when the
+    /// snapshot covers nothing, as a dump that has not landed yet or a
+    /// route the kernel changed under the reader — the destination
+    /// itself.
+    fn next_hop(&self, dst: IpAddr) -> IpAddr {
+        self.table
+            .read()
+            .expect("the route table")
+            .next_hop(dst)
+            .unwrap_or(dst)
+    }
+}
+
 /// Synthesize one Ethernet frame for an IP packet the kernel handed
 /// the device over.
 ///
 /// The destination MAC of a unicast packet is the declared MAC of the
-/// peer that owns the destination address; a destination the engine
-/// declared nothing for takes the zero MAC, which the engine routes
-/// nowhere and answers with discovery. A multicast or broadcast
-/// destination takes the group MAC the address maps to, so the engine
-/// carries the packet in its group form. The source MAC is the local
-/// one the platform declared in its handshakes.
+/// peer that owns the packet's next hop — the gateway of the route
+/// that covers the destination, or the destination itself on a direct
+/// route; a hop the engine declared nothing for takes the zero MAC,
+/// which the engine routes nowhere and answers with discovery. A
+/// multicast or broadcast destination takes the group MAC the address
+/// maps to, so the engine carries the packet in its group form. The
+/// source MAC is the local one the platform declared in its
+/// handshakes.
 pub fn synthesize_frame(
+    routes: &Routes,
     index: &NeighborIndex,
     packet: &[u8],
     our_mac: Mac,
 ) -> Option<(Vec<u8>, frame::VnetHeader)> {
-    let destination = destination_mac(index, packet)?;
+    let destination = destination_mac(routes, index, packet)?;
     let ethertype = match packet.first()? >> 4 {
         4 => frame::ETHERTYPE_IPV4,
         _ => frame::ETHERTYPE_IPV6,
@@ -103,7 +181,7 @@ pub fn synthesize_frame(
 }
 
 /// The destination MAC of one IP packet.
-fn destination_mac(index: &NeighborIndex, packet: &[u8]) -> Option<Mac> {
+fn destination_mac(routes: &Routes, index: &NeighborIndex, packet: &[u8]) -> Option<Mac> {
     let version = packet.first()? >> 4;
     if version == 4 {
         let octets: [u8; 4] = packet.get(16..20)?.try_into().expect("four octets");
@@ -121,8 +199,8 @@ fn destination_mac(index: &NeighborIndex, packet: &[u8]) -> Option<Mac> {
             return Some(ipv6_multicast_mac(address));
         }
     }
-    let address = ip_address(packet)?;
-    index.mac_of(address).or(Some([0, 0, 0, 0, 0, 0]))
+    let hop = routes.next_hop(ip_address(packet)?);
+    index.mac_of(hop).or(Some([0, 0, 0, 0, 0, 0]))
 }
 
 /// The destination address of one IP packet.
@@ -197,6 +275,14 @@ mod tests {
         index
     }
 
+    /// The routes of a plain point-to-point device: every destination is
+    /// on-link, so the next hop is the destination itself.
+    fn direct_routes() -> Arc<Routes> {
+        let routes = Routes::shared();
+        routes.replace(RouteTable::new(Vec::new()));
+        routes
+    }
+
     fn v4_packet(dst: [u8; 4]) -> Vec<u8> {
         let mut packet = vec![0x45, 0, 0, 40, 0, 0, 0, 0, 64, 6, 0, 0];
         packet.extend_from_slice(&[192, 0, 2, 1]);
@@ -217,8 +303,13 @@ mod tests {
     #[test]
     fn a_known_unicast_destination_takes_the_peers_mac() {
         let index = index_with(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)), PEER_MAC);
-        let (frame, vnet) =
-            synthesize_frame(&index, &v4_packet([192, 0, 2, 2]), OUR_MAC).expect("synthesizes");
+        let (frame, vnet) = synthesize_frame(
+            &direct_routes(),
+            &index,
+            &v4_packet([192, 0, 2, 2]),
+            OUR_MAC,
+        )
+        .expect("synthesizes");
         let view = frame::parse(&frame).expect("the frame parses");
         assert_eq!(view.dst, PEER_MAC);
         assert_eq!(view.src, OUR_MAC);
@@ -229,8 +320,13 @@ mod tests {
     #[test]
     fn an_unknown_unicast_destination_takes_the_zero_mac() {
         let index = NeighborIndex::new();
-        let (frame, _) =
-            synthesize_frame(&index, &v4_packet([198, 51, 100, 7]), OUR_MAC).expect("synthesizes");
+        let (frame, _) = synthesize_frame(
+            &direct_routes(),
+            &index,
+            &v4_packet([198, 51, 100, 7]),
+            OUR_MAC,
+        )
+        .expect("synthesizes");
         assert_eq!(
             frame::parse(&frame).expect("parses").dst,
             [0, 0, 0, 0, 0, 0]
@@ -247,7 +343,8 @@ mod tests {
         dst[0] = 0xfe;
         dst[1] = 0x80;
         dst[15] = 2;
-        let (frame, _) = synthesize_frame(&index, &v6_packet(dst), OUR_MAC).expect("synthesizes");
+        let (frame, _) = synthesize_frame(&direct_routes(), &index, &v6_packet(dst), OUR_MAC)
+            .expect("synthesizes");
         let view = frame::parse(&frame).expect("parses");
         assert_eq!(view.ethertype, frame::ETHERTYPE_IPV6);
         assert_eq!(view.dst, PEER_MAC);
@@ -256,8 +353,13 @@ mod tests {
     #[test]
     fn a_v4_broadcast_takes_the_broadcast_mac() {
         let index = NeighborIndex::new();
-        let (frame, _) = synthesize_frame(&index, &v4_packet([255, 255, 255, 255]), OUR_MAC)
-            .expect("synthesizes");
+        let (frame, _) = synthesize_frame(
+            &direct_routes(),
+            &index,
+            &v4_packet([255, 255, 255, 255]),
+            OUR_MAC,
+        )
+        .expect("synthesizes");
         assert!(frame::is_broadcast(
             &frame::parse(&frame).expect("parses").dst
         ));
@@ -266,8 +368,13 @@ mod tests {
     #[test]
     fn a_v4_multicast_takes_the_rfc_1112_mac() {
         let index = NeighborIndex::new();
-        let (frame, _) =
-            synthesize_frame(&index, &v4_packet([224, 0, 0, 251]), OUR_MAC).expect("synthesizes");
+        let (frame, _) = synthesize_frame(
+            &direct_routes(),
+            &index,
+            &v4_packet([224, 0, 0, 251]),
+            OUR_MAC,
+        )
+        .expect("synthesizes");
         assert_eq!(
             frame::parse(&frame).expect("parses").dst,
             [0x01, 0x00, 0x5e, 0x00, 0x00, 0xfb]
@@ -284,7 +391,8 @@ mod tests {
         dst[11] = 0x01;
         dst[12] = 0xff;
         dst[15] = 0x02;
-        let (frame, _) = synthesize_frame(&index, &v6_packet(dst), OUR_MAC).expect("synthesizes");
+        let (frame, _) = synthesize_frame(&direct_routes(), &index, &v6_packet(dst), OUR_MAC)
+            .expect("synthesizes");
         assert_eq!(
             frame::parse(&frame).expect("parses").dst,
             [0x33, 0x33, 0xff, 0, 0, 0x02]
@@ -294,8 +402,9 @@ mod tests {
     #[test]
     fn a_short_packet_does_not_synthesize() {
         let index = NeighborIndex::new();
-        assert!(synthesize_frame(&index, &[], OUR_MAC).is_none());
-        assert!(synthesize_frame(&index, &[0x45, 0], OUR_MAC).is_none());
+        let routes = Routes::shared();
+        assert!(synthesize_frame(&routes, &index, &[], OUR_MAC).is_none());
+        assert!(synthesize_frame(&routes, &index, &[0x45, 0], OUR_MAC).is_none());
     }
 
     #[test]
@@ -340,5 +449,94 @@ mod tests {
         assert_eq!(index.mac_of(ip), Some(PEER_MAC));
         index.apply(NeighborCommand::Remove { ip });
         assert_eq!(index.mac_of(ip), None);
+    }
+
+    /// The route the operator wrote for a routed next hop:
+    /// `192.168.1.0/24 via fe80::abcd dev mlan0`.
+    fn routed_table() -> Arc<Routes> {
+        let gateway = IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0xab, 0xcd));
+        let routes = Routes::shared();
+        routes.replace(RouteTable::new(vec![
+            Route {
+                net: IpNet {
+                    addr: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 0)),
+                    prefix: 24,
+                },
+                gateway: Some(gateway),
+            },
+            Route {
+                net: IpNet {
+                    addr: IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0)),
+                    prefix: 64,
+                },
+                gateway: None,
+            },
+        ]));
+        routes
+    }
+
+    #[test]
+    fn a_routed_destination_takes_the_gateway_peer() {
+        // The peer declared the gateway's link-local address; the
+        // packet's destination is behind the gateway. A kernel with a
+        // layer-2 device would have addressed the frame to the
+        // gateway's MAC and kept the destination in the payload.
+        let gateway = IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0xab, 0xcd));
+        let index = index_with(gateway, PEER_MAC);
+        let (frame, _) = synthesize_frame(
+            &routed_table(),
+            &index,
+            &v4_packet([192, 168, 1, 9]),
+            OUR_MAC,
+        )
+        .expect("synthesizes");
+        let view = frame::parse(&frame).expect("parses");
+        assert_eq!(view.dst, PEER_MAC, "the frame goes to the gateway's peer");
+        assert_eq!(view.ethertype, frame::ETHERTYPE_IPV4);
+        // The payload keeps its own destination: the far side routes it.
+        assert_eq!(view.payload[16..20], [192, 168, 1, 9]);
+    }
+
+    #[test]
+    fn a_gateway_nobody_declared_takes_the_zero_mac() {
+        // The route names a gateway no peer declared: the frame the
+        // reader builds carries the zero MAC, and the engine drops it
+        // and starts discovery.
+        let routes = routed_table();
+        let index = NeighborIndex::new();
+        let (frame, _) = synthesize_frame(&routes, &index, &v4_packet([192, 168, 1, 9]), OUR_MAC)
+            .expect("synthesizes");
+        assert_eq!(
+            frame::parse(&frame).expect("parses").dst,
+            [0, 0, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn the_most_specific_route_wins() {
+        // A host route over the routed network: the longer prefix names
+        // the hop.
+        let host_gateway = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99));
+        let routes = Routes::shared();
+        routes.replace(RouteTable::new(vec![
+            Route {
+                net: IpNet {
+                    addr: IpAddr::V4(Ipv4Addr::new(192, 168, 0, 0)),
+                    prefix: 16,
+                },
+                gateway: None,
+            },
+            Route {
+                net: IpNet {
+                    addr: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 7)),
+                    prefix: 32,
+                },
+                gateway: Some(host_gateway),
+            },
+        ]));
+        let index = index_with(host_gateway, PEER_MAC);
+        let (frame, _) = synthesize_frame(&routes, &index, &v4_packet([192, 168, 1, 7]), OUR_MAC)
+            .expect("synthesizes");
+        assert_eq!(frame::parse(&frame).expect("parses").dst, PEER_MAC);
     }
 }

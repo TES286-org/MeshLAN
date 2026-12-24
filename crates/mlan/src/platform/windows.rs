@@ -7,12 +7,17 @@
 //! its own executable, from the `MLAN_WINTUN_DLL` path, or from the
 //! process's library search path; the platform synthesizes the
 //! Ethernet frame around every packet through
-//! [`super::packet_device`]. The interface MAC is synthetic and never
-//! changes, so the MAC watch of the Linux layer has no counterpart
-//! here. See `docs/ARCHITECTURE.md`.
+//! [`super::packet_device`], with the frame's destination resolved
+//! from the next hop of the routes that point at the adapter — a
+//! watcher thread re-reads them from the IP Helper table every
+//! second. The interface MAC is synthetic and never changes, so the
+//! MAC watch of the Linux layer has no counterpart here. See
+//! `docs/ARCHITECTURE.md`.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::ptr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{anyhow, Context};
 use tokio::sync::mpsc;
@@ -23,8 +28,12 @@ use mlan_core::frame::VnetHeader;
 use mlan_core::{IpNet, Mac};
 
 use super::capacity;
-use super::packet_device::{self, NeighborIndex};
+use super::packet_device::{self, NeighborIndex, Route, RouteTable, Routes};
 use super::{InterfaceIo, NeighborCommand};
+use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+
+/// How often the route watcher re-reads the IP Helper table.
+const ROUTE_REFRESH: Duration = Duration::from_secs(1);
 
 /// Create the Wintun adapter and run the interface plumbing. Every
 /// call is synchronous; the signature the platforms share keeps the
@@ -74,7 +83,10 @@ pub fn open(
         .context("reading the Wintun adapter name")?;
     let mac = mac.unwrap_or_else(|| packet_device::synthetic_mac(&name, addresses));
     let index = NeighborIndex::new();
-    let io = spawn_wintun_tasks(session, name, mac, index.clone())?;
+    let ifindex = adapter
+        .get_adapter_index()
+        .context("reading the Wintun adapter index")?;
+    let io = spawn_wintun_tasks(session, name, mac, index.clone(), ifindex)?;
 
     debug!(
         name = %io.name,
@@ -118,6 +130,7 @@ fn spawn_wintun_tasks(
     name: String,
     mac: Mac,
     index: Arc<NeighborIndex>,
+    ifindex: u32,
 ) -> anyhow::Result<InterfaceIo> {
     let (frames_tx, frames) = mpsc::channel::<(Vec<u8>, VnetHeader)>(capacity::FRAMES);
     let (writer, mut writer_rx) = mpsc::channel::<(Vec<u8>, VnetHeader)>(capacity::WRITER);
@@ -126,10 +139,20 @@ fn spawn_wintun_tasks(
     // synthetic, so no sender ever reports a change.
     let (_mac_tx, mac_changes) = mpsc::channel::<Mac>(capacity::MAC_CHANGES);
 
+    // The routes of the adapter, refreshed in the background: the
+    // reader resolves every packet's next hop from them.
+    let routes = Routes::shared();
+    let watcher_routes = Arc::clone(&routes);
+    std::thread::Builder::new()
+        .name("mlan-route-watch".into())
+        .spawn(move || watch_routes(ifindex, watcher_routes))
+        .context("spawning the route watcher")?;
+
     // The receive side blocks in the driver; a dedicated thread owns
     // it and hands every packet to the engine's frame channel.
     let reader_session = Arc::clone(&session);
     let reader_index = Arc::clone(&index);
+    let reader_routes = Arc::clone(&routes);
     let reader_mac = mac;
     let reader = std::thread::Builder::new()
         .name("mlan-wintun-read".into())
@@ -137,9 +160,12 @@ fn spawn_wintun_tasks(
             match reader_session.receive_blocking() {
                 Ok(packet) => {
                     let packet = packet.bytes();
-                    let Some((frame, _)) =
-                        packet_device::synthesize_frame(&reader_index, packet, reader_mac)
-                    else {
+                    let Some((frame, _)) = packet_device::synthesize_frame(
+                        &reader_routes,
+                        &reader_index,
+                        packet,
+                        reader_mac,
+                    ) else {
                         continue;
                     };
                     if frames_tx.blocking_send((frame, VnetHeader::ZERO)).is_err() {
@@ -193,6 +219,95 @@ fn spawn_wintun_tasks(
         neighbors,
         mac_changes,
     })
+}
+
+/// The routes of the local kernel that point at the packet device.
+///
+/// Keep the shared route table current: read the IP Helper table for
+/// `ifindex`, replace the table, sleep, and repeat. A read that fails
+/// keeps the previous table and logs.
+fn watch_routes(ifindex: u32, routes: Arc<Routes>) {
+    loop {
+        match dump_routes(ifindex) {
+            Ok(table) => routes.replace(table),
+            Err(error) => debug!(%error, "the route read failed; keeping the last table"),
+        }
+        std::thread::sleep(ROUTE_REFRESH);
+    }
+}
+
+/// Read the kernel routes that point at `ifindex`, over the IP Helper
+/// `GetIpForwardTable2` table of each address family.
+///
+/// A row names its destination prefix, its prefix length, and its next
+/// hop; a row of the adapter is a route the kernel installed for it,
+/// and the next hop of an on-link row is the unspecified address, which
+/// carries nothing a peer could declare.
+fn dump_routes(ifindex: u32) -> anyhow::Result<RouteTable> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetIpForwardTable2, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
+    };
+    use windows_sys::Win32::Networking::WinSock::ADDRESS_FAMILY;
+
+    let mut routes = Vec::new();
+    for family in [AF_INET as ADDRESS_FAMILY, AF_INET6 as ADDRESS_FAMILY] {
+        let mut table: *mut MIB_IPFORWARD_TABLE2 = ptr::null_mut();
+        // SAFETY: the table pointer outlives the call, and the function
+        // fills it with rows the caller frees.
+        let status = unsafe { GetIpForwardTable2(family, &mut table) };
+        if status != 0 {
+            let code = u32::from(status);
+            anyhow::bail!("the IP Helper route table read failed: {code}");
+        }
+        // SAFETY: the pointer the API produced is valid until the free
+        // call at the end of this block.
+        let (entries, first) = unsafe {
+            let entries = (*table).NumEntries;
+            let first = ptr::addr_of!((*table).Table) as *const MIB_IPFORWARD_ROW2;
+            (entries, first)
+        };
+        for index in 0..entries {
+            // SAFETY: the row array holds `NumEntries` rows.
+            let row = unsafe { ptr::read_unaligned(first.add(index as usize)) };
+            if row.InterfaceIndex != ifindex {
+                continue;
+            }
+            let Some(dst) = inet_address(&row.DestinationPrefix.Prefix) else {
+                continue;
+            };
+            let prefix = row.DestinationPrefix.PrefixLength;
+            let gateway = inet_address(&row.NextHop).filter(|hop| !hop.is_unspecified());
+            routes.push(Route {
+                net: IpNet { addr: dst, prefix },
+                gateway,
+            });
+        }
+        // SAFETY: the pointer names the table the API allocated.
+        unsafe { FreeMibTable(table.cast()) };
+    }
+    Ok(RouteTable::new(routes))
+}
+
+/// The address one IP Helper `SOCKADDR_INET` carries, by its family.
+/// The family sits first in either variant; the address follows at the
+/// variant's own offset — the IPv4 address after the port, the IPv6
+/// address after the flow label, so the reads stay clear of the union.
+fn inet_address(
+    sockaddr: &windows_sys::Win32::Networking::WinSock::SOCKADDR_INET,
+) -> Option<IpAddr> {
+    let bytes = ptr::from_ref(sockaddr).cast::<u8>();
+    // SAFETY: the sockaddr is a 28-byte struct the caller owns, and the
+    // reads stay inside it.
+    let family = unsafe { ptr::read_unaligned(bytes.cast::<u16>()) };
+    if family == AF_INET as u16 {
+        let octets: [u8; 4] = unsafe { ptr::read_unaligned(bytes.add(4).cast()) };
+        Some(IpAddr::V4(Ipv4Addr::from(octets)))
+    } else if family == AF_INET6 as u16 {
+        let octets: [u8; 16] = unsafe { ptr::read_unaligned(bytes.add(8).cast()) };
+        Some(IpAddr::V6(Ipv6Addr::from(octets)))
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

@@ -85,16 +85,17 @@ plans.
 | Platform | Runtime support | Notes |
 | --- | --- | --- |
 | Linux | full | TAP device, offloads, netlink setup, neighbour entries |
-| Windows | runs, packet device | Wintun adapter, Ethernet synthesis, IPv4 addresses |
-| macOS | runs, packet device | utun device, Ethernet synthesis, IPv4 and IPv6 addresses |
+| Windows | runs, packet device | Wintun adapter, route-aware Ethernet synthesis, IPv4 addresses |
+| macOS | runs, packet device | utun device, route-aware Ethernet synthesis, IPv4 and IPv6 addresses |
 
 The pure protocol crate and its tests run on all three platforms.
 macOS exposes no layer-2 device the daemon could open, and the
 supported Windows tunnel adapter, Wintun, is layer 3, so their layers
 adapt the packet device to the engine's frames: the overlay between
 peers stays layer 2, and the Ethernet header is synthesized at the
-local edge — on the way in from the neighbour facts, and stripped on
-the way out. The interface MAC is synthetic. Both carry no offloads,
+local edge — on the way in from the route's next hop, resolved from
+the kernel routes that point at the device, and stripped on the way
+out. The interface MAC is synthetic. Both carry no offloads,
 and Windows assigns IPv4 addresses only; see `docs/CONFIGURATION.md`
 for the Wintun library the Windows layer loads.
 

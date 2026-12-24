@@ -150,15 +150,23 @@ peer still see pure Ethernet frames.
 
 The shared `mlan::platform::packet_device` module holds the bridge.
 It synthesizes the Ethernet header around every packet the kernel
-sends into the device, taking the destination MAC of a unicast packet
-from the neighbour facts the engine installs — which these platforms
-keep in a shared index instead of a kernel table — and it strips the
-header from every frame the engine reconstructed before the write
-onto the device. The interface MAC is synthetic, stable for an
-unchanged configuration, and declared in the handshakes; the
-interface never changes it, so no MAC watch exists. Neither platform
-carries offloads; `mlan::platform::windows` documents the Wintun
-library it loads.
+sends into the device. A kernel with a layer-2 device resolves the
+next hop before it writes a frame — the gateway of the route that
+covers the destination, or the destination itself on a direct route —
+so the adaptation does the same: each platform keeps the kernel
+routes that point at the device in a shared table, refreshed once a
+second — over the routing `sysctl` on macOS and the IP Helper table
+on Windows — and the next hop maps through the neighbour facts the
+engine installs, which these platforms keep in a shared index instead
+of a kernel table. A routed next hop, `192.168.1.0/24` via a peer's
+link-local, therefore reaches that peer with the destination intact
+in the payload, and the far side routes or forwards the packet. The
+module strips the header from every frame the engine reconstructed
+before the write onto the device. The interface MAC is synthetic,
+stable for an unchanged configuration, and declared in the handshakes;
+the interface never changes it, so no MAC watch exists. Neither
+platform carries offloads; `mlan::platform::windows` documents the
+Wintun library it loads.
 
 ## Several networks in one process
 

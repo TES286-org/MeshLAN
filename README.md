@@ -44,7 +44,8 @@ MeshLAN is under initial development. Linux carries the full overlay.
 macOS and Windows offer the daemon no layer-2 device — no TAP in the
 macOS kernel, and the supported Windows adapter, Wintun, is layer 3 —
 so their daemons run over the packet devices (`utun`, Wintun) with
-the Ethernet header synthesized at the local edge; the overlay between
+the Ethernet header synthesized at the local edge and the frame's
+destination taken from the route's next hop; the overlay between
 peers stays layer 2. See `docs/STATUS.md` for what works and
 `docs/ROADMAP.md` for what comes next.
 
