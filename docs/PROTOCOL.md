@@ -385,11 +385,15 @@ would break AES-GCM, so the sender's counter is monotonic and the two
 directions use different keys.
 
 The receiver must guess the counter to decrypt. It keeps the highest
-counter it has accepted, `last`, and tries candidates in this order:
-
-1. `last + 1` through `last + W_f` — covers in-order traffic and
-   reordering from loss;
-2. `last` down to `last - W_b + 1` — covers re-delivered duplicates.
+counter it has accepted, `last`, and tries candidates by their
+distance from the expected next counter: `last + 1` first — in-order
+traffic takes the first candidate — then one step forward and one
+step backward alternating, `last + 2`, `last`, `last + 3`, `last - 1`,
+and so on, because a reordered packet lands within a few counters of
+the expected one. The forward walk covers reordering after loss up to
+`last + W_f`; the backward walk covers re-delivered duplicates down
+to `last - W_b + 1`; the backward window, the smaller, ends first and
+the forward walk continues to its end alone.
 
 A packet whose counter falls outside the window fails every candidate
 and is dropped. The default forward window is `W_f = 64` and the

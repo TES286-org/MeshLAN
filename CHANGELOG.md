@@ -6,6 +6,18 @@ versioning.
 
 ## Unreleased
 
+### Changed
+
+- The receive window tries the counters nearest the expected one
+  first. A reordered packet used to walk the whole forward window
+  before the backward one — a duplicate of the highest accepted
+  counter cost 66 authentication attempts — so a single swap on the
+  underlay multiplied the receive cost by an order of magnitude. The
+  candidates now alternate one step forward and one step backward
+  from the expected counter, which puts every reorder and duplicate
+  within a handful of attempts; the windows and their acceptance
+  sets stay the same.
+
 ### Fixed
 
 - The GSO split of a super-frame on a path without the merge built
