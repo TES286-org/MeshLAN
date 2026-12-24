@@ -33,8 +33,8 @@ use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     DIREG_DRV, HDEVINFO, SPDRP_HARDWAREID, SP_DEVINFO_DATA,
 };
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_OPERATION_ABORTED,
-    GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS,
+    ERROR_OPERATION_ABORTED, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_SYSTEM, OPEN_EXISTING,
@@ -888,7 +888,11 @@ impl RegKey {
     }
 
     /// Open one subkey of an open key with the given access: `None`
-    /// when the subkey does not exist.
+    /// when the subkey does not exist or denies the access — a class
+    /// key holds subkeys an enumeration cannot read, such as the
+    /// `Properties` key of the network class, and the walk skips
+    /// them. The adapter instances carry read access for the
+    /// enumeration.
     fn open_subkey_with_access(
         parent: &RegKey,
         subkey: &str,
@@ -904,7 +908,7 @@ impl RegKey {
                 std::ptr::from_mut(&mut handle),
             )
         };
-        if status == ERROR_FILE_NOT_FOUND {
+        if status == ERROR_FILE_NOT_FOUND || status == ERROR_ACCESS_DENIED {
             return Ok(None);
         }
         if status != 0 {
