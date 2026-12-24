@@ -41,7 +41,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueW, HKEY,
-    HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
+    HKEY_LOCAL_MACHINE, KEY_ENUMERATE_SUB_KEYS, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
@@ -836,23 +836,24 @@ struct RegKey {
     handle: HKEY,
 }
 
-/// The read access the enumeration needs. The class keys of the
-/// network stack are world-readable, so a process without
-/// administrator rights walks them clean; only the write path of the
-/// MAC keyword needs more.
-const KEY_READ: u32 = KEY_QUERY_VALUE;
+/// The read access the enumeration needs: `KEY_QUERY_VALUE` reads a
+/// value and `KEY_ENUMERATE_SUB_KEYS` walks the subkeys, so both
+/// belong to the opens. The class keys of the network stack are
+/// world-readable, so a process without administrator rights walks
+/// them clean; only the write path of the MAC keyword needs more.
+const KEY_WALK: u32 = KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS;
 
 impl RegKey {
     /// Open one registry key under the local machine for reading:
     /// `None` when the key does not exist.
     fn open(path: &str) -> anyhow::Result<Option<RegKey>> {
-        RegKey::open_with_access(path, KEY_READ)
+        RegKey::open_with_access(path, KEY_WALK)
     }
 
     /// Open one subkey of an open key for reading: `None` when the
     /// subkey does not exist.
     fn open_subkey(parent: &RegKey, subkey: &str) -> anyhow::Result<Option<RegKey>> {
-        RegKey::open_subkey_with_access(parent, subkey, KEY_READ)
+        RegKey::open_subkey_with_access(parent, subkey, KEY_WALK)
     }
 
     /// Open one subkey of an open key for the MAC keyword's write:
@@ -861,7 +862,7 @@ impl RegKey {
     /// keyword, and it needs the administrator rights the change
     /// needs anyway.
     fn open_writable_subkey(parent: &RegKey, subkey: &str) -> anyhow::Result<Option<RegKey>> {
-        RegKey::open_subkey_with_access(parent, subkey, KEY_READ | KEY_SET_VALUE)
+        RegKey::open_subkey_with_access(parent, subkey, KEY_WALK | KEY_SET_VALUE)
     }
 
     /// Open one registry key with the given access: `None` when the
