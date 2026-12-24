@@ -1,17 +1,17 @@
-//! The shared adaptation of the platforms whose tunnel device carries
-//! IP packets rather than Ethernet frames.
+//! The shared adaptation of the Windows fallback whose tunnel device
+//! carries IP packets rather than Ethernet frames.
 //!
-//! The overlay stays layer 2 everywhere: the handshakes declare MACs
-//! and addresses, the data packets carry Ethernet payloads, and the
-//! engine never handles a bare IP packet. macOS and Windows expose no
-//! layer-2 device for the daemon to open — the macOS kernel offers
-//! the `utun` control, whose packets carry IP datagrams behind a
-//! four-byte address-family header, and the standard Windows
-//! adapter, Wintun, is a layer-3 TUN driver — so their platform
-//! layers bridge the gap at the local edge, and this module holds the
-//! shared half of that bridge.
+//! The Windows layer opens the TAP adapter of the tap-windows6
+//! driver — a real Ethernet device — and falls back to the Wintun
+//! adapter, the layer-3 TUN driver of the `WireGuard` project, when
+//! the driver is not installed. The overlay stays layer 2 everywhere
+//! either way: the handshakes declare MACs and addresses, the data
+//! packets carry Ethernet payloads, and the engine never handles a
+//! bare IP packet. The Wintun device, however, hands the daemon bare
+//! IP packets, so the fallback bridges the gap at the local edge, and
+//! this module holds the shared half of that bridge.
 //!
-//! The way in, [`synthesize_frame`]: the platform wraps every packet
+//! The way in, [`synthesize_frame`]: the fallback wraps every packet
 //! the local kernel sends into the device with an Ethernet header. A
 //! kernel with a layer-2 device would have resolved the next hop
 //! first — the gateway of the route that covers the destination, or
@@ -25,7 +25,7 @@
 //! discovery, the documented lazy-establishment behaviour. A routed
 //! next hop — `192.168.1.0/24 via fe80::abcd` — therefore reaches the
 //! peer that declared `fe80::abcd`, which forwards the packet with
-//! its destination intact. The way out, [`strip_frame`]: the platform
+//! its destination intact. The way out, [`strip_frame`]: the fallback
 //! removes the header from a frame the engine reconstructed before
 //! the write onto the device. The interface MAC is [`synthetic_mac`]:
 //! locally administered, stable for an unchanged configuration, and

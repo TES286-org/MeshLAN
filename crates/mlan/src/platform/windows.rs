@@ -1,18 +1,20 @@
 //! The Windows platform layer.
 //!
-//! A Wintun adapter — the layer-3 tunnel device of the `WireGuard`
-//! project — gives one IP packet per receive and takes one per send,
-//! with no prefix and no offloads. The driver arrives as the
-//! `wintun.dll` library, which the daemon loads from the directory of
-//! its own executable, from the `MLAN_WINTUN_DLL` path, or from the
-//! process's library search path; the platform synthesizes the
-//! Ethernet frame around every packet through
-//! [`super::packet_device`], with the frame's destination resolved
-//! from the next hop of the routes that point at the adapter — a
-//! watcher thread re-reads them from the IP Helper table every
-//! second. The interface MAC is synthetic and never changes, so the
-//! MAC watch of the Linux layer has no counterpart here. See
-//! `docs/ARCHITECTURE.md`.
+//! The layer-2 path opens the TAP adapter of the `tap-windows6`
+//! driver — a real Ethernet device — through
+//! [`super::tap_win`]. When the driver is not installed, the layer
+//! falls back to the Wintun adapter — the layer-3 tunnel device of
+//! the `WireGuard` project — which gives one IP packet per receive
+//! and takes one per send, with no prefix and no offloads; the
+//! fallback synthesizes the Ethernet frame around every packet
+//! through [`super::packet_device`], with the frame's destination
+//! resolved from the next hop of the routes that point at the
+//! adapter — a watcher thread re-reads them from the IP Helper
+//! table every second. The driver arrives with the `OpenVPN`
+//! installer; the fallback needs the `wintun.dll` library, which the
+//! daemon loads from the directory of its own executable, from the
+//! `MLAN_WINTUN_DLL` path, or from the process's library search
+//! path. See `docs/CONFIGURATION.md`.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ptr;
@@ -29,16 +31,41 @@ use mlan_core::{IpNet, Mac};
 
 use super::capacity;
 use super::packet_device::{self, NeighborIndex, Route, RouteTable, Routes};
+use super::tap_win;
 use super::{InterfaceIo, NeighborCommand};
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 
 /// How often the route watcher re-reads the IP Helper table.
 const ROUTE_REFRESH: Duration = Duration::from_secs(1);
 
-/// Create the Wintun adapter and run the interface plumbing. Every
+/// Create the overlay interface: the TAP adapter of the tap-windows6
+/// driver, or the Wintun fallback when the driver is absent. Every
 /// call is synchronous; the signature the platforms share keeps the
 /// daemon's start-up sequence uniform.
 pub fn open(
+    name: &str,
+    mac: Option<Mac>,
+    mtu: u16,
+    offload: bool,
+    gso_cap: Option<u32>,
+    addresses: &[IpNet],
+) -> anyhow::Result<InterfaceIo> {
+    match tap_win::open(name, mac, mtu, addresses) {
+        Ok(io) => Ok(io),
+        Err(error) if error.downcast_ref::<tap_win::DriverMissing>().is_some() => {
+            warn!(
+                %error,
+                "the tap-windows6 driver is not installed; the Wintun layer-3 fallback carries this interface"
+            );
+            open_wintun(name, mac, mtu, offload, gso_cap, addresses)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Open the Wintun adapter and run the interface plumbing of the
+/// layer-3 fallback.
+fn open_wintun(
     name: &str,
     mac: Option<Mac>,
     mtu: u16,
@@ -145,7 +172,7 @@ fn spawn_wintun_tasks(
     let watcher_routes = Arc::clone(&routes);
     std::thread::Builder::new()
         .name("mlan-route-watch".into())
-        .spawn(move || watch_routes(ifindex, watcher_routes))
+        .spawn(move || watch_routes(ifindex, &watcher_routes))
         .context("spawning the route watcher")?;
 
     // The receive side blocks in the driver; a dedicated thread owns
@@ -226,7 +253,7 @@ fn spawn_wintun_tasks(
 /// Keep the shared route table current: read the IP Helper table for
 /// `ifindex`, replace the table, sleep, and repeat. A read that fails
 /// keeps the previous table and logs.
-fn watch_routes(ifindex: u32, routes: Arc<Routes>) {
+fn watch_routes(ifindex: u32, routes: &Routes) {
     loop {
         match dump_routes(ifindex) {
             Ok(table) => routes.replace(table),
@@ -247,23 +274,22 @@ fn dump_routes(ifindex: u32) -> anyhow::Result<RouteTable> {
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         FreeMibTable, GetIpForwardTable2, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
     };
-    use windows_sys::Win32::Networking::WinSock::ADDRESS_FAMILY;
 
     let mut routes = Vec::new();
-    for family in [AF_INET as ADDRESS_FAMILY, AF_INET6 as ADDRESS_FAMILY] {
+    for family in [AF_INET, AF_INET6] {
         let mut table: *mut MIB_IPFORWARD_TABLE2 = ptr::null_mut();
         // SAFETY: the table pointer outlives the call, and the function
         // fills it with rows the caller frees.
-        let status = unsafe { GetIpForwardTable2(family, &mut table) };
+        let status = unsafe { GetIpForwardTable2(family, std::ptr::from_mut(&mut table)) };
         if status != 0 {
-            let code = u32::from(status);
+            let code = status;
             anyhow::bail!("the IP Helper route table read failed: {code}");
         }
         // SAFETY: the pointer the API produced is valid until the free
         // call at the end of this block.
         let (entries, first) = unsafe {
             let entries = (*table).NumEntries;
-            let first = ptr::addr_of!((*table).Table) as *const MIB_IPFORWARD_ROW2;
+            let first = ptr::addr_of!((*table).Table).cast::<MIB_IPFORWARD_ROW2>();
             (entries, first)
         };
         for index in 0..entries {
@@ -299,10 +325,10 @@ fn inet_address(
     // SAFETY: the sockaddr is a 28-byte struct the caller owns, and the
     // reads stay inside it.
     let family = unsafe { ptr::read_unaligned(bytes.cast::<u16>()) };
-    if family == AF_INET as u16 {
+    if family == AF_INET {
         let octets: [u8; 4] = unsafe { ptr::read_unaligned(bytes.add(4).cast()) };
         Some(IpAddr::V4(Ipv4Addr::from(octets)))
-    } else if family == AF_INET6 as u16 {
+    } else if family == AF_INET6 {
         let octets: [u8; 16] = unsafe { ptr::read_unaligned(bytes.add(8).cast()) };
         Some(IpAddr::V6(Ipv6Addr::from(octets)))
     } else {

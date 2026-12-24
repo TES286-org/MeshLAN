@@ -5,8 +5,10 @@
 //! sent, a sender that writes frames back onto the device, and a
 //! sender that installs permanent neighbour entries. Linux has its
 //! TAP device; macOS crosses a pair of the kernel's fake Ethernet
-//! interfaces; Windows adapts the Wintun packet device through
-//! `platform::packet_device`. See `docs/ARCHITECTURE.md`.
+//! interfaces; Windows opens the TAP adapter of the tap-windows6
+//! driver, and without the driver it adapts the Wintun packet device
+//! through `platform::packet_device`. See
+//! `docs/ARCHITECTURE.md`.
 
 use std::net::IpAddr;
 use std::time::Duration;
@@ -66,6 +68,8 @@ const SEND_TIMEOUT: Duration = Duration::from_millis(100);
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "windows")]
+mod tap_win;
 #[cfg(target_os = "windows")]
 mod windows;
 
