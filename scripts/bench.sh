@@ -61,7 +61,6 @@ ip link set ub-a netns "$NS_A"
 ip link set ub-b netns "$NS_B"
 in_a() { ip netns exec "$NS_A" "$@"; }
 in_b() { ip netns exec "$NS_B" "$@"; }
-in_ns() { ip netns exec "$1" "${@:2}"; }
 in_a ip addr add 198.18.0.1/30 dev ub-a
 in_b ip addr add 198.18.0.2/30 dev ub-b
 in_a ip link set ub-a up
@@ -79,6 +78,9 @@ SERVER_PIDS=""
 # Both sides run under `timeout`: a tunnel that loses its traffic
 # stalls the client in its writes and the server in its listen, and
 # the run then reports zero instead of hanging the whole benchmark.
+# `timeout` executes its argument, and a shell function is not an
+# executable, so both calls run `ip netns exec` — the executor the
+# namespace helpers wrap — in its place.
 run_iperf() {
     name=$1
     connect=$2
@@ -86,11 +88,13 @@ run_iperf() {
     server_ns=$4
     client_budget=$((SECONDS_PER_TEST * 12 + 30))
     server_budget=$((SECONDS_PER_TEST + 30))
-    timeout "$server_budget" in_ns "$server_ns" iperf3 -s -1 -p "$listen_port" >/dev/null 2>&1 &
+    timeout "$server_budget" ip netns exec "$server_ns" \
+        iperf3 -s -1 -p "$listen_port" >/dev/null 2>&1 &
     server=$!
     SERVER_PIDS="$SERVER_PIDS $server"
     sleep 0.2
-    output=$(timeout "$client_budget" in_a iperf3 -c "$connect" -p "$listen_port" -t "$SECONDS_PER_TEST" \
+    output=$(timeout "$client_budget" ip netns exec "$NS_A" \
+        iperf3 -c "$connect" -p "$listen_port" -t "$SECONDS_PER_TEST" \
         2>&1 || true)
     wait "$server" 2>/dev/null || true
     # The sender summary line: "... sec <size> GBytes <rate> Gbits/sec
