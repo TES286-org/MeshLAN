@@ -370,11 +370,14 @@ echo "$PING" | grep -q ' 0% packet loss' \
 # A third pair runs the offload mode with a giant overlay MTU: the
 # virtio net header rides with every frame, TSO super-frames cross
 # split or merged as the underlay allows, and a TCP transfer of two
-# megabytes across the overlay must arrive intact.
+# megabytes across the overlay must arrive intact. The MTU requests
+# the giant cap: the largest IP datagram minus the offload header
+# budget (57 over IPv4) and the giant headroom (128).
 IF_E=mlanteste
 IF_F=mlantestf
 PORT_E=4790
 PORT_F=4791
+GIANT_CAP=65350
 
 command -v python3 >/dev/null 2>&1 \
     || fail "python3 is required for the giant-mode transfer"
@@ -391,7 +394,7 @@ cat >"$TMP/e.toml" <<EOF
 name = "$IF_E"
 addresses = ["fe80::13/64", "192.0.2.13/24"]
 offload = true
-mtu = 65478
+mtu = $GIANT_CAP
 
 [underlay]
 bind = "127.0.0.1"
@@ -412,7 +415,7 @@ cat >"$TMP/f.toml" <<EOF
 name = "$IF_F"
 addresses = ["fe80::14/64", "192.0.2.14/24"]
 offload = true
-mtu = 65478
+mtu = $GIANT_CAP
 
 [underlay]
 bind = "127.0.0.1"
@@ -445,7 +448,7 @@ wait_addr_ready "$IF_E" fe80::13
 wait_addr_ready "$IF_F" fe80::14
 
 MTU=$(ip link show "$IF_E" | sed -n 's/.*mtu \([0-9]*\).*/\1/p' | head -1)
-[ "$MTU" = 65478 ] || fail "expected MTU 65478 on $IF_E, found $MTU"
+[ "$MTU" = "$GIANT_CAP" ] || fail "expected MTU $GIANT_CAP on $IF_E, found $MTU"
 
 # The transfer: a Python TCP server on F receives the bytes a client
 # on E pushes; the count must match.

@@ -385,11 +385,15 @@ would break AES-GCM, so the sender's counter is monotonic and the two
 directions use different keys.
 
 The receiver must guess the counter to decrypt. It keeps the highest
-counter it has accepted, `last`, and tries candidates in this order:
-
-1. `last + 1` through `last + W_f` — covers in-order traffic and
-   reordering from loss;
-2. `last` down to `last - W_b + 1` — covers re-delivered duplicates.
+counter it has accepted, `last`, and tries candidates by their
+distance from the expected next counter: `last + 1` first — in-order
+traffic takes the first candidate — then one step forward and one
+step backward alternating, `last + 2`, `last`, `last + 3`, `last - 1`,
+and so on, because a reordered packet lands within a few counters of
+the expected one. The forward walk covers reordering after loss up to
+`last + W_f`; the backward walk covers re-delivered duplicates down
+to `last - W_b + 1`; the backward window, the smaller, ends first and
+the forward walk continues to its end alone.
 
 A packet whose counter falls outside the window fails every candidate
 and is dropped. The default forward window is `W_f = 64` and the
@@ -427,21 +431,30 @@ at start-up and records the result in the configuration the engine
 sees; a network whose nodes disagree about the giant capability
 drops its oversized frames on the nodes without it. The overlay MTU a
 giant network may set is bounded by the largest IP datagram minus the
-offload header budget: 65478 for an IPv4 underlay, 65458 for IPv6.
+offload header budget and a headroom of 128 bytes: 65350 for an IPv4
+underlay, 65330 for IPv6. The headroom keeps the largest giant
+datagram below the 16-bit IP length boundary, where aggregation
+layers between the two ends — veth merge, receive offloads, further
+encapsulation — refuse a datagram silently, in a place the two
+endpoints' own probes cannot see.
 
 A GSO super-frame on a node without the giant path travels split: the
 engine cuts the super-frame into sub-frames the path budget carries,
 and each sub-frame stands on the wire as a complete frame — the
-header prefix GSO segmentation replicates, with the IP length, the
+header prefix GSO segmentation replicates, with the TCP sequence
+number advanced past the body the earlier sub-frames took, the FIN
+and PSH flags cleared on every sub-frame but the last, the IPv4
+identification advanced by one per sub-frame, and the IP length, the
 IPv4 header checksum, and the TCP checksum rewritten for the
 sub-frame's own body per RFC 793 and RFC 8200 section 8.1, and no
 GSO metadata left. Only TCP GSO splits, because the cut points of a
 byte-stream protocol are free; a super-frame of any other GSO type,
-or whose headers do not parse, is dropped. A frame beyond the path
-budget without GSO metadata — a jumbo datagram of a non-TCP flow on
-a path without the merge — is dropped as well: carrying it would
-need IP fragmentation on the underlay, which hides a misconfigured
-MTU behind a performance cliff.
+whose headers do not parse, or whose TCP header carries a SYN — a
+segment the kernel always sends alone — is dropped. A frame beyond
+the path budget without GSO metadata — a jumbo datagram of a non-TCP
+flow on a path without the merge — is dropped as well: carrying it
+would need IP fragmentation on the underlay, which hides a
+misconfigured MTU behind a performance cliff.
 
 A loss burst wider than the forward counter window leaves the
 session's receive side silent — every later packet's counter lies

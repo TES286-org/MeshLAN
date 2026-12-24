@@ -360,7 +360,14 @@ impl Engine {
     }
 
     /// Handle one underlay datagram.
-    pub fn on_udp_packet(&mut self, now: Instant, from: SocketAddr, bytes: &[u8]) {
+    ///
+    /// The datagram decrypts in place: a data packet's bytes hold
+    /// the plaintext once its session accepts them, and a control
+    /// packet keeps its bytes — every candidate's tag rejected them,
+    /// and the cipher touches nothing it rejects. The caller hands
+    /// over its buffer for good; nothing reads the datagram after
+    /// this.
+    pub fn on_udp_packet(&mut self, now: Instant, from: SocketAddr, bytes: &mut [u8]) {
         // The ciphertext of a data packet is uniform, so its first byte
         // can collide with a control discriminator. A packet from the
         // address a session runs with is therefore decrypted as data
@@ -767,7 +774,11 @@ impl Engine {
     /// Decrypt one data packet under the session of peer `idx` and
     /// write the reconstructed frame. Returns whether the packet was
     /// delivered.
-    fn try_deliver_data(&mut self, idx: usize, packet: &[u8]) -> bool {
+    ///
+    /// The decryption runs in place over the datagram's own bytes and
+    /// the frame reconstructs straight out of the plaintext it left,
+    /// so the delivered frame is the only copy the path makes.
+    fn try_deliver_data(&mut self, idx: usize, packet: &mut [u8]) -> bool {
         if packet.len() < 2 + sizes::AES_TAG {
             trace!("drop: data packet shorter than an EtherType and a tag");
             return false;
@@ -776,39 +787,30 @@ impl Engine {
             trace!("drop: peer declared no MAC to reconstruct the frame with");
             return false;
         };
+        let our_mac = self.our_mac;
         let Some(session) = self.peers[idx].session.as_mut() else {
             return false;
         };
-        let Some(decompressed) = session.open_packet(packet) else {
+        let delivered = session.open_packet(packet, |decompressed| {
+            let dst = decompressed.dst.unwrap_or(our_mac);
+            let frame =
+                frame::reconstruct(decompressed.ethertype, decompressed.payload, dst, peer_mac);
+            debug!(
+                src = frame::format_mac(&peer_mac),
+                "data packet delivered to the interface"
+            );
+            self.actions.push(Action::WriteFrame {
+                frame,
+                vnet: decompressed.vnet.unwrap_or_default(),
+            });
+        });
+        if delivered.is_none() {
             debug!(
                 peer = hex::encode(self.peers[idx].keys.id),
                 "drop: data packet failed every counter candidate"
             );
-            return false;
-        };
-        let (dst, ethertype, payload, vnet) = match decompressed {
-            frame::Decompressed::Unicast {
-                ethertype,
-                payload,
-                vnet,
-            } => (self.our_mac, ethertype, payload, vnet),
-            frame::Decompressed::Group {
-                dst,
-                ethertype,
-                payload,
-                vnet,
-            } => (dst, ethertype, payload, vnet),
-        };
-        let frame = frame::reconstruct(ethertype, &payload, dst, peer_mac);
-        debug!(
-            src = frame::format_mac(&peer_mac),
-            "data packet delivered to the interface"
-        );
-        self.actions.push(Action::WriteFrame {
-            frame,
-            vnet: vnet.unwrap_or_default(),
-        });
-        true
+        }
+        delivered.is_some()
     }
 
     fn on_initiation(&mut self, now: Instant, from: SocketAddr, bytes: &[u8]) {

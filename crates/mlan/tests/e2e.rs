@@ -570,13 +570,34 @@ async fn a_gso_frame_splits_and_crosses_the_daemon() {
     // Every sub-frame is a plain frame with an IP length of its own,
     // and the bodies rebuild the super-frame's.
     let mut rebuilt = Vec::new();
-    for sub in &sub_frames {
+    let mut body_offset = 0usize;
+    for (index, sub) in sub_frames.iter().enumerate() {
         let view = frame::parse(sub).expect("a well-formed sub-frame");
         assert_eq!(view.dst, MAC_B);
         assert_eq!(view.src, MAC_A);
         let total = u16::from_be_bytes([sub[16], sub[17]]);
         assert_eq!(usize::from(total), sub.len() - 14);
+        // The sequence number of every sub-frame covers its own body:
+        // the base advanced past the bodies the earlier sub-frames
+        // took, and the identification advances one per sub-frame.
+        let sequence = u32::from_be_bytes([sub[38], sub[39], sub[40], sub[41]]);
+        assert_eq!(sequence, 1000 + u32::try_from(body_offset).unwrap());
+        let identification = u16::from_be_bytes([sub[18], sub[19]]);
+        assert_eq!(identification, u16::try_from(1 + index).unwrap());
+        // Every sub-frame but the last clears the PSH and FIN flags,
+        // the way the kernel's own segmentation does.
+        if index + 1 < sub_frames.len() {
+            assert_eq!(
+                sub[47] & 0x09,
+                0,
+                "a non-final sub-frame clears PSH and FIN"
+            );
+        }
         rebuilt.extend_from_slice(&view.payload[40..]);
+        // The next sub-frame's sequence number advanced past this
+        // one's body: the frame length minus its Ethernet, IP, and
+        // TCP headers.
+        body_offset += sub.len() - 54;
     }
     assert_eq!(rebuilt, body);
 
@@ -598,13 +619,14 @@ fn tcp_super_frame(dst: Mac, src: Mac, body: &[u8]) -> Vec<u8> {
     super_frame.extend_from_slice(&V4_A.octets());
     super_frame.extend_from_slice(&V4_B.octets());
     // Source port, destination port, sequence, acknowledgment, data
-    // offset 5, flags, window, checksum, urgent.
+    // offset 5, flags PSH and ACK, window, checksum, urgent. The
+    // kernel never hands a SYN segment over as GSO.
     super_frame.extend_from_slice(&1234u16.to_be_bytes());
     super_frame.extend_from_slice(&80u16.to_be_bytes());
     super_frame.extend_from_slice(&1000u32.to_be_bytes());
     super_frame.extend_from_slice(&2000u32.to_be_bytes());
     super_frame.push(5 << 4);
-    super_frame.push(0x02);
+    super_frame.push(0x18);
     super_frame.extend_from_slice(&1024u16.to_be_bytes());
     super_frame.extend_from_slice(&[0, 0]);
     super_frame.extend_from_slice(&[0, 0]);

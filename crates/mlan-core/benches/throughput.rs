@@ -60,7 +60,9 @@ fn bench_seal(c: &mut Criterion) {
     group.finish();
 }
 
-/// One open step of a sealed packet: the frame the interface gets.
+/// One open step of a sealed packet: the in-place decrypt and the
+/// parse of the plaintext it leaves, without the reconstruction of
+/// the full frame.
 fn bench_open(c: &mut Criterion) {
     let mut group = c.benchmark_group("open");
     for size in SIZES {
@@ -73,8 +75,17 @@ fn bench_open(c: &mut Criterion) {
                     let packet = initiator.seal_frame(0x0800, payload, None);
                     (responder, packet)
                 },
-                |(mut responder, packet)| {
-                    black_box(responder.open_packet(black_box(&packet))).is_some()
+                |(mut responder, mut packet)| {
+                    black_box(
+                        responder
+                            .open_packet(
+                                black_box(&mut packet),
+                                |view: mlan_core::frame::DecompressedView<'_>| {
+                                    (view.ethertype, view.payload.len(), view.vnet)
+                                },
+                            )
+                            .is_some(),
+                    )
                 },
                 criterion::BatchSize::SmallInput,
             );

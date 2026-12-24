@@ -6,14 +6,62 @@ versioning.
 
 ## Unreleased
 
+### Changed
+
+- The Linux send groups reuse their scatter-gather structures. One
+  `sendmmsg` call built its message headers, address slots, and
+  segmentation controls fresh — four allocations per group, per
+  chunk, per retry — which the structures now carry across calls in
+  the socket set and refill per group.
+- The Linux receive path hands the datagrams over in the slots they
+  arrived in. The batched receive copied every datagram out of its
+  fixed buffer — one allocation and one copy per datagram — because
+  the buffer had to serve the next burst. The slots now come from a
+  pool: the slot a datagram landed in crosses to the engine loop as
+  the datagram's own storage, and the loop returns it once the event
+  is processed. The pool caps how many slots exist and a receive
+  task at the cap waits for a return, which keeps a queue backlog
+  from holding unbounded memory. The other platforms keep their
+  per-datagram copy.
+- The receive path decrypts the datagram where it arrived. The open
+  copied the packet into a session scratch buffer per candidate and
+  the decompressed form owned a copy of the payload, so a delivered
+  packet paid three copies and two allocations beyond the cipher. The
+  cipher verifies the tag before it applies the keystream — a
+  rejected candidate touches nothing — so the candidates now share
+  the datagram's own bytes, the decompressed form borrows the
+  plaintext, and the reconstructed frame is the one copy the receive
+  path makes. The micro benchmark of the open drops by a quarter on
+  a full-MTU packet.
+- The receive window tries the counters nearest the expected one
+  first. A reordered packet used to walk the whole forward window
+  before the backward one — a duplicate of the highest accepted
+  counter cost 66 authentication attempts — so a single swap on the
+  underlay multiplied the receive cost by an order of magnitude. The
+  candidates now alternate one step forward and one step backward
+  from the expected counter, which puts every reorder and duplicate
+  within a handful of attempts; the windows and their acceptance
+  sets stay the same.
+
 ### Fixed
 
 - The GSO split of a super-frame on a path without the merge built
   sub-frames no receiver accepted: each carried the IP length and the
-  partial transport checksum of the whole super-frame. The split now
-  rewrites the IP length, the IPv4 header checksum, and the full TCP
-  checksum per sub-frame, following RFC 793 and RFC 8200 section 8.1,
-  and only TCP GSO splits.
+  partial transport checksum of the whole super-frame, and repeated
+  the super-frame's TCP sequence number, identification, and FIN and
+  PSH flags. The split now rewrites the IP length, the IPv4 header
+  checksum, and the full TCP checksum per sub-frame, advances the
+  sequence number past the body the earlier sub-frames took, clears
+  FIN and PSH on every sub-frame but the last, advances the IPv4
+  identification by one per sub-frame, and refuses to split a
+  super-frame that carries a SYN segment, following the kernel's GSO
+  segmentation, RFC 793, and RFC 8200 section 8.1, so the receiver's
+  GRO merges the sub-frames back.
+- The giant overlay MTU capped at the largest IP datagram exactly:
+  a datagram that fills the whole 16-bit length dies silently on
+  aggregation layers between the two ends, where no probe of the
+  endpoints sees it. The cap now keeps a headroom of 128 bytes below
+  the boundary.
 - The TAP reader's buffer truncated the largest TSO super-frame the
   kernel hands over in place. The buffer now covers the super-frame
   plus its virtio net header.

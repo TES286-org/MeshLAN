@@ -113,7 +113,12 @@ around the engine:
   Each task owns one receive batch and fills it per readiness: one
   `recvmmsg` call on Linux, one `recv_from` elsewhere. The datagrams
   of a burst reach the engine task as one event, so a burst costs one
-  channel hop and one clock reading.
+  channel hop and one clock reading. On Linux the batch fills whole
+  slot buffers from a pool and each datagram travels in the slot the
+  kernel wrote it into; the engine loop returns the slots once it has
+  processed the event, and the pool caps how many exist, waiting for
+  the engine to return one instead of letting a queue backlog trade
+  memory for latency.
 - **TAP task** — owns the interface file descriptor. One readiness
   wait drains every frame the kernel queued, up to a budget that keeps
   one burst from monopolising the task between channel sends. The

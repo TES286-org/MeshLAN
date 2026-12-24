@@ -38,8 +38,9 @@ plans.
   send retries a group the output queue refuses before it drops it.
 - The traffic key holds the AES-256 key schedule built at handshake
   time; the seal encrypts in place with the tag in the reserved tail,
-  and the open decrypts one copy of the packet in place across the
-  candidate counters.
+  and the open decrypts the datagram in place across the candidate
+  counters, so the frame it reconstructs is the one copy the receive
+  path makes.
 - The Linux TAP reader's buffer covers the largest frame the kernel
   hands over — a TSO super-frame plus its virtio net header — and
   the daemon caps the device's GSO size at the largest frame one
@@ -50,8 +51,9 @@ plans.
   and one `AF_NDRV` write injects each frame the engine queued in
   one pass.
 - A correct GSO split for the paths without the merge: every
-  sub-frame stands alone with its own IP length and transport
-  checksum, following RFC 793 and RFC 8200 section 8.1.
+  sub-frame stands alone with its own sequence number, flags,
+  identification, IP length, and transport checksum, following the
+  kernel's GSO segmentation, RFC 793, and RFC 8200 section 8.1.
 - Periodic re-handshake, crossed-initiation tie-break, duplicate
   initiation suppression.
 - Return routability for initiations: every initiation ends with an
