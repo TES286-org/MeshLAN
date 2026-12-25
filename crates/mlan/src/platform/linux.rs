@@ -11,7 +11,6 @@
 //! reader strips and the writer prepends. See
 //! `docs/ARCHITECTURE.md`.
 
-use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::net::IpAddr;
@@ -425,16 +424,18 @@ fn spawn_tap_tasks(
         };
         // Drain the channel: every frame already queued crosses in
         // one pass, and the writer re-awaits writability only when the
-        // device actually refuses.
-        while let Some((frame, vnet)) = writer_rx.recv().await {
-            let mut queue = VecDeque::from([(frame, vnet)]);
+        // device actually refuses. The queue lives across passes, so
+        // a burst costs no allocation.
+        let mut queue: Vec<(Vec<u8>, VnetHeader)> = Vec::with_capacity(TAP_WRITE_BUDGET);
+        while let Some(frame) = writer_rx.recv().await {
+            queue.push(frame);
             while queue.len() < TAP_WRITE_BUDGET {
                 match writer_rx.try_recv() {
-                    Ok(frame) => queue.push_back(frame),
+                    Ok(frame) => queue.push(frame),
                     Err(_) => break,
                 }
             }
-            for (frame, vnet) in queue {
+            for (frame, vnet) in queue.drain(..) {
                 // The virtio mode takes the header in front of the
                 // frame bytes; the plain device takes the frame alone.
                 let header = [vnet.serialize()];
