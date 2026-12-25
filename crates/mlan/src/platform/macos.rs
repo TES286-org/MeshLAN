@@ -742,6 +742,7 @@ fn spawn_tasks(
         name: public,
         mac,
         frames,
+        frame_pool: None,
         writer,
         neighbors,
         mac_changes,

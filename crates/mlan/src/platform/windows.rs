@@ -242,6 +242,7 @@ fn spawn_wintun_tasks(
         name,
         mac,
         frames,
+        frame_pool: None,
         writer,
         neighbors,
         mac_changes,

@@ -8,6 +8,29 @@ versioning.
 
 ### Changed
 
+- The Linux TAP reader takes its frames in pooled slots. The shared
+  buffer pool that serves the underlay receive batches now serves
+  the reader: `readv` splits the virtio net header into a stack
+  buffer and the kernel writes the frame in place into the slot, so
+  a frame crosses without a scratch-buffer copy or allocation. The
+  daemon returns the frames of an event to the pool in a batch with
+  one wake, and the pool caps the read slots at two read budgets.
+- The receive pool fills a whole batch and returns a whole event's
+  buffers under one lock and one wake, instead of locking a channel
+  receiver between receive tasks and waking per returned buffer. A
+  receive task at the cap waits for a returned slot, which keeps a
+  backlogged queue bounded.
+- The Linux send groups fill their reusable scatter-gather
+  structures directly from the family's datagrams, without the
+  per-batch grouping vectors, and a partial `sendmmsg` resumes at
+  the first datagram the kernel did not take.
+- The Linux TAP writer keeps its drain queue in the writer task
+  across passes, so filling a burst to the write budget costs no
+  allocation per pass.
+- The daemon builds its tokio runtime with one worker thread, and
+  the daemon-path benchmark mirrors it. The engine is single-threaded
+  per network, so a channel handoff between its tasks stays on one
+  thread instead of waking another worker.
 - The Linux send groups reuse their scatter-gather structures. One
   `sendmmsg` call built its message headers, address slots, and
   segmentation controls fresh — four allocations per group, per

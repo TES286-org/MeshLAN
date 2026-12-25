@@ -175,7 +175,10 @@ fn bench_daemon(c: &mut Criterion) {
     group.measurement_time(Duration::from_secs(10));
     let frame = frame::build(MAC_B, MAC_A, frame::ETHERTYPE_IPV4, &vec![0x5au8; PAYLOAD]);
     group.bench_function("loopback-udp", |b| {
+        // The bench mirrors the daemon runtime: one worker carries
+        // both drive loops and every task they spawn.
         let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
             .enable_all()
             .build()
             .expect("the benchmark runtime");
