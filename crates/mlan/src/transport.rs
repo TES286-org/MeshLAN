@@ -14,11 +14,9 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use socket2::{Domain, Protocol, Socket, Type};
-use tokio::sync::mpsc;
 
 /// How many datagrams one send or receive batch carries at most.
 /// Linux caps one scatter-gather list at `UIO_MAXIOV`, and the
@@ -48,45 +46,52 @@ const RECEIVE_SLOT_POOL: usize = 128;
 /// On Linux, `recvmmsg` fills whole slots and the slot a datagram
 /// landed in crosses to the engine loop as the datagram's own
 /// storage: no copy and no allocation per datagram. The engine loop
-/// returns the buffers once it has processed the event, and the
-/// receive tasks take them back. The other platforms receive one
-/// datagram per call into a single buffer and copy it out, so they
-/// hand the pool nothing and it holds nothing; the daemon loop keeps
-/// one shape across the platforms.
+/// returns the buffers of one event in a batch, and the receive tasks
+/// take them back. The other platforms receive one datagram per call
+/// into a single buffer and copy it out, so they hand the pool nothing
+/// and the daemon loop keeps one shape across the platforms.
 #[derive(Clone)]
 pub struct DatagramPool {
-    return_tx: mpsc::Sender<Vec<u8>>,
-    /// The free list the engine loop refills: the sender every return
-    /// goes through and, behind the lock two receive tasks share, the
-    /// receiver they drain. A taker that finds the list empty holds
-    /// the lock in a receive wait, which returns never contend — they
-    /// go through the sender — so a wait wakes exactly on a return.
-    /// The platforms without the batched receive never take from the
-    /// list.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    free: Arc<tokio::sync::Mutex<mpsc::Receiver<Vec<u8>>>>,
+    /// The free list and the count of slots the pool owns.
+    state: Arc<Mutex<PoolState>>,
+    /// Wakes a taker that waits at the cap for a returned slot. The
+    /// takers enable the notification before checking the list, so a
+    /// return that lands between the check and the wait still wakes
+    /// them.
+    available: Arc<tokio::sync::Notify>,
+}
+
+/// The free slots and how many slots the pool owns.
+struct PoolState {
+    /// Slots returned and ready for a receive batch.
+    free: Vec<Vec<u8>>,
     /// How many slots have been allocated and not dropped. A fresh
     /// allocation needs this below the pool cap; a slot the free
     /// list cannot take back is dropped and releases its count.
-    outstanding: Arc<AtomicUsize>,
+    outstanding: usize,
 }
 
 impl DatagramPool {
     /// Build an empty pool.
     pub fn new() -> DatagramPool {
-        let (return_tx, free_rx) = mpsc::channel(RECEIVE_SLOT_POOL);
         DatagramPool {
-            return_tx,
-            free: Arc::new(tokio::sync::Mutex::new(free_rx)),
-            outstanding: Arc::new(AtomicUsize::new(0)),
+            state: Arc::new(Mutex::new(PoolState {
+                free: Vec::with_capacity(RECEIVE_SLOT_POOL),
+                outstanding: 0,
+            })),
+            available: Arc::new(tokio::sync::Notify::new()),
         }
     }
 }
 
 impl std::fmt::Debug for DatagramPool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         f.debug_struct("DatagramPool")
-            .field("outstanding", &self.outstanding)
+            .field("outstanding", &state.outstanding)
             .finish_non_exhaustive()
     }
 }
@@ -98,50 +103,94 @@ impl Default for DatagramPool {
 }
 
 impl DatagramPool {
-    /// Take one slot for a receive batch: a returned buffer when one
-    /// is free, a fresh allocation while the pool is below its cap,
-    /// and otherwise a receive wait on the free list, which the
-    /// engine loop's returns wake.
+    /// Lock the pool once and fill the empty receive slots: a
+    /// returned buffer when the free list holds one, a fresh
+    /// allocation while the pool is below its cap. Returns whether
+    /// any slot still waits because the cap holds and no buffer is
+    /// free.
     #[cfg(target_os = "linux")]
-    async fn take(&self) -> Vec<u8> {
-        // The fast path: a returned buffer sits in the free list, and
-        // the lock that two receive tasks share takes without a
-        // wait.
-        if let Ok(mut free) = self.free.try_lock() {
-            if let Ok(buffer) = free.try_recv() {
-                return buffer;
+    fn fill_some(&self, slots: &mut [Option<Vec<u8>>]) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for slot in slots.iter_mut() {
+            if slot.is_some() {
+                continue;
+            }
+            if let Some(buffer) = state.free.pop() {
+                *slot = Some(buffer);
+            } else if state.outstanding < RECEIVE_SLOT_POOL {
+                state.outstanding += 1;
+                *slot = Some(Vec::with_capacity(RECEIVE_SLOT_BYTES));
+            } else {
+                return true;
             }
         }
-        // The free list is empty: allocate while the cap leaves room.
-        // The count and the check race between the receive tasks,
-        // which can overshoot by the number of tasks for one
-        // allocation each — the wait below re-reads the count.
-        let outstanding = self.outstanding.fetch_add(1, Ordering::Relaxed);
-        if outstanding < RECEIVE_SLOT_POOL {
-            return Vec::with_capacity(RECEIVE_SLOT_BYTES);
-        }
-        self.outstanding.fetch_sub(1, Ordering::Relaxed);
-        // The cap holds: the engine loop holds the slots in its
-        // queue. The lock orders the waiting takers and the receive
-        // wait wakes on the first return; returns never touch the
-        // lock, so they never wait behind a taker. The kernel drops
-        // what the socket buffer cannot hold in the meantime, as it
-        // would under any saturation.
-        let mut free = self.free.lock().await;
-        free.recv()
-            .await
-            .expect("the pool keeps its own return sender")
+        false
     }
 
-    /// Return one buffer the engine loop has consumed. The buffer
-    /// keeps its capacity and loses its bytes; a buffer the free list
-    /// cannot take back is dropped and frees its place under the cap.
+    /// Fill every empty slot of one receive batch: returned buffers
+    /// first, fresh allocations while the pool is below its cap, and
+    /// otherwise a wait on the returned slots, which the engine
+    /// loop's returns wake. One lock covers a whole batch.
+    #[cfg(target_os = "linux")]
+    pub(super) async fn fill(&self, slots: &mut [Option<Vec<u8>>]) {
+        if !self.fill_some(slots) {
+            return;
+        }
+        loop {
+            // Enable the wait before checking the slots: a return that
+            // lands between the check and the await then still wakes
+            // this task.
+            let notified = self.available.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+            if !self.fill_some(slots) {
+                return;
+            }
+            // The cap holds: the engine loop holds the slots in its
+            // queue. The kernel drops what the socket buffer cannot
+            // hold in the meantime, as it would under any saturation.
+            notified.await;
+        }
+    }
+
+    /// Take one slot for a receive batch, used by the tests.
+    #[cfg(all(target_os = "linux", test))]
+    async fn take(&self) -> Vec<u8> {
+        let mut slots = [None];
+        self.fill(&mut slots).await;
+        slots[0].take().expect("the pool filled the slot")
+    }
+
+    /// Return one buffer the engine loop has consumed.
     pub fn return_buffer(&self, buffer: Vec<u8>) {
-        let mut buffer = buffer;
-        buffer.clear();
-        let returned = self.return_tx.try_send(buffer);
-        if returned.is_err() {
-            self.outstanding.fetch_sub(1, Ordering::Relaxed);
+        self.return_buffers(std::iter::once(buffer));
+    }
+
+    /// Return a batch of buffers the engine loop has consumed. The
+    /// buffers keep their capacity and lose their bytes; a buffer the
+    /// free list cannot take back is dropped and frees its place under
+    /// the cap. One wake serves the whole batch.
+    pub fn return_buffers(&self, buffers: impl IntoIterator<Item = Vec<u8>>) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stored = false;
+        for mut buffer in buffers {
+            buffer.clear();
+            if state.free.len() < RECEIVE_SLOT_POOL {
+                state.free.push(buffer);
+                stored = true;
+            } else {
+                state.outstanding = state.outstanding.saturating_sub(1);
+            }
+        }
+        if stored {
+            drop(state);
+            self.available.notify_waiters();
         }
     }
 }
@@ -267,17 +316,21 @@ impl SocketSet {
     /// endpoints. The send structures live in the set and refill per
     /// group, so a group costs no scatter-gather allocation.
     pub async fn send_batch(&mut self, packets: &[(SocketAddr, Vec<u8>)]) -> io::Result<()> {
-        let mut v4: Vec<(SocketAddr, &Vec<u8>)> = Vec::new();
-        let mut v6: Vec<(SocketAddr, &Vec<u8>)> = Vec::new();
-        for (to, bytes) in packets {
-            match to.ip() {
-                IpAddr::V4(_) => v4.push((*to, bytes)),
-                IpAddr::V6(_) => v6.push((*to, bytes)),
+        let mut has_v4 = false;
+        let mut has_v6 = false;
+        for (to, _) in packets {
+            if to.is_ipv4() {
+                has_v4 = true;
+            } else {
+                has_v6 = true;
             }
         }
         #[cfg(target_os = "linux")]
-        for (family, group) in [(self.v4.as_ref(), &v4), (self.v6.as_ref(), &v6)] {
-            if group.is_empty() {
+        for (family, present, v6) in [
+            (self.v4.as_ref(), has_v4, false),
+            (self.v6.as_ref(), has_v6, true),
+        ] {
+            if !present {
                 continue;
             }
             let socket = family.ok_or_else(|| {
@@ -286,11 +339,14 @@ impl SocketSet {
                     "no socket of the destination's family is bound",
                 )
             })?;
-            socket.send_many(group, &mut self.send).await?;
+            socket.send_many(packets, v6, &mut self.send).await?;
         }
         #[cfg(not(target_os = "linux"))]
-        for (family, group) in [(self.v4.as_ref(), &v4), (self.v6.as_ref(), &v6)] {
-            if group.is_empty() {
+        for (family, present, v6) in [
+            (self.v4.as_ref(), has_v4, false),
+            (self.v6.as_ref(), has_v6, true),
+        ] {
+            if !present {
                 continue;
             }
             let socket = family.ok_or_else(|| {
@@ -299,7 +355,7 @@ impl SocketSet {
                     "no socket of the destination's family is bound",
                 )
             })?;
-            socket.send_many(group).await?;
+            socket.send_many(packets, v6).await?;
         }
         Ok(())
     }
@@ -480,78 +536,88 @@ impl FamilySocket {
     #[cfg(target_os = "linux")]
     async fn send_many(
         &self,
-        packets: &[(SocketAddr, &Vec<u8>)],
+        packets: &[(SocketAddr, Vec<u8>)],
+        v6: bool,
         batch: &mut linux_io::LinuxSendBatch,
     ) -> io::Result<()> {
-        if packets.is_empty() {
-            return Ok(());
-        }
         match &self.io {
             SocketIo::Linux(fd) => {
                 let budget = self.wire_budget;
-                let mut sent = 0;
-                while sent < packets.len() {
-                    let take = (packets.len() - sent).min(DATAGRAM_BATCH);
-                    let slice = &packets[sent..sent + take];
-                    let mut guard = fd.writable().await?;
-                    let mut transient = 0;
-                    let advanced = loop {
-                        match guard.try_io(|inner| {
-                            // SAFETY: the batch lives for the duration of the
-                            // call and the kernel reads its lists in place.
-                            unsafe {
-                                sendmmsg_batch(inner.get_ref().as_raw_fd(), slice, budget, batch)
-                            }
-                        }) {
-                            Ok(result) => match result {
-                                Ok(count) => break count,
-                                // A full output queue refused the group: the
-                                // queue drains on its own, so a yield and a
-                                // retry let the group through instead of
-                                // dropping it. A group the queue keeps
-                                // refusing is dropped after a bounded number
-                                // of retries — a gap the counter window
-                                // covers, not a lost batch.
-                                Err(error) if is_transient(&error) && transient < SEND_RETRIES => {
-                                    transient += 1;
-                                    tokio::task::yield_now().await;
-                                }
-                                Err(error) => {
-                                    if is_transient(&error) {
-                                        tracing::debug!(
-                                            %error,
-                                            "drop: the underlay queue stayed full"
-                                        );
-                                        break slice.len();
-                                    }
-                                    return Err(error);
-                                }
-                            },
-                            Err(_would_block) => {
-                                guard = fd.writable().await?;
-                            }
-                        }
-                    };
-                    if advanced == 0 {
-                        return Err(io::Error::other("sendmmsg made no progress"));
+                let mut family = packets.iter().filter(|(to, _)| to.is_ipv6() == v6);
+                loop {
+                    // Fill the next chunk of the family in the reusable
+                    // message structures, then wait for writability.
+                    let prepared = batch.prepare(&mut family, budget);
+                    if prepared == 0 {
+                        return Ok(());
                     }
-                    sent += advanced;
+                    let mut start = 0;
+                    while start < prepared {
+                        let mut guard = fd.writable().await?;
+                        let mut transient = 0;
+                        let advanced = loop {
+                            match guard.try_io(|inner| {
+                                // SAFETY: the family iterator and the
+                                // prepared batch stay alive and unchanged
+                                // while the kernel reads their lists.
+                                unsafe {
+                                    sendmmsg_prepared(inner.get_ref().as_raw_fd(), batch, start)
+                                }
+                            }) {
+                                Ok(result) => match result {
+                                    Ok(count) => break count,
+                                    // A full output queue refused the group: the
+                                    // queue drains on its own, so a yield and a
+                                    // retry let the group through instead of
+                                    // dropping it. A group the queue keeps
+                                    // refusing is dropped after a bounded number
+                                    // of retries — a gap the counter window
+                                    // covers, not a lost batch.
+                                    Err(error)
+                                        if is_transient(&error) && transient < SEND_RETRIES =>
+                                    {
+                                        transient += 1;
+                                        tokio::task::yield_now().await;
+                                    }
+                                    Err(error) => {
+                                        if is_transient(&error) {
+                                            tracing::debug!(
+                                                %error,
+                                                "drop: the underlay queue stayed full"
+                                            );
+                                            break prepared - start;
+                                        }
+                                        return Err(error);
+                                    }
+                                },
+                                Err(_would_block) => {
+                                    guard = fd.writable().await?;
+                                }
+                            }
+                        };
+                        if advanced == 0 {
+                            return Err(io::Error::other("sendmmsg made no progress"));
+                        }
+                        start += advanced;
+                    }
                 }
-                Ok(())
             }
         }
     }
 
-    /// Send a group of datagrams of one family, one call per
-    /// datagram: the platform's send path.
+    /// Send the datagrams of one family, one call per datagram: the
+    /// platform's send path.
     #[cfg(not(target_os = "linux"))]
-    async fn send_many(&self, packets: &[(SocketAddr, &Vec<u8>)]) -> io::Result<()> {
-        if packets.is_empty() {
+    async fn send_many(&self, packets: &[(SocketAddr, Vec<u8>)], v6: bool) -> io::Result<()> {
+        if !packets.iter().any(|(to, _)| to.is_ipv6() == v6) {
             return Ok(());
         }
         match &self.io {
             SocketIo::Other(socket) => {
                 for (to, bytes) in packets {
+                    if to.is_ipv6() != v6 {
+                        continue;
+                    }
                     socket.send_to(bytes, *to).await?;
                 }
                 Ok(())
@@ -730,11 +796,7 @@ mod linux_io {
         /// call has a buffer behind every header. A pool at its cap
         /// waits for the engine loop to return a slot.
         pub(super) async fn fill(&mut self, pool: &DatagramPool) {
-            for slot in &mut self.slots {
-                if slot.is_none() {
-                    *slot = Some(pool.take().await);
-                }
-            }
+            pool.fill(&mut self.slots).await;
         }
 
         /// Build the batch: one empty slot per header, filled from
@@ -887,75 +949,110 @@ mod linux_io {
                 controls: Vec::with_capacity(DATAGRAM_BATCH),
             }
         }
+
+        /// Clear the structures and fill them with up to one call's
+        /// worth of datagrams, returning how many the batch holds.
+        /// The address and control pointers a header carries stay
+        /// valid until the next prepare, which clears and refills the
+        /// structures in place.
+        pub(super) fn prepare<'a>(
+            &mut self,
+            packets: impl IntoIterator<Item = &'a (SocketAddr, Vec<u8>)>,
+            wire_budget: usize,
+        ) -> usize {
+            let LinuxSendBatch {
+                headers,
+                iovecs,
+                names,
+                controls,
+            } = self;
+            headers.clear();
+            iovecs.clear();
+            names.clear();
+            controls.clear();
+            // Keep every entry in place while headers point at them.
+            // A fresh batch already reserved the room; the reserve
+            // also restores it if a clone lost the capacity.
+            headers.reserve(DATAGRAM_BATCH);
+            iovecs.reserve(DATAGRAM_BATCH);
+            names.reserve(DATAGRAM_BATCH);
+            controls.reserve(DATAGRAM_BATCH);
+            for (to, bytes) in packets.into_iter().take(DATAGRAM_BATCH) {
+                let (storage, namelen) = socket_addr_as_sockaddr(*to);
+                names.push(storage);
+                iovecs.push(libc::iovec {
+                    iov_base: bytes.as_ptr().cast_mut().cast::<libc::c_void>(),
+                    iov_len: bytes.len(),
+                });
+                // A datagram within the budget travels whole; a larger
+                // one names the segmentation size in its control
+                // message, and the kernel splits it into budget-sized
+                // datagrams.
+                controls.push(if bytes.len() > wire_budget {
+                    Some(SegmentControl::new(
+                        u16::try_from(wire_budget).unwrap_or(u16::MAX),
+                    ))
+                } else {
+                    None
+                });
+                let name_slot = names.len() - 1;
+                let iov_slot = iovecs.len() - 1;
+                let control_slot = controls.len() - 1;
+                headers.push(libc::mmsghdr {
+                    msg_hdr: libc::msghdr {
+                        msg_name: std::ptr::from_mut(&mut names[name_slot]).cast::<libc::c_void>(),
+                        msg_namelen: namelen,
+                        msg_iov: std::ptr::from_mut(&mut iovecs[iov_slot]),
+                        msg_iovlen: 1,
+                        msg_control: std::ptr::null_mut(),
+                        msg_controllen: 0,
+                        msg_flags: 0,
+                    },
+                    msg_len: 0,
+                });
+                if let Some(control) = controls[control_slot].as_mut() {
+                    let control_ptr = std::ptr::from_mut(control).cast::<libc::c_void>();
+                    let control_len = control.space as usize;
+                    let header_slot = headers.len() - 1;
+                    headers[header_slot].msg_hdr.msg_control = control_ptr;
+                    headers[header_slot].msg_hdr.msg_controllen = control_len;
+                }
+            }
+            headers.len()
+        }
     }
 
-    /// Send one group of datagrams with `sendmmsg`, without blocking.
-    /// Returns how many datagrams the call sent, so the caller resumes
-    /// the group from there.
+    /// Send the prepared datagrams from `start` with `sendmmsg`,
+    /// without blocking. Returns how many datagrams the call sent, so
+    /// the caller resumes the remainder from there.
     ///
     /// # Safety
     ///
-    /// The scatter-gather lists borrow `packets` and the address
-    /// slots live for the duration of the call, which returns before
-    /// any reference escapes it.
-    pub(super) unsafe fn sendmmsg_batch(
+    /// The headers borrow the datagram buffers and point into the
+    /// batch's address and control slots, which stay valid until the
+    /// next [`LinuxSendBatch::prepare`]. The caller keeps every buffer
+    /// alive across the call, which returns before any reference
+    /// escapes it.
+    pub(super) unsafe fn sendmmsg_prepared(
         fd: std::os::fd::RawFd,
-        packets: &[(SocketAddr, &Vec<u8>)],
-        wire_budget: usize,
         batch: &mut LinuxSendBatch,
+        start: usize,
     ) -> io::Result<usize> {
-        let LinuxSendBatch {
-            headers,
-            iovecs,
-            names,
-            controls,
-        } = batch;
-        headers.clear();
-        iovecs.clear();
-        names.clear();
-        controls.clear();
-        for (to, bytes) in packets {
-            let (storage, namelen) = socket_addr_as_sockaddr(*to);
-            names.push(storage);
-            iovecs.push(libc::iovec {
-                iov_base: bytes.as_ptr().cast_mut().cast::<libc::c_void>(),
-                iov_len: bytes.len(),
-            });
-            // A datagram within the budget travels whole; a larger one
-            // names the segmentation size in its control message, and
-            // the kernel splits it into budget-sized datagrams.
-            controls.push(if bytes.len() > wire_budget {
-                Some(SegmentControl::new(
-                    u16::try_from(wire_budget).unwrap_or(u16::MAX),
-                ))
-            } else {
-                None
-            });
-            let name_slot = names.len() - 1;
-            let iov_slot = iovecs.len() - 1;
-            let control_slot = controls.len() - 1;
-            headers.push(libc::mmsghdr {
-                msg_hdr: libc::msghdr {
-                    msg_name: std::ptr::from_mut(&mut names[name_slot]).cast::<libc::c_void>(),
-                    msg_namelen: namelen,
-                    msg_iov: std::ptr::from_mut(&mut iovecs[iov_slot]),
-                    msg_iovlen: 1,
-                    msg_control: std::ptr::null_mut(),
-                    msg_controllen: 0,
-                    msg_flags: 0,
-                },
-                msg_len: 0,
-            });
-            if let Some(control) = controls[control_slot].as_mut() {
-                let control_ptr = std::ptr::from_mut(control).cast::<libc::c_void>();
-                let control_len = control.space as usize;
-                let header_slot = headers.len() - 1;
-                headers[header_slot].msg_hdr.msg_control = control_ptr;
-                headers[header_slot].msg_hdr.msg_controllen = control_len;
-            }
+        let remaining = batch
+            .headers
+            .len()
+            .checked_sub(start)
+            .expect("the start lies within the prepared batch");
+        if remaining == 0 {
+            return Ok(0);
         }
-        let vlen = u32::try_from(headers.len()).expect("the group fits a c_uint");
-        let sent = libc::sendmmsg(fd, headers.as_mut_ptr(), vlen, libc::MSG_DONTWAIT);
+        let vlen = u32::try_from(remaining).expect("the group fits a c_uint");
+        let sent = libc::sendmmsg(
+            fd,
+            batch.headers[start..].as_mut_ptr(),
+            vlen,
+            libc::MSG_DONTWAIT,
+        );
         if sent < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -1103,7 +1200,7 @@ mod linux_io {
 }
 
 #[cfg(target_os = "linux")]
-use linux_io::{recvmmsg_batch, sendmmsg_batch, LinuxBatch};
+use linux_io::{recvmmsg_batch, sendmmsg_prepared, LinuxBatch};
 
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
@@ -1196,6 +1293,28 @@ mod tests {
         assert!(taken.is_empty(), "the cap waits, not drops");
         returning.await.expect("the returning task ends");
         drop(held);
+    }
+
+    /// A returned batch keeps its capacity and loses its bytes, and
+    /// refills a whole receive batch without an allocation.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_returned_batch_refills_the_next_batch() {
+        let pool = DatagramPool::new();
+        let mut slots = [None, None, None];
+        pool.fill(&mut slots).await;
+        let buffers: Vec<Vec<u8>> = slots.iter_mut().filter_map(Option::take).collect();
+        assert_eq!(buffers.len(), 3);
+        for buffer in &buffers {
+            assert_eq!(buffer.capacity(), RECEIVE_SLOT_BYTES);
+        }
+        pool.return_buffers(buffers);
+        let mut next = [None, None, None];
+        pool.fill(&mut next).await;
+        assert!(next.iter().all(Option::is_some));
+        for slot in &next {
+            assert_eq!(slot.as_ref().map(Vec::capacity), Some(RECEIVE_SLOT_BYTES));
+        }
     }
 
     #[tokio::test]

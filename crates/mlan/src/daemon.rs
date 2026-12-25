@@ -268,10 +268,9 @@ pub async fn drive(
                     engine.on_udp_packet(now, *from, bytes);
                 }
                 // The datagrams are consumed: their buffers go back
-                // to the pool the next burst fills from.
-                for (_, bytes) in datagrams {
-                    slot_pool.return_buffer(bytes);
-                }
+                // to the pool the next burst fills from, one wake for
+                // the whole burst.
+                slot_pool.return_buffers(datagrams.into_iter().map(|(_, bytes)| bytes));
             }
             Event::Tap(frames) => {
                 for (frame, vnet) in &frames {
