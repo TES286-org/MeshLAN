@@ -43,7 +43,12 @@ fn main() -> anyhow::Result<()> {
         Command::Run { config, verbose } => {
             logging::init(verbose);
             let loaded = config::load(&config)?;
+            // The engine is single-threaded per network, and one
+            // worker carries the receive, engine, and interface tasks
+            // of every network: all their channel handoffs stay on one
+            // thread instead of waking another worker per hop.
             let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
                 .enable_all()
                 .build()
                 .context("building the async runtime")?;
