@@ -106,39 +106,54 @@ advanced by the same `now` and reclaimed on the tick; see
 
 ## Daemon tasks
 
-`mlan::daemon` assembles one tokio runtime task set per network
-around the engine:
+`mlan::main` builds one tokio runtime with a single worker thread and
+runs the whole daemon on it. `mlan::daemon` assembles one task set
+per network around the engine. The engine is single-threaded per
+network and the bounded channels hand work between the tasks, so one
+worker keeps every channel handoff on one thread instead of waking
+another worker per hop; the daemon-path benchmark builds the same
+runtime shape.
 
 - **UDP tasks** — one per bound socket of the network's socket set.
   Each task owns one receive batch and fills it per readiness: one
   `recvmmsg` call on Linux, one `recv_from` elsewhere. The datagrams
   of a burst reach the engine task as one event, so a burst costs one
-  channel hop and one clock reading. On Linux the batch fills whole
-  slot buffers from a pool and each datagram travels in the slot the
-  kernel wrote it into; the engine loop returns the slots once it has
-  processed the event, and the pool caps how many exist, waiting for
-  the engine to return one instead of letting a queue backlog trade
-  memory for latency.
-- **TAP task** — owns the interface file descriptor. One readiness
-  wait drains every frame the kernel queued, up to a budget that keeps
-  one burst from monopolising the task between channel sends. The
-  forwarder that hands the frames to the engine batches what the
-  reader queued into one event, so a burst costs one channel hop and
-  one clock reading instead of one per frame.
+  channel hop and one clock reading. On Linux the batch fills its
+  slots from a pool under one lock and each datagram travels in the
+  slot the kernel wrote it into; the engine loop returns the slots of
+  one event in a batch with one wake, and the pool caps how many
+  exist, waiting for the engine to return one instead of letting a
+  queue backlog trade memory for latency.
+- **TAP tasks** — read frames from the interface and write frames back
+  to it. On Linux the reader drains every frame the kernel queued per
+  readiness wait, up to a budget that keeps one burst from
+  monopolising the task between channel sends, and writes each frame
+  into a pooled read slot: `readv` takes the virtio header into its
+  own stack buffer and the frame into the slot, so a frame crosses
+  without a scratch copy or per-frame allocation. The forwarder that
+  hands the frames to the engine batches what the reader queued into
+  one event, so a burst costs one channel hop and one clock reading
+  instead of one per frame. The writer keeps one drain queue across
+  passes and drains the frames the engine queued in one pass per
+  writability, up to the write budget.
 - **Timer task** — calls `on_tick` at a fixed interval, which is
   granular enough for the seconds-scale timers the protocol uses.
-- **Engine task** — runs the engine under a channel multiplexer, drains
-  actions, and executes them against the socket set, the TAP device,
-  and the netlink connection. The datagrams of one event leave in one
-  group per family: one `sendmmsg` call carries up to 32 of them on
-  Linux, so a flood or a burst costs a constant number of syscalls.
+- **Engine task** — runs the engine under a channel multiplexer,
+  drains actions, and executes them against the socket set, the TAP
+  device, and the netlink connection. The datagrams of one event
+  leave in one group per family: one `sendmmsg` call carries up to 32
+  of them on Linux, so a flood or a burst costs a constant number of
+  syscalls. The group fills the reusable scatter-gather structures in
+  the socket set directly from the family's datagrams, and a partial
+  `sendmmsg` resumes at the first datagram the kernel did not take.
 
-The UDP and TAP tasks never share state with the engine task; the
-bound channels in between are the only coupling. A datagram costs one
-channel hop and one engine call on the hot path, and no lock is ever
-taken. The TAP writer drains the frames the engine queued in one pass
-per writability, so a received burst costs one channel wait instead of
-one per frame.
+The UDP and TAP tasks share no protocol state with the engine task;
+the bounded channels and the buffer pools carry the frames between
+them. A datagram costs one channel hop and one engine call on the hot
+path; a receive task fills a batch under one pool lock and the engine
+loop returns an event's buffers under one lock, never one lock per
+datagram. A received burst costs one channel wait for the TAP writer
+instead of one per frame.
 
 ## The platform devices
 

@@ -36,16 +36,33 @@ plans.
   frames of one interface drain arrive as one event each, the
   outgoing datagram group survives across events, and the underlay
   send retries a group the output queue refuses before it drops it.
+  On Linux the send groups reuse their scatter-gather structures,
+  fill them directly from the family's datagrams, and resume a
+  partial `sendmmsg` at the first datagram the kernel did not take.
+- One daemon runtime worker carries the engine and every IO task of
+  every network, so channel handoffs stay on one thread; the
+  daemon-path benchmark mirrors that runtime shape.
+- Reusable receive pools: the Linux underlay receive tasks and TAP
+  reader fill their slots from a bounded buffer pool under one lock
+  per batch, and the engine loop returns one event's buffers with
+  one lock and one wake. A reader at the cap waits for a return, so
+  a backlog costs backpressure instead of unbounded buffers.
+- The Linux TAP writer keeps one drain queue across passes, so a
+  burst of queued frames costs no allocation per drain and one
+  channel wait per writability.
 - The traffic key holds the AES-256 key schedule built at handshake
   time; the seal encrypts in place with the tag in the reserved tail,
   and the open decrypts the datagram in place across the candidate
   counters, so the frame it reconstructs is the one copy the receive
   path makes.
-- The Linux TAP reader's buffer covers the largest frame the kernel
-  hands over — a TSO super-frame plus its virtio net header — and
-  the daemon caps the device's GSO size at the largest frame one
-  giant data packet carries, turning TSO off when the kernel refuses
-  the cap.
+- The Linux TAP reader reads frames into pooled slots with `readv`:
+  the virtio header lands in its own stack buffer and the frame in
+  the slot's spare capacity, so a frame crosses without a scratch
+  copy or per-frame allocation. The slots cover the largest frame
+  the kernel hands over — a TSO super-frame plus its virtio net
+  header — and the daemon caps the device's GSO size at the largest
+  frame one giant data packet carries, turning TSO off when the
+  kernel refuses the cap.
 - The macOS feth reader: one BPF read drains every frame the store
   holds — the 128 KiB buffer carries dozens of full-size frames —
   and one `AF_NDRV` write injects each frame the engine queued in
