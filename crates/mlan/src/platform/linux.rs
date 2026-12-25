@@ -8,11 +8,10 @@
 //! netlink. With the interface offloads on, the device carries a
 //! virtio net header in front of every frame — checksum and TSO
 //! offloads the kernel negotiates with `TUNSETOFFLOAD` — which the
-//! reader strips and the writer prepends. See
-//! `docs/ARCHITECTURE.md`.
+//! reader takes into a separate header buffer and the writer
+//! prepends. See `docs/ARCHITECTURE.md`.
 
 use std::fs::{File, OpenOptions};
-use std::io::Read;
 use std::net::IpAddr;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
@@ -29,6 +28,7 @@ use mlan_core::{frame, IpNet, Mac};
 
 use super::capacity;
 use super::{InterfaceIo, NeighborCommand};
+use crate::pool::BufferPool;
 
 /// Register a TAP file descriptor with the tokio reactor.
 ///
@@ -351,13 +351,19 @@ fn spawn_tap_tasks(
         .spawn(move || watch_mac_address(&watch_name, mac, &mac_tx))
         .context("spawning the MAC watch thread")?;
 
+    let frame_pool = BufferPool::new(TAP_READ_BUFFER, TAP_FRAME_POOL);
+    let reader_pool = frame_pool.clone();
     let reader_file = device.file.try_clone().context("duplicating the TAP fd")?;
     let async_reader = register_fd(reader_file)?;
     let vnet_hdr = device.vnet_hdr;
     tokio::spawn(async move {
         let reader = async_reader;
-        let mut buffer = vec![0u8; TAP_READ_BUFFER];
+        // Each slot holds one frame the kernel writes in place;
+        // returned slots refill the batch, so a frame crosses without
+        // a scratch-buffer copy or an allocation.
+        let mut slots: Vec<Option<Vec<u8>>> = (0..TAP_READ_BUDGET).map(|_| None).collect();
         loop {
+            reader_pool.fill(&mut slots).await;
             let mut guard = match reader.readable().await {
                 Ok(guard) => guard,
                 Err(error) => {
@@ -370,28 +376,41 @@ fn spawn_tap_tasks(
             // task from monopolising the runtime between awaits.
             let mut drained = 0;
             loop {
-                let read = guard
-                    .try_io(|inner| inner.get_ref().read(&mut buffer))
-                    .map(|result| match result {
-                        Ok(count) => Ok(count),
-                        Err(error) => Err(error),
-                    });
+                let mut header = [0u8; VNET_HEADER_LEN];
+                let read = {
+                    let slot = slots[drained]
+                        .as_mut()
+                        .expect("the reader filled every slot before draining");
+                    guard
+                        .try_io(|inner| {
+                            read_tap_frame(inner.get_ref().as_raw_fd(), vnet_hdr, &mut header, slot)
+                        })
+                        .map(|result| match result {
+                            Ok(count) => Ok(count),
+                            Err(error) => Err(error),
+                        })
+                };
                 match read {
                     Ok(Ok(count)) if count > 0 => {
-                        // The virtio mode prefixes every frame with the
-                        // header; the plain device hands frames over
-                        // with no metadata.
-                        let (vnet, frame) = if vnet_hdr {
-                            if count <= VNET_HEADER_LEN {
-                                trace!("drop: TAP read shorter than a virtio header");
-                                continue;
+                        let mut buffer = slots[drained].take().expect("the slot was filled");
+                        if vnet_hdr && count <= VNET_HEADER_LEN {
+                            trace!("drop: TAP read shorter than a virtio header");
+                            reader_pool.return_buffer(buffer);
+                            drained += 1;
+                            if drained >= TAP_READ_BUDGET {
+                                break;
                             }
-                            let header = VnetHeader::parse(&buffer[..VNET_HEADER_LEN]);
-                            (header, &buffer[VNET_HEADER_LEN..count])
+                            continue;
+                        }
+                        let (vnet, frame_len) = if vnet_hdr {
+                            (VnetHeader::parse(&header), count - VNET_HEADER_LEN)
                         } else {
-                            (VnetHeader::ZERO, &buffer[..count])
+                            (VnetHeader::ZERO, count)
                         };
-                        if frames_tx.send((frame.to_vec(), vnet)).await.is_err() {
+                        // SAFETY: `read_tap_frame` wrote `frame_len`
+                        // bytes into the slot's spare capacity.
+                        unsafe { buffer.set_len(frame_len) };
+                        if frames_tx.send((buffer, vnet)).await.is_err() {
                             return;
                         }
                         drained += 1;
@@ -496,6 +515,7 @@ fn spawn_tap_tasks(
         name,
         mac,
         frames,
+        frame_pool: Some(frame_pool),
         writer,
         neighbors,
         mac_changes,
@@ -510,6 +530,47 @@ const MAC_WATCH_PERIOD: Duration = Duration::from_millis(500);
 /// `GSO_MAX_SIZE`, 65536 in `include/linux/netdevice.h` — and the
 /// virtio mode prefixes the virtio net header to it.
 const TAP_READ_BUFFER: usize = 64 * 1024 + VNET_HEADER_LEN;
+
+/// How many TAP read buffers exist at most. The pool bounds the
+/// frames in flight; two read budgets let one burst drain while the
+/// engine loop consumes the previous one.
+const TAP_FRAME_POOL: usize = 128;
+
+/// Read one TAP frame into the spare capacity of `frame`, with the
+/// virtio net header in `header` when the device carries one. Returns
+/// the bytes the device handed over, including the header in the
+/// virtio mode.
+fn read_tap_frame(
+    fd: std::os::fd::RawFd,
+    vnet_hdr: bool,
+    header: &mut [u8; VNET_HEADER_LEN],
+    frame: &mut Vec<u8>,
+) -> std::io::Result<usize> {
+    let frame_iov = libc::iovec {
+        iov_base: frame.as_mut_ptr().cast::<libc::c_void>(),
+        iov_len: frame.capacity(),
+    };
+    let read = if vnet_hdr {
+        let header_iov = libc::iovec {
+            iov_base: header.as_mut_ptr().cast::<libc::c_void>(),
+            iov_len: VNET_HEADER_LEN,
+        };
+        let iov = [header_iov, frame_iov];
+        // SAFETY: the iovecs point at the header and frame buffers,
+        // which outlive the call and together cover the largest TAP
+        // read.
+        unsafe { libc::readv(fd, iov.as_ptr(), 2) }
+    } else {
+        let iov = [frame_iov];
+        // SAFETY: the iovec points at the frame buffer, which outlives
+        // the call and covers the largest TAP read.
+        unsafe { libc::readv(fd, iov.as_ptr(), 1) }
+    };
+    if read < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(usize::try_from(read).expect("a TAP read count fits a usize"))
+}
 
 /// How many frames one readiness wait drains from the TAP device
 /// before the reader re-awaits, so one burst cannot monopolise the
@@ -616,4 +677,54 @@ async fn remove_neighbor(
         .execute()
         .await
         .map_err(|error| anyhow!("netlink neighbour removal failed: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{read_tap_frame, TAP_READ_BUFFER};
+    use mlan_core::frame::VNET_HEADER_LEN;
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+
+    /// The virtio header lands in its own buffer and the frame bytes
+    /// land in the read slot's spare capacity.
+    #[test]
+    fn read_tap_frame_splits_the_virtio_header() {
+        let (mut sender, receiver) = UnixStream::pair().expect("socket pair");
+        let header = [0x11u8; VNET_HEADER_LEN];
+        let payload = [0x5au8; 128];
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&header);
+        wire.extend_from_slice(&payload);
+        sender.write_all(&wire).expect("write the frame");
+        let mut read_header = [0u8; VNET_HEADER_LEN];
+        let mut frame = Vec::with_capacity(TAP_READ_BUFFER);
+        let count = read_tap_frame(receiver.as_raw_fd(), true, &mut read_header, &mut frame)
+            .expect("read the frame");
+        assert_eq!(count, VNET_HEADER_LEN + payload.len());
+        assert_eq!(read_header, header);
+        let frame_len = count - VNET_HEADER_LEN;
+        // SAFETY: the read wrote `frame_len` bytes into the spare
+        // capacity of `frame`.
+        unsafe { frame.set_len(frame_len) };
+        assert_eq!(frame, payload);
+    }
+
+    /// Without the virtio header the whole read is frame bytes.
+    #[test]
+    fn read_tap_frame_reads_a_plain_frame_whole() {
+        let (mut sender, receiver) = UnixStream::pair().expect("socket pair");
+        let payload = [0xa5u8; 96];
+        sender.write_all(&payload).expect("write the frame");
+        let mut header = [0u8; VNET_HEADER_LEN];
+        let mut frame = Vec::with_capacity(TAP_READ_BUFFER);
+        let count = read_tap_frame(receiver.as_raw_fd(), false, &mut header, &mut frame)
+            .expect("read the frame");
+        assert_eq!(count, payload.len());
+        // SAFETY: the read wrote `count` bytes into the spare capacity
+        // of `frame`.
+        unsafe { frame.set_len(count) };
+        assert_eq!(frame, payload);
+    }
 }

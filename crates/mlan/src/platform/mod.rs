@@ -27,6 +27,11 @@ pub struct InterfaceIo {
     /// Frames the local kernel sends onto the overlay, with the
     /// offload metadata the device handed over alongside each.
     pub frames: mpsc::Receiver<(Vec<u8>, mlan_core::frame::VnetHeader)>,
+    /// The read-buffer pool the platform hands frames over in, when it
+    /// pools them. The daemon returns each consumed event's buffers to
+    /// the pool; a platform that allocates per frame leaves this as
+    /// `None`.
+    pub(crate) frame_pool: Option<crate::pool::BufferPool>,
     /// Frames to write back onto the device, with the offload metadata
     /// each carries.
     pub writer: mpsc::Sender<(Vec<u8>, mlan_core::frame::VnetHeader)>,
@@ -102,6 +107,7 @@ pub fn mock() -> (InterfaceIo, MockKernel) {
         name: "mock0".into(),
         mac: [0x02, 0x99, 0x99, 0x99, 0x99, 0x01],
         frames,
+        frame_pool: None,
         writer,
         neighbors,
         mac_changes,

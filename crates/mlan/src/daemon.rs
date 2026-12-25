@@ -16,7 +16,7 @@ use mlan_core::{Mac, NodeConfig};
 
 use crate::config::Network;
 use crate::platform::{self, InterfaceIo, NeighborCommand};
-use crate::transport::{DatagramPool, ReceiveBatch, SocketSet};
+use crate::transport::{datagram_pool, ReceiveBatch, SocketSet};
 
 /// The events the engine loop consumes.
 ///
@@ -185,7 +185,8 @@ pub async fn drive(
     // call and one event to the engine loop; the slots a burst hands
     // over come back through the pool once the engine has processed
     // the event.
-    let slot_pool = DatagramPool::new();
+    let slot_pool = datagram_pool();
+    let frame_pool = io.frame_pool;
     for socket in sockets.sockets() {
         let socket = std::sync::Arc::clone(socket);
         let udp_events = events_tx.clone();
@@ -275,6 +276,12 @@ pub async fn drive(
             Event::Tap(frames) => {
                 for (frame, vnet) in &frames {
                     engine.on_tap_frame(now, frame, *vnet);
+                }
+                // The frames are consumed: their buffers go back to
+                // the platform's read pool, one wake for the whole
+                // burst, when the platform pools them.
+                if let Some(pool) = &frame_pool {
+                    pool.return_buffers(frames.into_iter().map(|(frame, _)| frame));
                 }
             }
             Event::Mac(mac) => engine.on_mac_change(now, mac),

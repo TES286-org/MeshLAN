@@ -14,9 +14,11 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use socket2::{Domain, Protocol, Socket, Type};
+
+pub use crate::pool::BufferPool;
 
 /// How many datagrams one send or receive batch carries at most.
 /// Linux caps one scatter-gather list at `UIO_MAXIOV`, and the
@@ -29,7 +31,6 @@ const SOCKET_BUFFER: usize = 4 * 1024 * 1024;
 /// The capacity of one receive slot, in bytes: the largest datagram
 /// the underlay carries, which is one IP datagram with its IP and UDP
 /// headers left off.
-#[cfg(target_os = "linux")]
 const RECEIVE_SLOT_BYTES: usize = 64 * 1024;
 
 /// How many receive slots exist at most, across every receive task of
@@ -41,7 +42,7 @@ const RECEIVE_SLOT_BYTES: usize = 64 * 1024;
 /// with the queue.
 const RECEIVE_SLOT_POOL: usize = 128;
 
-/// The recycle pool of the receive slots.
+/// Build the receive-slot pool of one network.
 ///
 /// On Linux, `recvmmsg` fills whole slots and the slot a datagram
 /// landed in crosses to the engine loop as the datagram's own
@@ -50,149 +51,8 @@ const RECEIVE_SLOT_POOL: usize = 128;
 /// take them back. The other platforms receive one datagram per call
 /// into a single buffer and copy it out, so they hand the pool nothing
 /// and the daemon loop keeps one shape across the platforms.
-#[derive(Clone)]
-pub struct DatagramPool {
-    /// The free list and the count of slots the pool owns.
-    state: Arc<Mutex<PoolState>>,
-    /// Wakes a taker that waits at the cap for a returned slot. The
-    /// takers enable the notification before checking the list, so a
-    /// return that lands between the check and the wait still wakes
-    /// them.
-    available: Arc<tokio::sync::Notify>,
-}
-
-/// The free slots and how many slots the pool owns.
-struct PoolState {
-    /// Slots returned and ready for a receive batch.
-    free: Vec<Vec<u8>>,
-    /// How many slots have been allocated and not dropped. A fresh
-    /// allocation needs this below the pool cap; a slot the free
-    /// list cannot take back is dropped and releases its count.
-    outstanding: usize,
-}
-
-impl DatagramPool {
-    /// Build an empty pool.
-    pub fn new() -> DatagramPool {
-        DatagramPool {
-            state: Arc::new(Mutex::new(PoolState {
-                free: Vec::with_capacity(RECEIVE_SLOT_POOL),
-                outstanding: 0,
-            })),
-            available: Arc::new(tokio::sync::Notify::new()),
-        }
-    }
-}
-
-impl std::fmt::Debug for DatagramPool {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        f.debug_struct("DatagramPool")
-            .field("outstanding", &state.outstanding)
-            .finish_non_exhaustive()
-    }
-}
-
-impl Default for DatagramPool {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl DatagramPool {
-    /// Lock the pool once and fill the empty receive slots: a
-    /// returned buffer when the free list holds one, a fresh
-    /// allocation while the pool is below its cap. Returns whether
-    /// any slot still waits because the cap holds and no buffer is
-    /// free.
-    #[cfg(target_os = "linux")]
-    fn fill_some(&self, slots: &mut [Option<Vec<u8>>]) -> bool {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for slot in slots.iter_mut() {
-            if slot.is_some() {
-                continue;
-            }
-            if let Some(buffer) = state.free.pop() {
-                *slot = Some(buffer);
-            } else if state.outstanding < RECEIVE_SLOT_POOL {
-                state.outstanding += 1;
-                *slot = Some(Vec::with_capacity(RECEIVE_SLOT_BYTES));
-            } else {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Fill every empty slot of one receive batch: returned buffers
-    /// first, fresh allocations while the pool is below its cap, and
-    /// otherwise a wait on the returned slots, which the engine
-    /// loop's returns wake. One lock covers a whole batch.
-    #[cfg(target_os = "linux")]
-    pub(super) async fn fill(&self, slots: &mut [Option<Vec<u8>>]) {
-        if !self.fill_some(slots) {
-            return;
-        }
-        loop {
-            // Enable the wait before checking the slots: a return that
-            // lands between the check and the await then still wakes
-            // this task.
-            let notified = self.available.notified();
-            tokio::pin!(notified);
-            let _ = notified.as_mut().enable();
-            if !self.fill_some(slots) {
-                return;
-            }
-            // The cap holds: the engine loop holds the slots in its
-            // queue. The kernel drops what the socket buffer cannot
-            // hold in the meantime, as it would under any saturation.
-            notified.await;
-        }
-    }
-
-    /// Take one slot for a receive batch, used by the tests.
-    #[cfg(all(target_os = "linux", test))]
-    async fn take(&self) -> Vec<u8> {
-        let mut slots = [None];
-        self.fill(&mut slots).await;
-        slots[0].take().expect("the pool filled the slot")
-    }
-
-    /// Return one buffer the engine loop has consumed.
-    pub fn return_buffer(&self, buffer: Vec<u8>) {
-        self.return_buffers(std::iter::once(buffer));
-    }
-
-    /// Return a batch of buffers the engine loop has consumed. The
-    /// buffers keep their capacity and lose their bytes; a buffer the
-    /// free list cannot take back is dropped and frees its place under
-    /// the cap. One wake serves the whole batch.
-    pub fn return_buffers(&self, buffers: impl IntoIterator<Item = Vec<u8>>) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut stored = false;
-        for mut buffer in buffers {
-            buffer.clear();
-            if state.free.len() < RECEIVE_SLOT_POOL {
-                state.free.push(buffer);
-                stored = true;
-            } else {
-                state.outstanding = state.outstanding.saturating_sub(1);
-            }
-        }
-        if stored {
-            drop(state);
-            self.available.notify_waiters();
-        }
-    }
+pub(crate) fn datagram_pool() -> BufferPool {
+    BufferPool::new(RECEIVE_SLOT_BYTES, RECEIVE_SLOT_POOL)
 }
 
 /// How many times one send group retries after the output queue
@@ -377,12 +237,12 @@ pub struct ReceiveBatch {
     /// The pool the Linux slots return through. The other platforms
     /// hand the pool nothing.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pool: DatagramPool,
+    pool: BufferPool,
 }
 
 impl ReceiveBatch {
     /// Build the receive state of one socket.
-    pub fn new(pool: DatagramPool) -> ReceiveBatch {
+    pub fn new(pool: BufferPool) -> ReceiveBatch {
         #[cfg(target_os = "linux")]
         {
             ReceiveBatch {
@@ -641,7 +501,7 @@ impl FamilySocket {
     /// Receive the next burst of datagrams: one batched call on
     /// Linux, one datagram elsewhere. Each item is the sender address
     /// and the datagram bytes in a buffer the pool owns; the caller
-    /// returns the buffers through [`DatagramPool::return_buffer`]
+    /// returns the buffers through `BufferPool::return_buffers`
     /// once it has processed them.
     pub async fn receive_burst(
         &self,
@@ -685,7 +545,8 @@ impl FamilySocket {
 
 #[cfg(target_os = "linux")]
 mod linux_io {
-    use super::{DatagramPool, IpAddr, SocketAddr, DATAGRAM_BATCH};
+    use super::{IpAddr, SocketAddr, DATAGRAM_BATCH};
+    use crate::pool::BufferPool;
     use socket2::Socket;
     use std::io;
     use std::os::fd::AsRawFd;
@@ -795,7 +656,7 @@ mod linux_io {
         /// Fill every empty slot from the pool, so one `recvmmsg`
         /// call has a buffer behind every header. A pool at its cap
         /// waits for the engine loop to return a slot.
-        pub(super) async fn fill(&mut self, pool: &DatagramPool) {
+        pub(super) async fn fill(&mut self, pool: &BufferPool) {
             pool.fill(&mut self.slots).await;
         }
 
@@ -840,7 +701,7 @@ mod linux_io {
         pub(super) fn received(
             &mut self,
             filled: usize,
-            pool: &DatagramPool,
+            pool: &BufferPool,
         ) -> Vec<(SocketAddr, Vec<u8>)> {
             let mut items = Vec::with_capacity(filled);
             for index in 0..filled {
@@ -1207,16 +1068,24 @@ use std::os::fd::AsRawFd;
 
 #[cfg(test)]
 mod tests {
-    use super::{DatagramPool, FamilySocket, ReceiveBatch, SocketSet, DATAGRAM_BATCH};
+    use super::{datagram_pool, FamilySocket, ReceiveBatch, SocketSet, DATAGRAM_BATCH};
     #[cfg(target_os = "linux")]
-    use super::{RECEIVE_SLOT_BYTES, RECEIVE_SLOT_POOL};
+    use super::{BufferPool, RECEIVE_SLOT_BYTES, RECEIVE_SLOT_POOL};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
     use std::sync::Arc;
+
+    /// Take one buffer from a pool for the tests.
+    #[cfg(target_os = "linux")]
+    async fn take(pool: &BufferPool) -> Vec<u8> {
+        let mut slots = [None];
+        pool.fill(&mut slots).await;
+        slots[0].take().expect("the pool filled the slot")
+    }
 
     /// Collect `want` items from a socket, across as many bursts as
     /// the socket needs, before the deadline.
     async fn collect_bursts(socket: &FamilySocket, want: usize) -> Vec<(SocketAddr, Vec<u8>)> {
-        let mut batch = ReceiveBatch::new(DatagramPool::new());
+        let mut batch = ReceiveBatch::new(datagram_pool());
         let mut collected = Vec::new();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while collected.len() < want {
@@ -1259,11 +1128,11 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn the_pool_hands_back_what_the_loop_returns() {
-        let pool = DatagramPool::new();
+        let pool = datagram_pool();
         let mut buffer = Vec::with_capacity(RECEIVE_SLOT_BYTES);
         buffer.extend_from_slice(&[1, 2, 3]);
         pool.return_buffer(buffer);
-        let taken = pool.take().await;
+        let taken = take(&pool).await;
         assert!(taken.is_empty(), "a returned buffer loses its bytes");
         assert_eq!(taken.capacity(), RECEIVE_SLOT_BYTES);
     }
@@ -1273,10 +1142,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn the_pool_waits_at_its_cap_for_a_return() {
-        let pool = DatagramPool::new();
+        let pool = datagram_pool();
         let mut held = Vec::new();
         for _ in 0..RECEIVE_SLOT_POOL {
-            let slot = pool.take().await;
+            let slot = take(&pool).await;
             assert_eq!(slot.capacity(), RECEIVE_SLOT_BYTES);
             held.push(slot);
         }
@@ -1289,7 +1158,7 @@ mod tests {
                 pool.return_buffer(Vec::with_capacity(RECEIVE_SLOT_BYTES));
             }
         });
-        let taken = pool.take().await;
+        let taken = take(&pool).await;
         assert!(taken.is_empty(), "the cap waits, not drops");
         returning.await.expect("the returning task ends");
         drop(held);
@@ -1300,7 +1169,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_returned_batch_refills_the_next_batch() {
-        let pool = DatagramPool::new();
+        let pool = datagram_pool();
         let mut slots = [None, None, None];
         pool.fill(&mut slots).await;
         let buffers: Vec<Vec<u8>> = slots.iter_mut().filter_map(Option::take).collect();
@@ -1417,7 +1286,7 @@ mod tests {
                 std::time::Instant::now() < deadline,
                 "the segments stopped arriving at {total} bytes"
             );
-            let mut batch = ReceiveBatch::new(DatagramPool::new());
+            let mut batch = ReceiveBatch::new(datagram_pool());
             let burst = tokio::time::timeout(
                 std::time::Duration::from_millis(500),
                 socket.receive_burst(&mut batch),

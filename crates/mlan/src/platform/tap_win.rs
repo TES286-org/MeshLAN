@@ -735,6 +735,7 @@ fn spawn_tap_tasks(device: TapDevice, name: String, mac: Mac) -> anyhow::Result<
         name,
         mac,
         frames,
+        frame_pool: None,
         writer,
         neighbors,
         mac_changes,
