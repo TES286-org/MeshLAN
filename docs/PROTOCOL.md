@@ -456,8 +456,12 @@ back before the receiver's socket sees one datagram, so one decrypt
 covers the whole frame. The daemon probes the underlay for the merge
 at start-up and records the result in the configuration the engine
 sees; a network whose nodes disagree about the giant capability
-drops its oversized frames on the nodes without it. The overlay MTU a
-giant network may set is bounded by the largest IP datagram minus the
+drops its oversized frames on the nodes without it. With the
+interface offloads on, a TSO super-frame takes the giant path as one
+data packet whenever the probe records the merge, even when the
+overlay MTU stays at the derived value; the device's GSO cap keeps
+the super-frame within the giant bound. The overlay MTU a giant
+network may set is bounded by the largest IP datagram minus the
 offload header budget and a headroom of 128 bytes: 65350 for an IPv4
 underlay, 65330 for IPv6. The headroom keeps the largest giant
 datagram below the 16-bit IP length boundary, where aggregation

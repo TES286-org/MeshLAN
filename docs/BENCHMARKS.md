@@ -74,22 +74,25 @@ second. The expectations behind the ordering:
   carry, which makes it the reference rather than a peer.
 - The MeshLAN rows sit where a userspace tunnel sits: their gap to
   the kernel tunnels is the cost of the seal and open per packet,
-  which the micro benchmarks measure directly. `mlan-giant` closes
-  part of it on paths that carry the merge, because one seal covers a
-  whole super-frame.
+  which the micro benchmarks measure directly. `mlan-offload` and
+  `mlan-giant` close part of it on paths that carry the merge,
+  because one seal covers a whole TSO super-frame; `mlan-giant` also
+  raises the overlay MTU for jumbo frames.
 
 ## Where the per-packet time goes
 
 The two layers of the data path are measured apart, and the frame
 size decides which one limits the daemon:
 
-- **The cipher limits the giant path.** One giant packet seals a
-  whole super-frame, so the syscalls and channel hops per byte fall
-  while the cipher runs on every byte. Profiles of the giant mode are
-  dominated by the cipher — the VAES counter-mode pass, its
-  polynomial GHASH, and the AES-GCM wrapper — with the TAP reader a
-  small fraction; pooling the reader's slots removes its copy and
-  allocation from that path. Within the cipher the GHASH of the open
+- **The cipher limits the offload and giant paths.** One giant packet
+  seals a whole TSO super-frame, so the syscalls and channel hops per
+  byte fall while the cipher runs on every byte; the offload mode
+  takes that path whenever the underlay probe records the merge.
+  Profiles of the offload and giant modes are dominated by the cipher
+  — the VAES counter-mode pass, its polynomial GHASH, and the
+  AES-GCM wrapper — with the TAP reader a small fraction; pooling the
+  reader's slots removes its copy and allocation from that path.
+  Within the cipher the GHASH of the open
   dominates: the key schedule no longer runs per packet, the seal
   appends its tag without a copy, and the open decrypts the datagram
   in place over the candidate counters — a rejected candidate costs
@@ -101,15 +104,17 @@ size decides which one limits the daemon:
   benchmarks put the seal and the open of a full-MTU frame at the
   same order as one microsecond together, a per-core ceiling in the
   tens of gigabits per second of payload.
-- **The IO path limits the plain and offload modes.** At MTU-sized
-  frames the per-packet time goes to the syscalls of the underlay and
-  the interface, the channel hops between the tasks, and the buffers
-  that cross them. The daemon runs its tasks on one runtime worker so
-  a hop does not wake another thread; one event carries a whole
-  receive burst or a whole drain of interface frames, one send group
-  carries the datagrams of one engine turn in reusable scatter-gather
-  structures and resumes a partial `sendmmsg` from the unsent offset,
-  and the TAP writer keeps one drain queue across passes. On Linux
+- **The IO path limits the plain mode.** At MTU-sized frames the
+  per-packet time goes to the syscalls of the underlay and the
+  interface, the channel hops between the tasks, and the buffers that
+  cross them. The daemon runs its tasks on one runtime worker so a hop
+  does not wake another thread; one event carries a whole receive
+  burst or a whole drain of interface frames, the frames one engine
+  turn writes leave as one batch, one send group carries the
+  datagrams of one engine turn in reusable scatter-gather structures
+  and resumes a partial `sendmmsg` from the unsent offset, and the
+  TAP writer keeps one drain queue across passes and holds readiness
+  across the frames of a batch. On Linux
   both the underlay receive slots and the TAP read slots come from
   bounded pools: the kernel writes a datagram or frame into the slot
   the engine receives, a read task fills its batch under one lock,
@@ -132,5 +137,6 @@ TAP device of Linux costs one read and one write per frame, and the
 layer-3 devices of macOS and Windows one receive and one send per
 packet, all under the kernel's scheduling. The offload mode exists
 because of that floor: one TSO super-frame replaces dozens of
-per-frame pairs, which is why the giant path caps the super-frame
-size at what one data packet carries.
+per-frame pairs, and on a path that merges it rides the giant path
+with its size capped at what one data packet carries; on a path
+without the merge it splits into standalone frames.

@@ -37,18 +37,21 @@ plans.
 - Giant frames: a data packet larger than the underlay path budget
   travels through the UDP-GSO path when the underlay merges segments,
   and a GSO super-frame splits into budget-sized sub-frames when it
-  does not. A jumbo frame without GSO metadata on a path without the
-  merge is dropped, never fragmented.
+  does not. With the interface offloads on, a TSO super-frame takes
+  the giant path whenever the probe records the merge, even with the
+  derived MTU. A jumbo frame without GSO metadata on a path without
+  the merge is dropped, never fragmented.
 - Lazy session establishment with rate-limited discovery triggers.
 - The per-datagram peer dispatch from an endpoint map whose entries
   the roaming paths keep current, with the walk as the fallback.
 - Batched engine events: the datagrams of one receive burst and the
-  frames of one interface drain arrive as one event each, the
-  outgoing datagram group survives across events, and the underlay
-  send retries a group the output queue refuses before it drops it.
-  On Linux the send groups reuse their scatter-gather structures,
-  fill them directly from the family's datagrams, and resume a
-  partial `sendmmsg` at the first datagram the kernel did not take.
+  frames of one interface drain arrive as one event each, the frames
+  one engine turn writes leave as one batch, the outgoing datagram
+  group survives across events, and the underlay send retries a group
+  the output queue refuses before it drops it. On Linux the send
+  groups reuse their scatter-gather structures, fill them directly
+  from the family's datagrams, and resume a partial `sendmmsg` at the
+  first datagram the kernel did not take.
 - One daemon runtime worker carries the engine and every IO task of
   every network, so channel handoffs stay on one thread; the
   daemon-path benchmark mirrors that runtime shape.
@@ -57,9 +60,10 @@ plans.
   per batch, and the engine loop returns one event's buffers with
   one lock and one wake. A reader at the cap waits for a return, so
   a backlog costs backpressure instead of unbounded buffers.
-- The Linux TAP writer keeps one drain queue across passes, so a
-  burst of queued frames costs no allocation per drain and one
-  channel wait per writability.
+- The Linux TAP writer keeps one drain queue across passes and holds
+  writability across the frames of a batch, so a burst of queued
+  frames costs no allocation per drain and one readiness wait only
+  when the device refuses.
 - The traffic key holds the AES-256 key schedule built at handshake
   time; the seal encrypts in place with the tag in the reserved tail,
   and the open decrypts the datagram in place across the candidate
@@ -75,8 +79,9 @@ plans.
   kernel refuses the cap.
 - The macOS feth reader: one BPF read drains every frame the store
   holds — the 128 KiB buffer carries dozens of full-size frames —
-  and one `AF_NDRV` write injects each frame the engine queued in
-  one pass.
+  hands them over as one batch without cloning each parsed frame, and
+  one `AF_NDRV` write injects each frame the engine queued in one
+  pass.
 - A correct GSO split for the paths without the merge: every
   sub-frame stands alone with its own sequence number, flags,
   identification, IP length, and transport checksum, following the

@@ -8,6 +8,17 @@ versioning.
 
 ### Changed
 
+- The interface offload mode takes the giant path for TSO super-frames
+  whenever the underlay probe records the merge. The daemon caps the
+  device's GSO size at the giant overlay MTU and seals the whole
+  super-frame as one data packet even with the derived MTU; a path
+  without the merge keeps the split sub-frames.
+- Interface frames and writes cross the platform channels in bursts:
+  the Linux and macOS readers hand a whole drain over as one batch, the
+  engine loop receives frame bursts directly and sends the frames of
+  one turn to the writer as one batch, and the Linux and macOS writers
+  hold writability across a batch. The macOS reader moves each parsed
+  frame out of the BPF read without the per-frame clone.
 - Data packets drop Ethernet padding and the FCS from the compressed
   payload. The sender trims IPv4, IPv6, and ARP frames to the length
   their headers state; the receiver rebuilds the Ethernet header and
