@@ -82,15 +82,13 @@ pub async fn run(networks: Vec<Network>) -> anyhow::Result<()> {
             port,
             network.config.underlay.mtu,
         )?;
-        if wants_giant {
-            let merged = sockets.giant_supported();
-            if merged {
-                network.config.underlay.giant = true;
-            } else {
-                warn!(
-                    "the underlay merges no segmented datagrams;                      jumbo frames beyond the path budget will be dropped"
-                );
-            }
+        let merged = sockets.giant_supported();
+        if giant_path_enabled(wants_giant, network.config.interface.offload, merged) {
+            network.config.underlay.giant = true;
+        } else if wants_giant {
+            warn!(
+                "the underlay merges no segmented datagrams; jumbo frames beyond the path budget will be dropped"
+            );
         }
         for socket in sockets.sockets() {
             if let Ok(local) = socket.local_addr() {
@@ -296,4 +294,28 @@ async fn flush_writes(writer: &mpsc::Sender<FrameBatch>, outbound: &mut FrameBat
         return;
     }
     platform::write_frames(writer, std::mem::take(outbound)).await;
+}
+
+/// Whether the engine takes the giant path: the underlay must merge
+/// segmented datagrams, and either the operator asked for a jumbo MTU
+/// or the interface offloads let the kernel hand over TSO super-frames
+/// that travel whole as one giant data packet.
+fn giant_path_enabled(wants_giant: bool, offload: bool, merged: bool) -> bool {
+    merged && (wants_giant || offload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::giant_path_enabled;
+
+    #[test]
+    fn the_giant_path_needs_a_merging_underlay_and_a_reason() {
+        assert!(!giant_path_enabled(false, false, false));
+        assert!(!giant_path_enabled(false, false, true));
+        assert!(!giant_path_enabled(false, true, false));
+        assert!(!giant_path_enabled(true, false, false));
+        assert!(giant_path_enabled(true, false, true));
+        assert!(giant_path_enabled(false, true, true));
+        assert!(giant_path_enabled(true, true, true));
+    }
 }
