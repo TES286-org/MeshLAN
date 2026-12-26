@@ -8,6 +8,14 @@ versioning.
 
 ### Changed
 
+- The receive window keeps a bitmap of the counters each tag has
+  accepted, and the candidate walk skips them. A packet that lands
+  below the highest spends its AES-GCM attempts on the counters the
+  session has not delivered instead of re-trying the accepted ones; a
+  re-delivered duplicate decrypts in a second walk over the accepted
+  counters, from the highest downward, after the first pass fails, so
+  the duplicate coverage the backward window documents stays. A
+  forged packet still costs at most the counters of the two windows.
 - The interface offload mode takes the giant path for TSO super-frames
   whenever the underlay probe records the merge. The daemon caps the
   device's GSO size at the giant overlay MTU and seals the whole

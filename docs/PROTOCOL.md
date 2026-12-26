@@ -422,9 +422,24 @@ the expected one. The forward walk covers reordering after loss up to
 to `last - W_b + 1`; the backward window, the smaller, ends first and
 the forward walk continues to its end alone.
 
+The window also keeps one bit per counter — a bitmap of the counters
+a tag has already accepted, the shape the anti-replay window of
+RFC 4303 §3.4.3 keeps for the same purpose of recording what a tag
+accepted. The first pass of the guess skips the marked counters, so a
+packet that lands below the highest spends its attempts on the
+counters the session has not delivered instead of re-trying the ones
+it has. When every unmarked candidate fails, a second pass walks the
+marked ones from the highest downward, and a re-delivered duplicate
+decrypts there: the one arrival whose counter the first pass cannot
+name is the one the window already holds. The duplicate pays the
+unmarked pass first, which bounds its cost at the same window the
+forgeries below pay; the bitmap moves with the highest, and a counter
+the window slides past loses its bit and its duplicate coverage with
+it.
+
 A packet whose counter falls outside the window fails every candidate
 and is dropped. The default forward window is `W_f = 64` and the
-backward window is `W_b = 16`. Each failed candidate is one AES-GCM
+backward window is `W_b = 16`. Each tried candidate is one AES-GCM
 authentication attempt; a forged packet costs the receiver at most
 `W_f + W_b` attempts before the tag check rejects it.
 
