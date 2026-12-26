@@ -609,6 +609,11 @@ wait_ipv4_ready "$IF_H" 192.0.2.21
 wait_ipv4_ready "$IF_P" 192.0.2.22
 wait_ipv4_ready "$IF_Q" 192.0.2.23
 
+# The host's link policy can rewrite a fresh TAP device's MAC just
+# after creation; wait past the daemon's half-second watch period for
+# the redeclaration handshake to settle before the pings start.
+sleep 1
+
 PING=$(ping -4 -c 5 -W 2 -I "$IF_H" 192.0.2.22 || true)
 echo "$PING" | grep -q ' 0% packet loss' \
     || fail "the hub could not reach spoke P: $PING"
