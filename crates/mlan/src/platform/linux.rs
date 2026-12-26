@@ -473,21 +473,20 @@ fn spawn_tap_tasks(
                         write_frame_with_header(file, header_ref, frame_ref)
                     });
                     match written {
-                        Ok(Ok(count)) if count == frame.len() => break 'frame,
-                        Ok(Ok(_)) => {
+                        Ok(count) if count == frame.len() => break 'frame,
+                        Ok(_) => {
                             debug!("drop: partial TAP write");
                             break 'frame;
                         }
-                        Ok(Err(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-                        Ok(Err(error)) => {
-                            debug!(%error, "TAP write failed");
-                            break 'frame;
-                        }
-                        Err(_would_block) => {
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             if let Err(error) = async_writer.writable().await {
                                 debug!(%error, "TAP write readiness closed");
                                 return;
                             }
+                        }
+                        Err(error) => {
+                            debug!(%error, "TAP write failed");
+                            break 'frame;
                         }
                     }
                 }

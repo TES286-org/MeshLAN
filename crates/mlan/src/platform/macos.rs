@@ -686,21 +686,20 @@ fn spawn_tasks(
                         }
                     });
                     match written {
-                        Ok(Ok(count)) if count == frame.len() => break 'frame,
-                        Ok(Ok(_)) => {
+                        Ok(count) if count == frame.len() => break 'frame,
+                        Ok(_) => {
                             debug!("drop: a partial NDRV write");
                             break 'frame;
                         }
-                        Ok(Err(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-                        Ok(Err(error)) => {
-                            debug!(%error, "the NDRV write failed");
-                            return;
-                        }
-                        Err(_would_block) => {
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             if let Err(error) = writer.writable().await {
                                 debug!(%error, "the NDRV write readiness closed");
                                 return;
                             }
+                        }
+                        Err(error) => {
+                            debug!(%error, "the NDRV write failed");
+                            return;
                         }
                     }
                 }
