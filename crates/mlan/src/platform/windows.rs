@@ -17,6 +17,7 @@
 //! path. See `docs/CONFIGURATION.md`.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::Path;
 use std::ptr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -129,26 +130,28 @@ fn open_wintun(
 /// path.
 fn load_library() -> anyhow::Result<wintun::Wintun> {
     if let Ok(path) = std::env::var("MLAN_WINTUN_DLL") {
-        // SAFETY: the path names the Wintun library the operator
-        // placed.
-        return unsafe { wintun::load_from_path(&path) }
-            .map_err(|error| anyhow!("loading {path} failed: {error:?}"));
+        return load_library_from(Path::new(&path));
     }
     let beside_exe = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|dir| dir.join("wintun.dll")));
     if let Some(path) = beside_exe {
         if path.exists() {
-            // SAFETY: the path names the Wintun library the operator
-            // placed beside the daemon.
-            return unsafe { wintun::load_from_path(path.to_string_lossy().as_ref()) }
-                .map_err(|error| anyhow!("loading {} failed: {error:?}", path.display()));
+            return load_library_from(&path);
         }
     }
     // SAFETY: the library is resolved from the process search path,
     // which the operator prepared.
     unsafe { wintun::load() }
         .map_err(|error| anyhow!("no wintun.dll was found; see docs/STATUS.md: {error:?}"))
+}
+
+/// Load the Wintun library from one explicit path, naming the path in
+/// the error when the load fails.
+fn load_library_from(path: &Path) -> anyhow::Result<wintun::Wintun> {
+    // SAFETY: the path names the Wintun library the operator placed.
+    unsafe { wintun::load_from_path(path.to_string_lossy().as_ref()) }
+        .map_err(|error| anyhow!("loading {} failed: {error:?}", path.display()))
 }
 
 /// Wire the Wintun session into the daemon's channel plumbing.
@@ -346,12 +349,13 @@ fn inet_address(
 mod tests {
     use super::*;
 
-    /// The Wintun library is absent from a stock machine; the layer
-    /// reports where it looked instead of an opaque load failure.
+    /// A missing Wintun library names the path it tried instead of an
+    /// opaque load failure, independent of what the host search path
+    /// happens to hold.
     #[test]
     fn the_missing_wintun_library_names_the_search() {
-        let Err(error) = load_library() else {
-            panic!("no wintun.dll sits beside the test binary")
+        let Err(error) = load_library_from(Path::new(r"C:\no-such-dir\wintun.dll")) else {
+            panic!("a missing library cannot load");
         };
         let text = format!("{error:#}");
         assert!(
