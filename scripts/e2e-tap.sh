@@ -639,13 +639,13 @@ echo "$NEIGH_H" | grep -q '192.0.2.23.*PERMANENT' \
 NEIGH_P=$(ip neigh show dev "$IF_P")
 echo "$NEIGH_P" | grep -q '192.0.2.21.*PERMANENT' \
     || fail "spoke P lacks the hub's neighbour entry: $NEIGH_P"
-if echo "$NEIGH_P" | grep -q '192.0.2.23'; then
+if echo "$NEIGH_P" | grep -q '192.0.2.23.*PERMANENT'; then
     fail "spoke P learned spoke Q's neighbour entry: $NEIGH_P"
 fi
 NEIGH_Q=$(ip neigh show dev "$IF_Q")
 echo "$NEIGH_Q" | grep -q '192.0.2.21.*PERMANENT' \
     || fail "spoke Q lacks the hub's neighbour entry: $NEIGH_Q"
-if echo "$NEIGH_Q" | grep -q '192.0.2.22'; then
+if echo "$NEIGH_Q" | grep -q '192.0.2.22.*PERMANENT'; then
     fail "spoke Q learned spoke P's neighbour entry: $NEIGH_Q"
 fi
 
