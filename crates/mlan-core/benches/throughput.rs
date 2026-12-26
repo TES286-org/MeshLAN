@@ -94,5 +94,92 @@ fn bench_open(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_copy, bench_seal, bench_open);
+/// The reordering the open path pays for: a burst of sealed packets
+/// opened through one session after a fixed shuffle. A real underlay
+/// hands the receiver such bursts when two paths of an ECMP group or a
+/// jittering queue cross the counters, and each packet that lands below
+/// the highest costs the attempts of the candidates before its own.
+fn bench_open_reordered(c: &mut Criterion) {
+    /// The packet count of one burst: a full forward window, so the
+    /// pattern keeps its shape for the whole burst.
+    const COUNT: usize = 64;
+    /// The payload size of one packet of the burst.
+    const SIZE: usize = 512;
+
+    /// Seal `COUNT` packets of one burst with the initiator.
+    fn sealed_burst(initiator: &mut Session) -> Vec<Vec<u8>> {
+        let payload = [0x5au8; SIZE];
+        (0..COUNT)
+            .map(|_| initiator.seal_frame(0x0800, &payload, None))
+            .collect()
+    }
+
+    /// The arrival order of the counters: each block of eight travels
+    /// reversed, the depth two paths of equal cost produce when they
+    /// alternate between them.
+    fn reversed_blocks(order: &mut [Vec<u8>]) {
+        for block in order.chunks_mut(8) {
+            block.reverse();
+        }
+    }
+
+    /// A deterministic shuffle of each block of sixteen: the arrival
+    /// order of a queue that reorders within a bounded window.
+    fn shuffled_blocks(order: &mut [Vec<u8>]) {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for block in order.chunks_mut(16) {
+            for i in (1..block.len()).rev() {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let bound = u64::try_from(i + 1).expect("a block fits a u64");
+                let pick = usize::try_from(state % bound).expect("the pick fits a usize");
+                block.swap(i, pick);
+            }
+        }
+    }
+
+    let mut group = c.benchmark_group("open_reordered");
+    group.throughput(Throughput::Elements(COUNT as u64));
+    for (name, shuffle) in [
+        ("eight reversed", reversed_blocks as fn(&mut [Vec<u8>])),
+        ("sixteen shuffled", shuffled_blocks),
+    ] {
+        group.bench_function(name, |b| {
+            b.iter_batched(
+                || {
+                    let (mut initiator, responder) = session_pair();
+                    let mut order = sealed_burst(&mut initiator);
+                    shuffle(&mut order);
+                    (responder, order)
+                },
+                |(mut responder, order)| {
+                    for mut packet in order {
+                        black_box(
+                            responder
+                                .open_packet(
+                                    black_box(&mut packet),
+                                    |view: mlan_core::frame::DecompressedView<'_>| {
+                                        (view.ethertype, view.payload.len(), view.vnet)
+                                    },
+                                )
+                                .is_some(),
+                        );
+                    }
+                    black_box(&responder);
+                },
+                criterion::BatchSize::LargeInput,
+            );
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_copy,
+    bench_seal,
+    bench_open,
+    bench_open_reordered
+);
 criterion_main!(benches);
