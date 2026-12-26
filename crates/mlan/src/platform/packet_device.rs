@@ -236,7 +236,9 @@ fn ipv6_multicast_mac(address: Ipv6Addr) -> Mac {
 pub fn strip_frame(frame_bytes: &[u8]) -> Option<&[u8]> {
     let view: EthFrameView<'_> = frame::parse(frame_bytes)?;
     match view.ethertype {
-        frame::ETHERTYPE_IPV4 | frame::ETHERTYPE_IPV6 => Some(view.payload),
+        frame::ETHERTYPE_IPV4 | frame::ETHERTYPE_IPV6 => {
+            Some(frame::trim_payload(view.ethertype, view.payload))
+        }
         _ => None,
     }
 }

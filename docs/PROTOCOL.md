@@ -72,7 +72,7 @@ it are dropped.
  0                   1                   2                   3
  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
 +---------------+-----------------------------------------------+
-| type = 0x01   |              version = 3                     |
+| type = 0x01   |              version = 4                     |
 +---------------+-----------------------------------------------+
 |                                                               |
 |                 token (32 bytes, random)                      |
@@ -133,7 +133,7 @@ triggers resends the same signed bytes with the cookie tag filled.
  0                   1                   2                   3
  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
 +---------------+-----------------------------------------------+
-| type = 0x02   |              version = 3                      |
+| type = 0x02   |              version = 4                      |
 +---------------+-----------------------------------------------+
 |                 token (32 bytes, echoed from the initiation) |
 |                                                               |
@@ -233,7 +233,7 @@ and drops the initiation:
  0                   1                   2                   3
  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
 +---------------+-----------------------------------------------+
-| type = 0x03   |              version = 3                      |
+| type = 0x03   |              version = 4                      |
 +---------------+-----------------------------------------------+
 |                 token (32 bytes, echoed from the initiation) |
 |                                                               |
@@ -278,7 +278,7 @@ A data packet is the AES-256-GCM (NIST SP 800-38D) encryption of a
 compressed Ethernet frame:
 
 ```text
-plaintext  = ether_type (2 bytes) || frame payload
+plaintext  = ether_type (2 bytes) || trimmed frame payload
 nonce      = 96-bit big-endian of a 64-bit counter,
              zero-padded on the left to 12 bytes
 ciphertext = AES-256-GCM(k_send or k_recv, nonce, plaintext)
@@ -303,6 +303,20 @@ Reconstruction fails only when a frame arrives over a session whose
 peer declared no MAC; such a frame is dropped. The compression saves
 12 bytes per frame against a plain Ethernet-in-Ethernet tunnel, which
 pays for the 16 bytes of AES-GCM tag in most comparisons.
+
+The payload also omits Ethernet padding and the FCS. On transmit the
+sender trims a frame to the length its carried protocol states: the
+IPv4 total length (RFC 791), the IPv6 payload length plus its 40-byte
+header (RFC 8200), or the fixed 28-byte Ethernet/IPv4 ARP payload
+(RFC 826). A frame that is too short, carries another EtherType, or
+states a length that does not fit travels whole, as does a GSO
+super-frame, whose IP length describes one segment. On arrival the
+receiver writes the Ethernet header and the payload, then zero-pads
+the frame to the 60-byte minimum from destination MAC through payload
+(IEEE 802.3). It appends no FCS: the outer AES-GCM tag authenticates
+the transmitted bytes, and neither the local Ethernet stack nor the
+interface driver needs a trailing checksum. The padding and FCS rule
+applies to every compressed form below.
 
 The unicast form without offload metadata is `EtherType || payload`.
 Every other form begins with a marker byte that carries one bit per

@@ -212,6 +212,16 @@ fn data_frame(dst: Mac, src: Mac, payload: &[u8]) -> Vec<u8> {
     frame::build(dst, src, ETHERTYPE_IPV4, payload)
 }
 
+/// Assert that a written frame carries `payload` followed by zero
+/// padding up to the 60-byte minimum Ethernet frame size.
+fn assert_frame_payload(frame_bytes: &[u8], payload: &[u8]) {
+    let view = frame::parse(frame_bytes).expect("a well-formed frame");
+    let min_payload = frame::MIN_FRAME_LEN - frame::ETH_HEADER_LEN;
+    assert_eq!(view.payload.len(), payload.len().max(min_payload));
+    assert_eq!(&view.payload[..payload.len()], payload);
+    assert!(view.payload[payload.len()..].iter().all(|&b| b == 0));
+}
+
 fn establish_session(pair: &mut Pair) {
     // A frame from the kernel pushes A to initiate lazily.
     pair.tap_a(&data_frame(MAC_B, MAC_A, b"hello"));
@@ -270,7 +280,7 @@ fn lazy_establishment_and_frame_exchange() {
     assert_eq!(view.dst, MAC_B);
     assert_eq!(view.src, MAC_A);
     assert_eq!(view.ethertype, ETHERTYPE_IPV4);
-    assert_eq!(view.payload, b"hello");
+    assert_frame_payload(&pair.frames_to_b[0], b"hello");
 
     // And back.
     pair.b
@@ -280,7 +290,43 @@ fn lazy_establishment_and_frame_exchange() {
     assert_eq!(pair.frames_to_a.len(), 1);
     let view = frame::parse(&pair.frames_to_a[0]).unwrap();
     assert_eq!(view.src, MAC_B);
-    assert_eq!(view.payload, b"reply");
+    assert_frame_payload(&pair.frames_to_a[0], b"reply");
+}
+
+#[test]
+fn ethernet_padding_and_fcs_do_not_cross_the_underlay() {
+    let mut pair = Pair::build();
+    establish_session(&mut pair);
+
+    // A valid IPv4 packet of total length 28: 20 header bytes and 8
+    // data bytes. The kernel's frame pads it to 60 bytes and an
+    // interface may append a trailing FCS.
+    let mut ip_packet = vec![0x45, 0, 0, 28, 0, 0, 0, 0, 64, 17, 0, 0];
+    ip_packet.extend_from_slice(&V4_A.octets());
+    ip_packet.extend_from_slice(&V4_B.octets());
+    ip_packet.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    let mut padded = data_frame(MAC_B, MAC_A, &ip_packet);
+    padded.resize(frame::MIN_FRAME_LEN, 0);
+    padded.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+
+    pair.tap_a(&padded);
+    let packets = pair.outbound_a();
+    assert_eq!(packets.len(), 1);
+    let (_, mut packet) = packets.into_iter().next().unwrap();
+    // The sealed packet carries only the EtherType, the 28-byte IPv4
+    // packet, and the GCM tag: no Ethernet padding or FCS.
+    assert_eq!(packet.len(), 2 + ip_packet.len() + 16);
+
+    pair.b.on_udp_packet(pair.now, ADDR_A, &mut packet);
+    pair.drain_b();
+    assert_eq!(pair.frames_to_b.len(), 1);
+    let written = &pair.frames_to_b[0];
+    assert_eq!(written.len(), frame::MIN_FRAME_LEN);
+    let view = frame::parse(written).expect("a well-formed frame");
+    assert_eq!(view.dst, MAC_B);
+    assert_eq!(view.src, MAC_A);
+    assert_eq!(&view.payload[..ip_packet.len()], ip_packet);
+    assert!(view.payload[ip_packet.len()..].iter().all(|&b| b == 0));
 }
 
 #[test]
@@ -330,19 +376,10 @@ fn reordered_packets_arrive_and_replays_deliver_again() {
     pair.b.on_udp_packet(pair.now, ADDR_A, &mut packets[2]);
     pair.drain_b();
 
-    let payloads: Vec<&[u8]> = pair
-        .frames_to_b
-        .iter()
-        .map(|f| frame::parse(f).unwrap().payload)
-        .collect();
-    assert_eq!(
-        payloads,
-        vec![
-            b"message 1".as_slice(),
-            b"message 0".as_slice(),
-            b"message 2".as_slice()
-        ]
-    );
+    let expected: [&[u8]; 3] = [b"message 1", b"message 0", b"message 2"];
+    for (frame_bytes, payload) in pair.frames_to_b.iter().zip(expected) {
+        assert_frame_payload(frame_bytes, payload);
+    }
 
     // A replayed packet is delivered again by design.
     pair.b.on_udp_packet(pair.now, ADDR_A, &mut replay);
@@ -440,8 +477,7 @@ fn sessions_run_over_an_ipv6_underlay() {
     pair.b.on_udp_packet(pair.now, ADDR_A_V6, &mut packet);
     pair.drain_b();
     assert_eq!(pair.frames_to_b.len(), 1);
-    let view = frame::parse(&pair.frames_to_b[0]).unwrap();
-    assert_eq!(view.payload, b"v6 underlay");
+    assert_frame_payload(&pair.frames_to_b[0], b"v6 underlay");
 }
 
 #[test]
@@ -701,7 +737,7 @@ fn broadcast_frames_without_resolution_travel_the_group_form() {
     assert_eq!(view.dst, [0xff; 6]);
     assert_eq!(view.src, MAC_A);
     assert_eq!(view.ethertype, ETHERTYPE_IPV4);
-    assert_eq!(view.payload, b"multicast-ish");
+    assert_frame_payload(&pair.frames_to_b[0], b"multicast-ish");
 }
 
 /// A node with sessions to two peers floods one group frame to both of
@@ -816,8 +852,7 @@ fn offload_metadata_round_trips() {
     pair.b.on_udp_packet(pair.now, ADDR_A, &mut packet);
     pair.drain_b();
     assert_eq!(pair.frames_to_b.len(), 1);
-    let written = frame::parse(&pair.frames_to_b[0]).unwrap();
-    assert_eq!(written.payload, b"partial checksum");
+    assert_frame_payload(&pair.frames_to_b[0], b"partial checksum");
 }
 
 /// A GSO super-frame on a path without the giant budget travels as

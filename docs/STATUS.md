@@ -10,7 +10,11 @@ plans.
 - The full protocol in `docs/PROTOCOL.md`: handshake, data packets,
   roaming, neighbour replacement, and session lifecycle.
 - Frame compression: EtherType plus payload on the wire, full Ethernet
-  header reconstruction on arrival.
+  header reconstruction on arrival. IPv4, IPv6, and ARP payloads drop
+  Ethernet padding and any trailing FCS on the way out and return
+  zero-padded to the 60-byte minimum frame on arrival; GSO
+  super-frames and protocols whose length they do not state travel
+  whole.
 - Hybrid X25519 plus ML-KEM-768 key agreement, AES-256-GCM traffic,
   HKDF-SHA-256 key derivation, Ed25519 transcripts.
 - Implicit nonce counters with a forward and backward window.

@@ -8,6 +8,16 @@ versioning.
 
 ### Changed
 
+- Data packets drop Ethernet padding and the FCS from the compressed
+  payload. The sender trims IPv4, IPv6, and ARP frames to the length
+  their headers state; the receiver rebuilds the Ethernet header and
+  zero-pads the frame to the 60-byte minimum without a trailing FCS,
+  and the Wintun fallback strips that padding before handing an IP
+  packet to the layer-3 adapter. The outer AES-GCM tag authenticates
+  the transmitted bytes. GSO super-frames and protocols whose length
+  a frame does not state travel whole. The protocol version is 4, so
+  peers on different versions complete no handshake and no session
+  mixes the two forms.
 - The Linux TAP reader takes its frames in pooled slots. The shared
   buffer pool that serves the underlay receive batches now serves
   the reader: `readv` splits the virtio net header into a stack

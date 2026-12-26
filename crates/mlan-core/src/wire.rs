@@ -23,9 +23,11 @@ pub const MSG_COOKIE_REPLY: u8 = 0x03;
 ///
 /// Version 2 added the marker-prefixed data forms: the group form
 /// and the offload form. Version 3 added the two authentication tags
-/// of an initiation and the cookie reply that answers one. A handshake
-/// of one version refuses the other, so no session mixes them.
-pub const PROTOCOL_VERSION: u16 = 3;
+/// of an initiation and the cookie reply that answers one. Version 4
+/// omits Ethernet padding and the FCS from the compressed payload, and
+/// rebuilds the minimum frame size on arrival. A handshake of one
+/// version refuses the other, so no session mixes them.
+pub const PROTOCOL_VERSION: u16 = 4;
 
 /// The address list of one side of a handshake.
 ///
@@ -584,7 +586,7 @@ mod tests {
     #[test]
     fn initiation_rejects_the_previous_version() {
         let mut bytes = sample_initiation().encode(&sample_responder(), None);
-        let version = 2u16.to_be_bytes();
+        let version = (PROTOCOL_VERSION - 1).to_be_bytes();
         bytes[1..3].copy_from_slice(&version);
         assert!(Initiation::decode(&bytes).is_err());
     }

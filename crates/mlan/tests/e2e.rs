@@ -27,6 +27,16 @@ const V4_A: Ipv4Addr = Ipv4Addr::new(192, 168, 88, 1);
 const V4_B: Ipv4Addr = Ipv4Addr::new(192, 168, 88, 2);
 const VNET_ZERO: VnetHeader = VnetHeader::ZERO;
 
+/// Assert that a frame written to the interface carries `payload`,
+/// zero-padded to the 60-byte minimum Ethernet frame.
+fn assert_frame_payload(frame: &[u8], payload: &[u8]) {
+    let view = frame::parse(frame).expect("a well-formed frame");
+    let min_payload = frame::MIN_FRAME_LEN - frame::ETH_HEADER_LEN;
+    assert_eq!(view.payload.len(), payload.len().max(min_payload));
+    assert_eq!(&view.payload[..payload.len()], payload);
+    assert!(view.payload[payload.len()..].iter().all(|&b| b == 0));
+}
+
 fn node_config(binds: Vec<IpAddr>, port: u16, address: Ipv4Addr, peer: PeerConfig) -> NodeConfig {
     NodeConfig {
         interface: InterfaceConfig {
@@ -141,7 +151,7 @@ async fn two_daemons_exchange_frames_over_udp() {
     let view = frame::parse(&frame).expect("a well-formed frame");
     assert_eq!(view.dst, MAC_B);
     assert_eq!(view.src, MAC_A);
-    assert_eq!(view.payload, payload);
+    assert_frame_payload(&frame, payload);
 
     // The handshake declared B's address to A: a neighbour entry
     // install reached the platform layer.
@@ -178,7 +188,7 @@ async fn two_daemons_exchange_frames_over_udp() {
     let reply = reply.expect("the reply arrives at A's interface");
     let view = frame::parse(&reply).expect("a well-formed frame");
     assert_eq!(view.dst, MAC_A);
-    assert_eq!(view.payload, b"reply");
+    assert_frame_payload(&reply, b"reply");
 
     stop(&a);
     stop(&b);
@@ -234,8 +244,7 @@ async fn a_dual_stack_node_reaches_an_ipv6_only_peer() {
         }
     }
     let frame = delivered.expect("the frame arrives at B's interface");
-    let view = frame::parse(&frame).expect("a well-formed frame");
-    assert_eq!(view.payload, payload);
+    assert_frame_payload(&frame, payload);
 
     b.kernel_tx
         .send((
@@ -255,10 +264,7 @@ async fn a_dual_stack_node_reaches_an_ipv6_only_peer() {
         }
     }
     let reply = reply.expect("the reply arrives at A's interface");
-    assert_eq!(
-        frame::parse(&reply).expect("a well-formed frame").payload,
-        b"reply"
-    );
+    assert_frame_payload(&reply, b"reply");
 
     stop(&a);
     stop(&b);
@@ -324,12 +330,7 @@ async fn two_networks_run_independently_in_one_process() {
             break;
         }
     }
-    assert_eq!(
-        frame::parse(&delivered.expect("network one delivers"))
-            .unwrap()
-            .payload,
-        payload
-    );
+    assert_frame_payload(&delivered.expect("network one delivers"), payload);
 
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut delivered = None;
@@ -348,12 +349,7 @@ async fn two_networks_run_independently_in_one_process() {
             break;
         }
     }
-    assert_eq!(
-        frame::parse(&delivered.expect("network two delivers"))
-            .unwrap()
-            .payload,
-        b"net two"
-    );
+    assert_frame_payload(&delivered.expect("network two delivers"), b"net two");
 
     // A frame for network one's B MAC fed into network two never
     // arrives there: the networks share nothing but the process.
@@ -438,7 +434,7 @@ async fn broadcast_frames_cross_the_overlay() {
     let view = frame::parse(&frame).expect("a well-formed frame");
     assert_eq!(view.dst, [0xff; 6]);
     assert_eq!(view.src, MAC_A);
-    assert_eq!(view.payload, b"to everyone");
+    assert_frame_payload(&frame, b"to everyone");
 
     stop(&a);
     stop(&b);
@@ -672,12 +668,7 @@ async fn a_daemon_survives_an_interface_mac_change() {
             break;
         }
     }
-    assert_eq!(
-        frame::parse(&delivered.expect("the session came up"))
-            .unwrap()
-            .payload,
-        b"first"
-    );
+    assert_frame_payload(&delivered.expect("the session came up"), b"first");
 
     // The interface MAC of B changes under the daemon, as udev's link
     // policy rewrites a fresh TAP address.
@@ -707,7 +698,7 @@ async fn a_daemon_survives_an_interface_mac_change() {
     let view = frame::parse(&frame).expect("a well-formed frame");
     assert_eq!(view.dst, new_mac_b);
     assert_eq!(view.src, MAC_A);
-    assert_eq!(view.payload, b"after change");
+    assert_frame_payload(&frame, b"after change");
 
     stop(&a);
     stop(&b);

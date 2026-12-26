@@ -74,12 +74,28 @@ const DATA_FAILURES_BEFORE_PENALTY: u32 = 32;
 /// spoofed — and a re-handshake ends it at once.
 const DATA_PENALTY_PERIOD: Duration = Duration::from_secs(1);
 
-/// Bytes the sealed unicast packet of one frame with `vnet` offload
-/// metadata spends on the wire: the `EtherType`, the tag, and — for a
-/// frame with metadata — the marker and the virtio net header, beyond
-/// the frame's Ethernet header.
-fn unicast_packet_len(frame_len: usize, vnet: &frame::VnetHeader) -> usize {
-    frame_len + 4 + usize::from(!vnet.is_trivial()) * 11
+/// Bytes the sealed unicast packet of one frame with `payload_len`
+/// bytes and `vnet` offload metadata spends on the wire: the
+/// `EtherType`, the tag, and — for a frame with metadata — the marker
+/// and the virtio net header.
+fn unicast_packet_len(payload_len: usize, vnet: &frame::VnetHeader) -> usize {
+    payload_len
+        + 2
+        + sizes::AES_TAG
+        + usize::from(!vnet.is_trivial()) * (1 + frame::VNET_HEADER_LEN)
+}
+
+/// Bytes the sealed group packet of one frame with `payload_len` bytes
+/// and `vnet` offload metadata spends on the wire: the marker, the
+/// destination MAC, the `EtherType`, the tag, and — for a frame with
+/// metadata — the virtio net header.
+fn group_packet_len(payload_len: usize, vnet: &frame::VnetHeader) -> usize {
+    payload_len
+        + 1
+        + 6
+        + 2
+        + sizes::AES_TAG
+        + usize::from(!vnet.is_trivial()) * frame::VNET_HEADER_LEN
 }
 
 /// Tokens the responder remembers, to suppress duplicate and replayed
@@ -470,6 +486,16 @@ impl Engine {
             trace!("drop: frame reflected back by the local kernel");
             return;
         }
+        // Ethernet padding and any trailing FCS never cross the
+        // underlay when the carried protocol states its length. A GSO
+        // super-frame keeps its whole payload: its IP length describes
+        // one segment, not the super-frame.
+        let payload = if vnet.is_gso() {
+            eth.payload
+        } else {
+            frame::trim_payload(eth.ethertype, eth.payload)
+        };
+        let eth = EthFrameView { payload, ..eth };
         if frame::is_group_address(&eth.dst) {
             self.on_group_frame(now, &eth, vnet);
             return;
@@ -494,7 +520,7 @@ impl Engine {
             trace!("drop: session without an endpoint");
             return;
         };
-        let packet_len = unicast_packet_len(frame_bytes.len(), &vnet);
+        let packet_len = unicast_packet_len(eth.payload.len(), &vnet);
         if self.fits_wire(to, packet_len) {
             let Some(session) = self.peers[idx].session.as_mut() else {
                 return;
@@ -537,7 +563,8 @@ impl Engine {
             let Some(eth) = frame::parse(&sub_frame) else {
                 continue;
             };
-            let packet = session.seal_frame(eth.ethertype, eth.payload, Some(sub_vnet));
+            let payload = frame::trim_payload(eth.ethertype, eth.payload);
+            let packet = session.seal_frame(eth.ethertype, payload, Some(sub_vnet));
             self.actions.push(Action::SendPacket { to, bytes: packet });
         }
     }
@@ -711,28 +738,29 @@ impl Engine {
     /// would exceed the underlay path budget toward a peer is dropped
     /// instead of fragmented; see `docs/PROTOCOL.md`.
     fn flood_group_frame(&mut self, now: Instant, eth: &EthFrameView<'_>, vnet: frame::VnetHeader) {
+        let packet_len = group_packet_len(eth.payload.len(), &vnet);
         let mut without_session = false;
         for idx in 0..self.peers.len() {
-            let (packet, to) = {
-                let Some(session) = self.peers[idx].session.as_mut() else {
-                    without_session = true;
-                    continue;
-                };
-                let packet =
-                    session.seal_group_frame(eth.dst, eth.ethertype, eth.payload, Some(vnet));
-                (packet, self.peers[idx].endpoint)
-            };
-            let Some(to) = to else {
+            if self.peers[idx].session.is_none() {
+                without_session = true;
+                continue;
+            }
+            let Some(to) = self.peers[idx].endpoint else {
+                trace!("drop: session without an endpoint");
                 continue;
             };
-            if !self.fits_wire(to, packet.len()) {
+            if !self.fits_wire(to, packet_len) {
                 debug!(
-                    len = packet.len(),
+                    len = packet_len,
                     to = %to,
                     "drop: group packet exceeds the underlay budget"
                 );
                 continue;
             }
+            let Some(session) = self.peers[idx].session.as_mut() else {
+                continue;
+            };
+            let packet = session.seal_group_frame(eth.dst, eth.ethertype, eth.payload, Some(vnet));
             debug!(
                 dst = frame::format_mac(&eth.dst),
                 to = %to,
