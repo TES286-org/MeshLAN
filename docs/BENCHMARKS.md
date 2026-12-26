@@ -10,9 +10,12 @@ path is specified in `docs/PROTOCOL.md`.
 Three kinds of measurement exist:
 
 - The micro benchmarks of the data path, under `crates/mlan-core`:
-  the seal and open cost of one data packet and the memory copy of
-  the same sizes as the baseline. `cargo bench` runs them; the sizes
-  are a small frame, a common interactive one, and a full-MTU one.
+  the seal and open cost of one data packet, the open of a reordered
+  burst through one session, and the memory copy of the same sizes as
+  the baseline. `cargo bench` runs them; the sizes are a small frame,
+  a common interactive one, and a full-MTU one, and the reordering
+  covers a burst whose blocks of eight travel reversed and one whose
+  blocks of sixteen travel shuffled.
 - The daemon-path benchmark, under `crates/mlan`: two complete drive
   loops over loopback UDP sockets and mock interfaces, a full-MTU
   frame stream in one direction, and the payload rate the path
@@ -100,7 +103,10 @@ size decides which one limits the daemon:
   verifies the tag before it applies one — so what remains of the
   layer is the cipher itself. A reordered packet costs the passes of
   the candidates before its own, which is why the candidate walk
-  tries the counters nearest the expected one first. The micro
+  tries the counters nearest the expected one first and skips the
+  counters the window has already accepted — the bitmap keeps one bit
+  per counter, and a re-delivered duplicate takes the second walk
+  over the accepted counters after the first pass fails. The micro
   benchmarks put the seal and the open of a full-MTU frame at the
   same order as one microsecond together, a per-core ceiling in the
   tens of gigabits per second of payload.

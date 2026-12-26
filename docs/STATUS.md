@@ -17,7 +17,12 @@ plans.
   whole.
 - Hybrid X25519 plus ML-KEM-768 key agreement, AES-256-GCM traffic,
   HKDF-SHA-256 key derivation, Ed25519 transcripts.
-- Implicit nonce counters with a forward and backward window.
+- Implicit nonce counters with a forward and backward window. The
+  receive window keeps a bitmap of the counters each tag has
+  accepted: the candidate walk skips them, so a reordered packet pays
+  attempts only for the counters the session has not delivered, and a
+  re-delivered duplicate decrypts in a second walk over the accepted
+  counters after the first pass fails.
 - Proxy ARP and proxy NDP answered from the handshake-declared
   neighbour cache; permanent kernel neighbour entries.
 - Broadcast and multicast frames other than neighbour discovery, in a
