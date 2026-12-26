@@ -29,6 +29,7 @@ use std::os::unix::fs::OpenOptionsExt;
 
 use anyhow::{anyhow, bail, Context};
 use tokio::io::unix::AsyncFd;
+use tokio::io::Interest;
 use tokio::sync::mpsc;
 use tracing::{debug, trace, warn};
 
@@ -674,31 +675,16 @@ fn spawn_tasks(
             }
             for frame in queue {
                 'frame: loop {
-                    let mut guard = match writer.writable().await {
-                        Ok(guard) => guard,
-                        Err(error) => {
-                            debug!(%error, "the NDRV write readiness closed");
-                            return;
-                        }
-                    };
                     // SAFETY: the frame outlives the call.
-                    let written = guard
-                        .try_io(|inner| unsafe {
-                            let count = libc::write(
-                                inner.get_ref().as_raw_fd(),
-                                frame.as_ptr().cast(),
-                                frame.len(),
-                            );
-                            if count < 0 {
-                                Err(std::io::Error::last_os_error())
-                            } else {
-                                Ok(usize::try_from(count).expect("the write count fits a usize"))
-                            }
-                        })
-                        .map(|result| match result {
-                            Ok(count) => Ok(count),
-                            Err(error) => Err(error),
-                        });
+                    let written = writer.try_io(Interest::WRITABLE, |inner| unsafe {
+                        let count =
+                            libc::write(inner.as_raw_fd(), frame.as_ptr().cast(), frame.len());
+                        if count < 0 {
+                            Err(std::io::Error::last_os_error())
+                        } else {
+                            Ok(usize::try_from(count).expect("the write count fits a usize"))
+                        }
+                    });
                     match written {
                         Ok(Ok(count)) if count == frame.len() => break 'frame,
                         Ok(Ok(_)) => {
@@ -710,7 +696,12 @@ fn spawn_tasks(
                             debug!(%error, "the NDRV write failed");
                             return;
                         }
-                        Err(_would_block) => {}
+                        Err(_would_block) => {
+                            if let Err(error) = writer.writable().await {
+                                debug!(%error, "the NDRV write readiness closed");
+                                return;
+                            }
+                        }
                     }
                 }
             }

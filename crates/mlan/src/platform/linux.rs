@@ -20,6 +20,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context};
 use netlink_packet_route::link::LinkAttribute;
 use tokio::io::unix::AsyncFd;
+use tokio::io::Interest;
 use tokio::sync::mpsc;
 use tracing::{debug, trace, warn};
 
@@ -464,21 +465,13 @@ fn spawn_tap_tasks(
                     (&[], &frame)
                 };
                 'frame: loop {
-                    let mut guard = match async_writer.writable().await {
-                        Ok(guard) => guard,
-                        Err(error) => {
-                            debug!(%error, "TAP write readiness closed");
-                            return;
-                        }
-                    };
-                    let written = guard
-                        .try_io(|inner| {
-                            write_frame_with_header(inner.get_ref(), header_ref, frame_ref)
-                        })
-                        .map(|result| match result {
-                            Ok(count) => Ok(count),
-                            Err(error) => Err(error),
-                        });
+                    // The readiness flag stays set across the frames of
+                    // the batch, so a frame costs one write call until
+                    // the device actually refuses and the writer waits
+                    // for a fresh notification.
+                    let written = async_writer.try_io(Interest::WRITABLE, |file| {
+                        write_frame_with_header(file, header_ref, frame_ref)
+                    });
                     match written {
                         Ok(Ok(count)) if count == frame.len() => break 'frame,
                         Ok(Ok(_)) => {
@@ -490,7 +483,12 @@ fn spawn_tap_tasks(
                             debug!(%error, "TAP write failed");
                             break 'frame;
                         }
-                        Err(_would_block) => {}
+                        Err(_would_block) => {
+                            if let Err(error) = async_writer.writable().await {
+                                debug!(%error, "TAP write readiness closed");
+                                return;
+                            }
+                        }
                     }
                 }
             }
