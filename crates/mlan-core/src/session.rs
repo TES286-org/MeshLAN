@@ -2,7 +2,9 @@
 //!
 //! Each direction of a session keeps a 64-bit counter that doubles as
 //! the AES-GCM nonce; the counter never travels on the wire. The
-//! receiver guesses it within a window. See `docs/PROTOCOL.md`.
+//! receiver guesses it within a window, and a bitmap of the counters
+//! the window has already accepted keeps the guess off them. See
+//! `docs/PROTOCOL.md`.
 
 use std::time::Instant;
 
@@ -162,8 +164,9 @@ impl std::fmt::Debug for Session {
     }
 }
 
-/// The receiver-side counter guess: the highest counter accepted and
-/// the candidate order around it.
+/// The receiver-side counter guess: the highest counter accepted, a
+/// bitmap of the counters the window accepted, and the candidate order
+/// around the highest.
 ///
 /// A first packet has no highest yet, so candidates start at zero.
 /// After the first accepted counter, the candidates walk outward from
@@ -174,10 +177,36 @@ impl std::fmt::Debug for Session {
 /// forgery. The walk covers the forward window for reordering after
 /// loss and the backward window for re-delivered duplicates, and
 /// nothing outside them.
+///
+/// The bitmap keeps one bit per counter of the window, set only after
+/// a tag accepted the counter, the same shape the anti-replay window
+/// of RFC 4303 §3.4.3 keeps for the same purpose of recording what a
+/// tag accepted. The walk skips the set bits, so a packet that lands
+/// below the highest spends its attempts on the counters the session
+/// has not delivered instead of re-trying the ones it has; when every
+/// cleared bit fails, the set ones are walked from the highest
+/// downward, which decrypts a re-delivered duplicate — the one arrival
+/// whose counter the first pass cannot name is the one the window
+/// already holds.
 #[derive(Debug, Default)]
 struct RecvWindow {
     highest: Option<u64>,
+    /// The counter the bitmap's bit zero names: the lower edge of the
+    /// window, `highest - RECV_WINDOW_BACKWARD + 1`, clamped at zero
+    /// while the highest is too small to hold a full window.
+    base: u64,
+    /// The accepted counters of the window, one bit each, indexed by
+    /// `counter - base`. The window covers `RECV_WINDOW_FORWARD +
+    /// RECV_WINDOW_BACKWARD` counters, and a `u128` holds their bits
+    /// with room to spare.
+    used: u128,
 }
+
+/// The bitmap covers the counters of both windows, in bits.
+const _: () = assert!(
+    RECV_WINDOW_FORWARD + RECV_WINDOW_BACKWARD < 128 && RECV_WINDOW_FORWARD + 1 < 128,
+    "the window bits fit a u128"
+);
 
 impl RecvWindow {
     /// Decrypt the packet with the first candidate whose tag accepts
@@ -192,9 +221,17 @@ impl RecvWindow {
     ) -> Option<T> {
         for counter in self.candidates() {
             if let Some(opened) = crypto::open_data(key, counter, packet) {
-                if self.highest.is_none_or(|highest| counter > highest) {
-                    self.highest = Some(counter);
-                }
+                self.note_accepted(counter);
+                return Some(deliver(opened));
+            }
+        }
+        // Every candidate the window has not accepted failed, so the
+        // packet is a re-delivery of a counter the window accepted, or
+        // no packet of this session. The accepted counters, nearest
+        // the highest first, hold the duplicates; the rest of the
+        // arrivals end at the drop.
+        for counter in self.accepted_descending() {
+            if let Some(opened) = crypto::open_data(key, counter, packet) {
                 return Some(deliver(opened));
             }
         }
@@ -203,11 +240,52 @@ impl RecvWindow {
 
     /// The candidate counters in the order to try them, walking
     /// outward from the expected next counter of the highest
-    /// accepted. The iterator carries the highest by value, so the
-    /// window stays free to mutate while it iterates.
+    /// accepted, without the counters whose bits the window set. The
+    /// iterator carries the window's facts by value, so the window
+    /// stays free to mutate while it iterates — this is the first pass
+    /// of the open, and its order is the attempt order the packet pays.
     fn candidates(&self) -> Candidates {
         Candidates {
             highest: self.highest,
+            base: self.base,
+            used: self.used,
+            step: 0,
+        }
+    }
+
+    /// Whether the window already accepted `counter`. Counters below
+    /// the base hold no bit, so they read as unused.
+    fn is_used(&self, counter: u64) -> bool {
+        counter
+            .checked_sub(self.base)
+            .is_some_and(|index| (self.used >> index) & 1 == 1)
+    }
+
+    /// Record `counter` as accepted and slide the window over it. The
+    /// base follows the highest, so the bits below the new base drop
+    /// with their counters, and the bit of the accepted counter lands
+    /// at its distance from the base.
+    fn note_accepted(&mut self, counter: u64) {
+        let highest = self.highest.unwrap_or(0).max(counter);
+        let base = highest
+            .saturating_sub(RECV_WINDOW_BACKWARD - 1)
+            .max(self.base);
+        debug_assert!(self.base <= base, "the base never moves backward");
+        let slide = base - self.base;
+        self.used >>= slide;
+        self.base = base;
+        self.highest = Some(highest);
+        let index = counter
+            .checked_sub(base)
+            .expect("the accepted counter sits inside the window");
+        self.used |= 1 << index;
+    }
+
+    /// The accepted counters of the backward window, from the highest
+    /// downward — the order a re-delivered duplicate is nearest in.
+    fn accepted_descending(&self) -> AcceptedCounters<'_> {
+        AcceptedCounters {
+            window: self,
             step: 0,
         }
     }
@@ -216,16 +294,29 @@ impl RecvWindow {
 /// The candidate counters of one window, in the order to try them:
 /// the expected next counter first, then the counters outward from
 /// it — one forward, one backward, alternating — within the forward
-/// and backward windows, in one iteration with no allocation.
+/// and backward windows, without the counters the window accepted,
+/// in one iteration with no allocation.
 struct Candidates {
     highest: Option<u64>,
+    /// The lower edge of the window the walk covers.
+    base: u64,
+    /// The accepted counters of the window, one bit each, indexed by
+    /// `counter - base`.
+    used: u128,
     step: usize,
 }
 
-impl Iterator for Candidates {
-    type Item = u64;
+impl Candidates {
+    /// Whether the window accepted `counter` before this walk began.
+    fn is_used(&self, counter: u64) -> bool {
+        counter
+            .checked_sub(self.base)
+            .is_some_and(|index| (self.used >> index) & 1 == 1)
+    }
 
-    fn next(&mut self) -> Option<u64> {
+    /// The next counter of the plain outward walk, before the bitmap
+    /// filter drops the accepted ones.
+    fn next_in_window(&mut self) -> Option<u64> {
         let forward = usize::try_from(RECV_WINDOW_FORWARD).expect("the window fits a usize");
         let backward = usize::try_from(RECV_WINDOW_BACKWARD).expect("the window fits a usize");
         let step = self.step;
@@ -257,6 +348,50 @@ impl Iterator for Candidates {
                 }
             }
         }
+    }
+}
+
+impl Iterator for Candidates {
+    type Item = u64;
+
+    fn next(&mut self) -> Option<u64> {
+        let counter = self.next_in_window()?;
+        if self.is_used(counter) {
+            // The window already accepted this counter; the walk
+            // spends no attempt on it. A re-delivery of it decrypts
+            // in the second pass of the open instead.
+            self.next()
+        } else {
+            Some(counter)
+        }
+    }
+}
+
+/// The accepted counters of the backward window, from the highest
+/// downward: the counters whose bits are set, the nearest first.
+struct AcceptedCounters<'a> {
+    window: &'a RecvWindow,
+    step: usize,
+}
+
+impl Iterator for AcceptedCounters<'_> {
+    type Item = u64;
+
+    fn next(&mut self) -> Option<u64> {
+        let highest = self.window.highest?;
+        let backward = usize::try_from(RECV_WINDOW_BACKWARD).expect("the window fits a usize");
+        while self.step < backward {
+            // A counter below zero ends the backward window; the
+            // counters below the base read unused anyway, so their
+            // bits stop the walk there.
+            let counter =
+                highest.checked_sub(u64::try_from(self.step).expect("the window fits a u64"))?;
+            self.step += 1;
+            if self.window.is_used(counter) {
+                return Some(counter);
+            }
+        }
+        None
     }
 }
 
@@ -447,7 +582,11 @@ mod tests {
         // the expected one, then one forward and one backward,
         // alternating. The backward window, the smaller, ends first
         // and the forward walk continues alone.
-        let window = RecvWindow { highest: Some(100) };
+        let window = RecvWindow {
+            highest: Some(100),
+            base: 100 - RECV_WINDOW_BACKWARD + 1,
+            used: 0,
+        };
         let candidates: Vec<u64> = window.candidates().collect();
         assert_eq!(candidates[0], 101, "the expected counter first");
         assert_eq!(candidates[1], 102);
@@ -484,5 +623,87 @@ mod tests {
             usize::try_from(RECV_WINDOW_FORWARD + 1).expect("the window fits a usize"),
             "the forward window covers the counters from zero"
         );
+    }
+
+    /// Accept the counters of a packet sequence into a fresh window,
+    /// the way a stream of sealed packets would.
+    fn window_with(counters: &[u64]) -> RecvWindow {
+        let mut window = RecvWindow::default();
+        for counter in counters {
+            window.note_accepted(*counter);
+        }
+        window
+    }
+
+    #[test]
+    fn the_walk_skips_the_accepted_counters() {
+        // The counters 0 and 2 are accepted; the counter 1 packet
+        // lands below the highest. Its pass tries the counters the
+        // window has not accepted, in the walk's distance order — the
+        // accepted 2 costs it no attempt, where the plain walk would
+        // have spent one on it before reaching 1.
+        let window = window_with(&[0, 2]);
+        let unused: Vec<u64> = window.candidates().collect();
+        assert_eq!(&unused[..5], &[3, 4, 5, 1, 6]);
+        assert!(!unused.contains(&0), "the accepted counter is skipped");
+        assert!(!unused.contains(&2), "the accepted counter is skipped");
+        // The accepted counters walk from the highest downward, in
+        // the order a re-delivered duplicate is nearest in.
+        let accepted: Vec<u64> = window.accepted_descending().collect();
+        assert_eq!(accepted, vec![2, 0]);
+    }
+
+    #[test]
+    fn a_duplicate_arriving_after_other_packets_still_opens() {
+        // The counters 5 and 7 are accepted, so a re-delivery of 5
+        // rides out the whole unused pass first — every candidate it
+        // holds fails — and decrypts in the second pass over the
+        // accepted counters.
+        let key = key();
+        let mut window = window_with(&[5, 7]);
+        let mut duplicate = sealed(&key, 5);
+        assert!(open_sealed_bool(&mut window, &key, &mut duplicate));
+        assert_eq!(window.highest, Some(7));
+    }
+
+    #[test]
+    fn the_window_slides_with_the_highest() {
+        // A window that accepted 0 through 20 slides its base to 20
+        // minus the backward window, and the bits of the counters
+        // below the base drop with their counters.
+        let window = window_with(&(0..=20).collect::<Vec<u64>>());
+        assert_eq!(window.highest, Some(20));
+        assert_eq!(window.base, 20 - RECV_WINDOW_BACKWARD + 1);
+        assert!(window.is_used(20));
+        assert!(window.is_used(20 - RECV_WINDOW_BACKWARD + 1));
+        assert!(
+            !window.is_used(4),
+            "a counter below the window holds no bit"
+        );
+        let accepted: Vec<u64> = window.accepted_descending().collect();
+        assert_eq!(accepted, (5..=20).rev().collect::<Vec<u64>>());
+    }
+
+    #[test]
+    fn the_bitmap_survives_a_far_forward_arrival() {
+        // A first arrival at the forward window's edge slides the
+        // window onto itself and keeps its own bit; nothing else
+        // holds a bit yet, so the window admits the whole forward
+        // range above it.
+        let key = key();
+        let mut window = RecvWindow::default();
+        let far = RECV_WINDOW_FORWARD;
+        let mut edge = sealed(&key, far);
+        assert!(open_sealed_bool(&mut window, &key, &mut edge));
+        assert_eq!(window.highest, Some(far));
+        assert!(window.is_used(far));
+        assert!(
+            !window.is_used(far - 1),
+            "the counters before the edge hold no bit"
+        );
+        // The next in-order packet takes the first candidate again.
+        let mut next = sealed(&key, far + 1);
+        assert!(open_sealed_bool(&mut window, &key, &mut next));
+        assert_eq!(window.highest, Some(far + 1));
     }
 }
