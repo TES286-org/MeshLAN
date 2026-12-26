@@ -38,6 +38,15 @@ fn assert_frame_payload(frame: &[u8], payload: &[u8]) {
 }
 
 fn node_config(binds: Vec<IpAddr>, port: u16, address: Ipv4Addr, peer: PeerConfig) -> NodeConfig {
+    node_config_with_peers(binds, port, address, vec![peer])
+}
+
+fn node_config_with_peers(
+    binds: Vec<IpAddr>,
+    port: u16,
+    address: Ipv4Addr,
+    peers: Vec<PeerConfig>,
+) -> NodeConfig {
     NodeConfig {
         interface: InterfaceConfig {
             name: "mlan0".into(),
@@ -60,7 +69,7 @@ fn node_config(binds: Vec<IpAddr>, port: u16, address: Ipv4Addr, peer: PeerConfi
             retry_period: Duration::from_secs(5),
             retry_max: 4,
         },
-        peers: vec![peer],
+        peers,
     }
 }
 
@@ -89,7 +98,18 @@ fn start_node(
     secrets: NodeSecrets,
     peer: PeerConfig,
 ) -> Node {
-    let config = node_config(binds.to_vec(), port, address, peer);
+    start_node_with_peers(binds, port, address, mac, secrets, vec![peer])
+}
+
+fn start_node_with_peers(
+    binds: &[IpAddr],
+    port: u16,
+    address: Ipv4Addr,
+    mac: Mac,
+    secrets: NodeSecrets,
+    peers: Vec<PeerConfig>,
+) -> Node {
+    let config = node_config_with_peers(binds.to_vec(), port, address, peers);
     let (io, kernel) = mock_interface(mac);
     let sockets = SocketSet::bind(binds, port, 1500).expect("bind the underlay sockets");
     let handle = tokio::spawn(daemon::drive(config, secrets, io, sockets));
@@ -100,6 +120,15 @@ fn start_node(
         mac_tx: kernel.mac_tx,
         handle,
     }
+}
+
+async fn installed_ips(node: &mut Node) -> Vec<IpAddr> {
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut installed = Vec::new();
+    while let Ok(NeighborCommand::Install { ip, .. }) = node.neighbors.try_recv() {
+        installed.push(ip);
+    }
+    installed
 }
 
 fn stop(node: &Node) {
@@ -702,4 +731,154 @@ async fn a_daemon_survives_an_interface_mac_change() {
 
     stop(&a);
     stop(&b);
+}
+
+#[tokio::test]
+async fn asymmetric_peers_see_only_the_hub() {
+    let secrets_a = NodeSecrets::generate();
+    let secrets_b = NodeSecrets::generate();
+    let secrets_c = NodeSecrets::generate();
+    let port_a = 24800;
+    let port_b = 24801;
+    let port_c = 24802;
+    let addr_b = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port_b);
+    let addr_c = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port_c);
+    let v4_a = Ipv4Addr::new(192, 168, 92, 1);
+    let v4_b = Ipv4Addr::new(192, 168, 92, 2);
+    let v4_c = Ipv4Addr::new(192, 168, 92, 3);
+
+    let peer_of_b = PeerConfig {
+        id: secrets_b.identity(),
+        kem: secrets_b.kem_public().to_vec(),
+        endpoint: Some(addr_b),
+    };
+    let peer_of_c = PeerConfig {
+        id: secrets_c.identity(),
+        kem: secrets_c.kem_public().to_vec(),
+        endpoint: Some(addr_c),
+    };
+    let peer_of_a = PeerConfig {
+        id: secrets_a.identity(),
+        kem: secrets_a.kem_public().to_vec(),
+        endpoint: None,
+    };
+
+    let v4 = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    let mut hub = start_node_with_peers(
+        &v4,
+        port_a,
+        v4_a,
+        MAC_A,
+        secrets_a,
+        vec![peer_of_b, peer_of_c],
+    );
+    let mut spoke_b = start_node(&v4, port_b, v4_b, MAC_B, secrets_b, peer_of_a.clone());
+    let mut spoke_c = start_node(&v4, port_c, v4_c, MAC_C, secrets_c, peer_of_a);
+
+    // The hub reaches spoke B.
+    let payload = b"hub to b";
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut delivered = None;
+    while Instant::now() < deadline {
+        hub.kernel_tx
+            .send((
+                frame::build(MAC_B, MAC_A, ETHERTYPE_IPV4, payload),
+                VNET_ZERO,
+            ))
+            .await
+            .expect("feed the hub's interface");
+        if let Ok(Some((frame, _))) =
+            tokio::time::timeout(Duration::from_millis(50), spoke_b.kernel_rx.recv()).await
+        {
+            delivered = Some(frame);
+            break;
+        }
+    }
+    assert_frame_payload(&delivered.expect("spoke B receives from the hub"), payload);
+
+    // The hub reaches spoke C.
+    let payload = b"hub to c";
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut delivered = None;
+    while Instant::now() < deadline {
+        hub.kernel_tx
+            .send((
+                frame::build(MAC_C, MAC_A, ETHERTYPE_IPV4, payload),
+                VNET_ZERO,
+            ))
+            .await
+            .expect("feed the hub's interface");
+        if let Ok(Some((frame, _))) =
+            tokio::time::timeout(Duration::from_millis(50), spoke_c.kernel_rx.recv()).await
+        {
+            delivered = Some(frame);
+            break;
+        }
+    }
+    assert_frame_payload(&delivered.expect("spoke C receives from the hub"), payload);
+
+    // A spoke reaches the hub.
+    spoke_b
+        .kernel_tx
+        .send((
+            frame::build(MAC_A, MAC_B, ETHERTYPE_IPV4, b"b to hub"),
+            VNET_ZERO,
+        ))
+        .await
+        .expect("feed spoke B's interface");
+    let (frame, _) = tokio::time::timeout(Duration::from_secs(1), hub.kernel_rx.recv())
+        .await
+        .expect("the hub receives within the deadline")
+        .expect("a frame arrived");
+    assert_frame_payload(&frame, b"b to hub");
+
+    // Each spoke's neighbour table carries the hub and never the other
+    // spoke; the hub carries both spokes.
+    let hub_seen_by_b = installed_ips(&mut spoke_b).await;
+    assert_eq!(hub_seen_by_b, vec![IpAddr::V4(v4_a)]);
+    let hub_seen_by_c = installed_ips(&mut spoke_c).await;
+    assert_eq!(hub_seen_by_c, vec![IpAddr::V4(v4_a)]);
+    let seen_by_hub = installed_ips(&mut hub).await;
+    assert!(seen_by_hub.contains(&IpAddr::V4(v4_b)));
+    assert!(seen_by_hub.contains(&IpAddr::V4(v4_c)));
+    assert!(!seen_by_hub.contains(&IpAddr::V4(v4_a)));
+
+    // A unicast frame from spoke B toward spoke C's MAC does not
+    // cross the hub or reach spoke C.
+    spoke_b
+        .kernel_tx
+        .send((
+            frame::build(MAC_C, MAC_B, ETHERTYPE_IPV4, b"b to c"),
+            VNET_ZERO,
+        ))
+        .await
+        .expect("feed spoke B's interface");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(spoke_c.kernel_rx.try_recv().is_err());
+    assert!(hub.kernel_rx.try_recv().is_err());
+
+    // A broadcast from spoke B reaches the hub but is never re-flooded
+    // to spoke C.
+    spoke_b
+        .kernel_tx
+        .send((
+            frame::build([0xff; 6], MAC_B, ETHERTYPE_IPV4, b"b broadcast"),
+            VNET_ZERO,
+        ))
+        .await
+        .expect("feed spoke B's interface");
+    let (frame, _) = tokio::time::timeout(Duration::from_secs(1), hub.kernel_rx.recv())
+        .await
+        .expect("the hub receives the broadcast")
+        .expect("a frame arrived");
+    assert_frame_payload(&frame, b"b broadcast");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        spoke_c.kernel_rx.try_recv().is_err(),
+        "the hub never forwards a received group frame"
+    );
+
+    stop(&hub);
+    stop(&spoke_b);
+    stop(&spoke_c);
 }

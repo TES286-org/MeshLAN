@@ -66,6 +66,19 @@ A node learns a peer's two public keys from configuration. The
 configured set of peers is the whitelist: initiations from keys outside
 it are dropped.
 
+### Peer visibility
+
+Peer visibility follows the configured list on each node. A node
+handshakes with, exchanges frames with, and learns neighbour facts from
+only the peers its own configuration lists; it sends group frames only
+to those peers, and a peer that receives a frame writes it to its own
+interface and never relays it to another peer. Visibility can therefore
+be asymmetric. A hub that lists two spokes reaches both, and each spoke
+that lists only the hub reaches the hub and learns only the hub's MAC
+and addresses; neither spoke reaches, handshakes with, or learns the
+other spoke. A peer listed on one node and absent from the other node's
+configuration completes no handshake from either side.
+
 ### Initiation
 
 ```text

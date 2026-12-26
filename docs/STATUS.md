@@ -25,6 +25,12 @@ plans.
   packet: one packet per peer with a session, rate-limited discovery
   toward the rest, and split-horizon drops for frames the local
   kernel reflects back.
+- Asymmetric peer visibility: a node handshakes with, exchanges frames
+  with, and learns neighbour facts from only the peers its own
+  configuration lists, and never relays a frame between peers. A hub
+  reaches two spokes and each spoke reaches only the hub, without
+  learning the other spoke; the protocol tests and the kernel TAP test
+  cover that shape.
 - Offload metadata in the data packets: a frame whose virtio net
   header is nonzero travels in a marked form that carries the
   header, so checksum and GSO metadata reach the receiving kernel.
