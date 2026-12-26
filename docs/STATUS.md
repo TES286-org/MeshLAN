@@ -10,7 +10,11 @@ plans.
 - The full protocol in `docs/PROTOCOL.md`: handshake, data packets,
   roaming, neighbour replacement, and session lifecycle.
 - Frame compression: EtherType plus payload on the wire, full Ethernet
-  header reconstruction on arrival.
+  header reconstruction on arrival. IPv4, IPv6, and ARP payloads drop
+  Ethernet padding and any trailing FCS on the way out and return
+  zero-padded to the 60-byte minimum frame on arrival; GSO
+  super-frames and protocols whose length they do not state travel
+  whole.
 - Hybrid X25519 plus ML-KEM-768 key agreement, AES-256-GCM traffic,
   HKDF-SHA-256 key derivation, Ed25519 transcripts.
 - Implicit nonce counters with a forward and backward window.
@@ -21,24 +25,33 @@ plans.
   packet: one packet per peer with a session, rate-limited discovery
   toward the rest, and split-horizon drops for frames the local
   kernel reflects back.
+- Asymmetric peer visibility: a node handshakes with, exchanges frames
+  with, and learns neighbour facts from only the peers its own
+  configuration lists, and never relays a frame between peers. A hub
+  reaches two spokes and each spoke reaches only the hub, without
+  learning the other spoke; the protocol tests and the kernel TAP test
+  cover that shape.
 - Offload metadata in the data packets: a frame whose virtio net
   header is nonzero travels in a marked form that carries the
   header, so checksum and GSO metadata reach the receiving kernel.
 - Giant frames: a data packet larger than the underlay path budget
   travels through the UDP-GSO path when the underlay merges segments,
   and a GSO super-frame splits into budget-sized sub-frames when it
-  does not. A jumbo frame without GSO metadata on a path without the
-  merge is dropped, never fragmented.
+  does not. With the interface offloads on, a TSO super-frame takes
+  the giant path whenever the probe records the merge, even with the
+  derived MTU. A jumbo frame without GSO metadata on a path without
+  the merge is dropped, never fragmented.
 - Lazy session establishment with rate-limited discovery triggers.
 - The per-datagram peer dispatch from an endpoint map whose entries
   the roaming paths keep current, with the walk as the fallback.
 - Batched engine events: the datagrams of one receive burst and the
-  frames of one interface drain arrive as one event each, the
-  outgoing datagram group survives across events, and the underlay
-  send retries a group the output queue refuses before it drops it.
-  On Linux the send groups reuse their scatter-gather structures,
-  fill them directly from the family's datagrams, and resume a
-  partial `sendmmsg` at the first datagram the kernel did not take.
+  frames of one interface drain arrive as one event each, the frames
+  one engine turn writes leave as one batch, the outgoing datagram
+  group survives across events, and the underlay send retries a group
+  the output queue refuses before it drops it. On Linux the send
+  groups reuse their scatter-gather structures, fill them directly
+  from the family's datagrams, and resume a partial `sendmmsg` at the
+  first datagram the kernel did not take.
 - One daemon runtime worker carries the engine and every IO task of
   every network, so channel handoffs stay on one thread; the
   daemon-path benchmark mirrors that runtime shape.
@@ -47,9 +60,10 @@ plans.
   per batch, and the engine loop returns one event's buffers with
   one lock and one wake. A reader at the cap waits for a return, so
   a backlog costs backpressure instead of unbounded buffers.
-- The Linux TAP writer keeps one drain queue across passes, so a
-  burst of queued frames costs no allocation per drain and one
-  channel wait per writability.
+- The Linux TAP writer keeps one drain queue across passes and holds
+  writability across the frames of a batch, so a burst of queued
+  frames costs no allocation per drain and one readiness wait only
+  when the device refuses.
 - The traffic key holds the AES-256 key schedule built at handshake
   time; the seal encrypts in place with the tag in the reserved tail,
   and the open decrypts the datagram in place across the candidate
@@ -65,8 +79,9 @@ plans.
   kernel refuses the cap.
 - The macOS feth reader: one BPF read drains every frame the store
   holds — the 128 KiB buffer carries dozens of full-size frames —
-  and one `AF_NDRV` write injects each frame the engine queued in
-  one pass.
+  hands them over as one batch without cloning each parsed frame, and
+  one `AF_NDRV` write injects each frame the engine queued in one
+  pass.
 - A correct GSO split for the paths without the merge: every
   sub-frame stands alone with its own sequence number, flags,
   identification, IP length, and transport checksum, following the

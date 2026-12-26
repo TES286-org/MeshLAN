@@ -83,6 +83,13 @@ properties:
   makes roaming work. Authentication therefore rests on the
   signature, never on the address; the cookie proves return
   routability under load, nothing more.
+- Peer visibility follows each node's own peer list. A node
+  handshakes with, exchanges frames with, and learns neighbour facts
+  from only the peers its configuration lists, and never relays a
+  frame between peers. When a hub lists two spokes and each spoke
+  lists only the hub, the hub reaches both and both reach the hub,
+  while neither spoke reaches or learns the other. Listing a peer on
+  one side alone completes no handshake.
 
 ## Key material
 

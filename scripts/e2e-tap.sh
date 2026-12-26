@@ -2,7 +2,9 @@
 # Kernel-level end-to-end test on Linux: two daemons, two TAP devices,
 # one underlay on the loopback, and pings across the overlay. A second
 # pair runs two networks per daemon process, one over the IPv6
-# loopback and one over the IPv4 loopback.
+# loopback and one over the IPv4 loopback. A final trio checks
+# asymmetric visibility: a hub reaches two spokes, and each spoke sees
+# only the hub and never the other spoke.
 #
 # The script must run as root because the daemon needs CAP_NET_ADMIN
 # for the TAP device and the netlink neighbour entries. In CI, run it
@@ -82,7 +84,8 @@ fail() {
         echo "---- $log ----" >&2
         cat "$log" >&2
     done
-    for iface in "$IF_A" "$IF_B" "${IF_C:-}" "${IF_D:-}" "${IF_C2:-}" "${IF_D2:-}"; do
+    for iface in "$IF_A" "$IF_B" "${IF_C:-}" "${IF_D:-}" "${IF_C2:-}" "${IF_D2:-}" \
+        "${IF_E:-}" "${IF_F:-}" "${IF_H:-}" "${IF_P:-}" "${IF_Q:-}"; do
         [ -n "$iface" ] || continue
         ip link show "$iface" 2>&1 | sed 's/^/    /' >&2
         ip -4 addr show dev "$iface" 2>&1 | sed 's/^/    /' >&2
@@ -184,6 +187,18 @@ wait_addr_ready() {
 }
 wait_addr_ready "$IF_A" fe80::1
 wait_addr_ready "$IF_B" fe80::2
+
+wait_ipv4_ready() {
+    iface=$1
+    address=$2
+    for _ in $(seq 50); do
+        if ip -4 addr show dev "$iface" | grep -q " $address/"; then
+            return 0
+        fi
+        sleep 0.2
+    done
+    fail "$address on $iface never became usable"
+}
 
 # The overlay MTU is the underlay MTU minus the header budget: 1454.
 MTU=$(ip link show "$IF_A" | sed -n 's/.*mtu \([0-9]*\).*/\1/p' | head -1)
@@ -490,5 +505,153 @@ PYGIANT
 )
 echo "$TRANSFER" | grep -q "^$((2 * 1024 * 1024))$" \
     || fail "the giant TCP transfer lost bytes: $TRANSFER"
+
+# A final trio checks asymmetric peer visibility: the hub configured
+# with both spokes reaches both, each spoke configured only with the
+# hub reaches the hub, and neither spoke reaches or even learns the
+# other spoke.
+IF_H=mlantesth
+IF_P=mlantestp
+IF_Q=mlantestq
+PORT_H=4800
+PORT_P=4801
+PORT_Q=4802
+
+"$MLAN" genkey --output "$TMP/keys-h.toml" >"$TMP/peer-h.txt"
+"$MLAN" genkey --output "$TMP/keys-p.toml" >"$TMP/peer-p.txt"
+"$MLAN" genkey --output "$TMP/keys-q.toml" >"$TMP/peer-q.txt"
+ID_H=$(sed -n 's/^id = "\(.*\)"$/\1/p' "$TMP/peer-h.txt")
+KEM_H=$(sed -n 's/^kem = "\(.*\)"$/\1/p' "$TMP/peer-h.txt")
+ID_P=$(sed -n 's/^id = "\(.*\)"$/\1/p' "$TMP/peer-p.txt")
+KEM_P=$(sed -n 's/^kem = "\(.*\)"$/\1/p' "$TMP/peer-p.txt")
+ID_Q=$(sed -n 's/^id = "\(.*\)"$/\1/p' "$TMP/peer-q.txt")
+KEM_Q=$(sed -n 's/^kem = "\(.*\)"$/\1/p' "$TMP/peer-q.txt")
+
+cat >"$TMP/h.toml" <<EOF
+[interface]
+name = "$IF_H"
+addresses = ["192.0.2.21/24"]
+
+[underlay]
+bind = "127.0.0.1"
+port = $PORT_H
+mtu = 1500
+
+[keys]
+file = "keys-h.toml"
+
+[[peers]]
+id = "$ID_P"
+kem = "$KEM_P"
+endpoint = "127.0.0.1:$PORT_P"
+
+[[peers]]
+id = "$ID_Q"
+kem = "$KEM_Q"
+endpoint = "127.0.0.1:$PORT_Q"
+EOF
+
+cat >"$TMP/p.toml" <<EOF
+[interface]
+name = "$IF_P"
+addresses = ["192.0.2.22/24"]
+
+[underlay]
+bind = "127.0.0.1"
+port = $PORT_P
+mtu = 1500
+
+[keys]
+file = "keys-p.toml"
+
+[[peers]]
+id = "$ID_H"
+kem = "$KEM_H"
+endpoint = "127.0.0.1:$PORT_H"
+EOF
+
+cat >"$TMP/q.toml" <<EOF
+[interface]
+name = "$IF_Q"
+addresses = ["192.0.2.23/24"]
+
+[underlay]
+bind = "127.0.0.1"
+port = $PORT_Q
+mtu = 1500
+
+[keys]
+file = "keys-q.toml"
+
+[[peers]]
+id = "$ID_H"
+kem = "$KEM_H"
+endpoint = "127.0.0.1:$PORT_H"
+EOF
+
+"$MLAN" run --verbose --config "$TMP/h.toml" >"$TMP/h.log" 2>&1 &
+DAEMON_PIDS+=($!)
+"$MLAN" run --verbose --config "$TMP/p.toml" >"$TMP/p.log" 2>&1 &
+DAEMON_PIDS+=($!)
+"$MLAN" run --verbose --config "$TMP/q.toml" >"$TMP/q.log" 2>&1 &
+DAEMON_PIDS+=($!)
+
+for iface in "$IF_H" "$IF_P" "$IF_Q"; do
+    for _ in $(seq 50); do
+        if ip link show "$iface" >/dev/null 2>&1; then
+            break
+        fi
+        sleep 0.1
+    done
+    ip link show "$iface" >/dev/null 2>&1 || fail "$iface did not appear"
+done
+wait_ipv4_ready "$IF_H" 192.0.2.21
+wait_ipv4_ready "$IF_P" 192.0.2.22
+wait_ipv4_ready "$IF_Q" 192.0.2.23
+
+# The host's link policy can rewrite a fresh TAP device's MAC just
+# after creation; wait past the daemon's half-second watch period for
+# the redeclaration handshake to settle before the pings start.
+sleep 1
+
+PING=$(ping -4 -c 5 -W 2 -I "$IF_H" 192.0.2.22 || true)
+echo "$PING" | grep -q ' 0% packet loss' \
+    || fail "the hub could not reach spoke P: $PING"
+PING=$(ping -4 -c 5 -W 2 -I "$IF_H" 192.0.2.23 || true)
+echo "$PING" | grep -q ' 0% packet loss' \
+    || fail "the hub could not reach spoke Q: $PING"
+PING=$(ping -4 -c 5 -W 2 -I "$IF_P" 192.0.2.21 || true)
+echo "$PING" | grep -q ' 0% packet loss' \
+    || fail "spoke P could not reach the hub: $PING"
+PING=$(ping -4 -c 5 -W 2 -I "$IF_Q" 192.0.2.21 || true)
+echo "$PING" | grep -q ' 0% packet loss' \
+    || fail "spoke Q could not reach the hub: $PING"
+
+PING=$(timeout 4 ping -4 -c 1 -W 1 -I "$IF_P" 192.0.2.23 || true)
+if echo "$PING" | grep -q ' 0% packet loss'; then
+    fail "spoke P reached spoke Q: $PING"
+fi
+PING=$(timeout 4 ping -4 -c 1 -W 1 -I "$IF_Q" 192.0.2.22 || true)
+if echo "$PING" | grep -q ' 0% packet loss'; then
+    fail "spoke Q reached spoke P: $PING"
+fi
+
+NEIGH_H=$(ip neigh show dev "$IF_H")
+echo "$NEIGH_H" | grep -q '192.0.2.22.*PERMANENT' \
+    || fail "the hub lacks spoke P's neighbour entry: $NEIGH_H"
+echo "$NEIGH_H" | grep -q '192.0.2.23.*PERMANENT' \
+    || fail "the hub lacks spoke Q's neighbour entry: $NEIGH_H"
+NEIGH_P=$(ip neigh show dev "$IF_P")
+echo "$NEIGH_P" | grep -q '192.0.2.21.*PERMANENT' \
+    || fail "spoke P lacks the hub's neighbour entry: $NEIGH_P"
+if echo "$NEIGH_P" | grep -q '192.0.2.23.*PERMANENT'; then
+    fail "spoke P learned spoke Q's neighbour entry: $NEIGH_P"
+fi
+NEIGH_Q=$(ip neigh show dev "$IF_Q")
+echo "$NEIGH_Q" | grep -q '192.0.2.21.*PERMANENT' \
+    || fail "spoke Q lacks the hub's neighbour entry: $NEIGH_Q"
+if echo "$NEIGH_Q" | grep -q '192.0.2.22.*PERMANENT'; then
+    fail "spoke Q learned spoke P's neighbour entry: $NEIGH_Q"
+fi
 
 echo "scripts/e2e-tap.sh: PASS"

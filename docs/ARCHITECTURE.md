@@ -49,9 +49,12 @@ means it does not. A send of a datagram larger than the wire budget
 segments it with `UDP_SEGMENT` regardless, so the wire datagrams stay
 within the path MTU; the merge decides whether the receiver sees one
 datagram or several. `mlan::daemon` records the probe result in the
-engine configuration before any traffic flows, and the startup order
-follows it: sockets bind before the interface opens, because the MTU
-and the giant flag the interface and the engine take depend on it.
+engine configuration before any traffic flows: a jumbo overlay MTU
+needs the merge, and with the interface offloads on a TSO super-frame
+takes the giant path whenever the probe records the merge. The startup
+order follows it: sockets bind before the interface opens, because
+the MTU and the giant flag the interface and the engine take depend
+on it.
 
 ## The engine
 
@@ -130,30 +133,33 @@ runtime shape.
   monopolising the task between channel sends, and writes each frame
   into a pooled read slot: `readv` takes the virtio header into its
   own stack buffer and the frame into the slot, so a frame crosses
-  without a scratch copy or per-frame allocation. The forwarder that
-  hands the frames to the engine batches what the reader queued into
-  one event, so a burst costs one channel hop and one clock reading
-  instead of one per frame. The writer keeps one drain queue across
-  passes and drains the frames the engine queued in one pass per
-  writability, up to the write budget.
+  without a scratch copy or per-frame allocation. The reader hands
+  the whole drain to the engine loop as one batch; the macOS reader
+  does the same for one BPF drain and moves each parsed frame out of
+  the read without a clone. The writer keeps one drain queue across
+  passes, holds writability across the frames of a batch, and drains
+  the batches the engine queued in one pass per writability, up to the
+  write budget.
 - **Timer task** — calls `on_tick` at a fixed interval, which is
   granular enough for the seconds-scale timers the protocol uses.
 - **Engine task** — runs the engine under a channel multiplexer,
   drains actions, and executes them against the socket set, the TAP
-  device, and the netlink connection. The datagrams of one event
-  leave in one group per family: one `sendmmsg` call carries up to 32
-  of them on Linux, so a flood or a burst costs a constant number of
-  syscalls. The group fills the reusable scatter-gather structures in
-  the socket set directly from the family's datagrams, and a partial
-  `sendmmsg` resumes at the first datagram the kernel did not take.
+  device, and the netlink connection. The interface frame bursts and
+  MAC changes reach the loop directly, and the frames one turn writes
+  leave as one batch. The datagrams of one event leave in one group
+  per family: one `sendmmsg` call carries up to 32 of them on Linux,
+  so a flood or a burst costs a constant number of syscalls. The group
+  fills the reusable scatter-gather structures in the socket set
+  directly from the family's datagrams, and a partial `sendmmsg`
+  resumes at the first datagram the kernel did not take.
 
 The UDP and TAP tasks share no protocol state with the engine task;
 the bounded channels and the buffer pools carry the frames between
 them. A datagram costs one channel hop and one engine call on the hot
 path; a receive task fills a batch under one pool lock and the engine
 loop returns an event's buffers under one lock, never one lock per
-datagram. A received burst costs one channel wait for the TAP writer
-instead of one per frame.
+datagram. An interface burst and a turn of writes each cost one
+channel hop instead of one per frame.
 
 ## The platform devices
 
@@ -276,7 +282,8 @@ the kernel may then use. Every read carries the 10-byte header in
 front of the frame — the reader strips it into the offload metadata
 the engine carries in the data packets — and every write takes it
 back through one `writev` call. A GSO frame the kernel hands over
-travels as the marked form or the sub-frames of a split, both in
+travels whole through the giant path when the underlay probe records
+the merge, or as the sub-frames of a split otherwise, both in
 `docs/PROTOCOL.md`; the receiving side writes each frame with the
 metadata it arrived with, and the kernel's receive offload merges
 the segments back.

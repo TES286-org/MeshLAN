@@ -66,13 +66,26 @@ A node learns a peer's two public keys from configuration. The
 configured set of peers is the whitelist: initiations from keys outside
 it are dropped.
 
+### Peer visibility
+
+Peer visibility follows the configured list on each node. A node
+handshakes with, exchanges frames with, and learns neighbour facts from
+only the peers its own configuration lists; it sends group frames only
+to those peers, and a peer that receives a frame writes it to its own
+interface and never relays it to another peer. Visibility can therefore
+be asymmetric. A hub that lists two spokes reaches both, and each spoke
+that lists only the hub reaches the hub and learns only the hub's MAC
+and addresses; neither spoke reaches, handshakes with, or learns the
+other spoke. A peer listed on one node and absent from the other node's
+configuration completes no handshake from either side.
+
 ### Initiation
 
 ```text
  0                   1                   2                   3
  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
 +---------------+-----------------------------------------------+
-| type = 0x01   |              version = 3                     |
+| type = 0x01   |              version = 4                     |
 +---------------+-----------------------------------------------+
 |                                                               |
 |                 token (32 bytes, random)                      |
@@ -133,7 +146,7 @@ triggers resends the same signed bytes with the cookie tag filled.
  0                   1                   2                   3
  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
 +---------------+-----------------------------------------------+
-| type = 0x02   |              version = 3                      |
+| type = 0x02   |              version = 4                      |
 +---------------+-----------------------------------------------+
 |                 token (32 bytes, echoed from the initiation) |
 |                                                               |
@@ -233,7 +246,7 @@ and drops the initiation:
  0                   1                   2                   3
  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
 +---------------+-----------------------------------------------+
-| type = 0x03   |              version = 3                      |
+| type = 0x03   |              version = 4                      |
 +---------------+-----------------------------------------------+
 |                 token (32 bytes, echoed from the initiation) |
 |                                                               |
@@ -278,7 +291,7 @@ A data packet is the AES-256-GCM (NIST SP 800-38D) encryption of a
 compressed Ethernet frame:
 
 ```text
-plaintext  = ether_type (2 bytes) || frame payload
+plaintext  = ether_type (2 bytes) || trimmed frame payload
 nonce      = 96-bit big-endian of a 64-bit counter,
              zero-padded on the left to 12 bytes
 ciphertext = AES-256-GCM(k_send or k_recv, nonce, plaintext)
@@ -303,6 +316,20 @@ Reconstruction fails only when a frame arrives over a session whose
 peer declared no MAC; such a frame is dropped. The compression saves
 12 bytes per frame against a plain Ethernet-in-Ethernet tunnel, which
 pays for the 16 bytes of AES-GCM tag in most comparisons.
+
+The payload also omits Ethernet padding and the FCS. On transmit the
+sender trims a frame to the length its carried protocol states: the
+IPv4 total length (RFC 791), the IPv6 payload length plus its 40-byte
+header (RFC 8200), or the fixed 28-byte Ethernet/IPv4 ARP payload
+(RFC 826). A frame that is too short, carries another EtherType, or
+states a length that does not fit travels whole, as does a GSO
+super-frame, whose IP length describes one segment. On arrival the
+receiver writes the Ethernet header and the payload, then zero-pads
+the frame to the 60-byte minimum from destination MAC through payload
+(IEEE 802.3). It appends no FCS: the outer AES-GCM tag authenticates
+the transmitted bytes, and neither the local Ethernet stack nor the
+interface driver needs a trailing checksum. The padding and FCS rule
+applies to every compressed form below.
 
 The unicast form without offload metadata is `EtherType || payload`.
 Every other form begins with a marker byte that carries one bit per
@@ -429,8 +456,12 @@ back before the receiver's socket sees one datagram, so one decrypt
 covers the whole frame. The daemon probes the underlay for the merge
 at start-up and records the result in the configuration the engine
 sees; a network whose nodes disagree about the giant capability
-drops its oversized frames on the nodes without it. The overlay MTU a
-giant network may set is bounded by the largest IP datagram minus the
+drops its oversized frames on the nodes without it. With the
+interface offloads on, a TSO super-frame takes the giant path as one
+data packet whenever the probe records the merge, even when the
+overlay MTU stays at the derived value; the device's GSO cap keeps
+the super-frame within the giant bound. The overlay MTU a giant
+network may set is bounded by the largest IP datagram minus the
 offload header budget and a headroom of 128 bytes: 65350 for an IPv4
 underlay, 65330 for IPv6. The headroom keeps the largest giant
 datagram below the 16-bit IP length boundary, where aggregation

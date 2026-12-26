@@ -17,6 +17,14 @@ use tokio::sync::mpsc;
 
 use mlan_core::{IpNet, Mac};
 
+/// One interface frame and the offload metadata the device read or
+/// write carries alongside it.
+pub type InterfaceFrame = (Vec<u8>, mlan_core::frame::VnetHeader);
+
+/// The frames one read drain or one engine turn carries across a
+/// channel.
+pub type FrameBatch = Vec<InterfaceFrame>;
+
 /// The overlay interface as the daemon sees it.
 #[derive(Debug)]
 pub struct InterfaceIo {
@@ -24,17 +32,17 @@ pub struct InterfaceIo {
     pub name: String,
     /// The device's MAC address.
     pub mac: Mac,
-    /// Frames the local kernel sends onto the overlay, with the
-    /// offload metadata the device handed over alongside each.
-    pub frames: mpsc::Receiver<(Vec<u8>, mlan_core::frame::VnetHeader)>,
+    /// Bursts of frames the local kernel sends onto the overlay, with
+    /// the offload metadata the device handed over alongside each.
+    pub frames: mpsc::Receiver<FrameBatch>,
     /// The read-buffer pool the platform hands frames over in, when it
     /// pools them. The daemon returns each consumed event's buffers to
     /// the pool; a platform that allocates per frame leaves this as
     /// `None`.
     pub(crate) frame_pool: Option<crate::pool::BufferPool>,
-    /// Frames to write back onto the device, with the offload metadata
-    /// each carries.
-    pub writer: mpsc::Sender<(Vec<u8>, mlan_core::frame::VnetHeader)>,
+    /// Batches of frames to write back onto the device, with the
+    /// offload metadata each carries.
+    pub writer: mpsc::Sender<FrameBatch>,
     /// Permanent neighbour entries to install on the device.
     pub neighbors: mpsc::Sender<NeighborCommand>,
     /// New MAC addresses the platform layer reports for the device.
@@ -84,12 +92,12 @@ pub mod packet_device;
 /// kernel with.
 #[derive(Debug)]
 pub struct MockKernel {
-    /// Feed frames as if the local kernel emitted them, with their
-    /// offload metadata.
-    pub frames_tx: mpsc::Sender<(Vec<u8>, mlan_core::frame::VnetHeader)>,
-    /// Collect the frames the daemon writes onto the device, with
-    /// their offload metadata.
-    pub written: mpsc::Receiver<(Vec<u8>, mlan_core::frame::VnetHeader)>,
+    /// Feed batches of frames as if the local kernel emitted them,
+    /// with their offload metadata.
+    pub frames_tx: mpsc::Sender<FrameBatch>,
+    /// Collect the batches of frames the daemon writes onto the
+    /// device, with their offload metadata.
+    pub written: mpsc::Receiver<FrameBatch>,
     /// Collect the neighbour entries the daemon installs.
     pub neighbors_rx: mpsc::Receiver<NeighborCommand>,
     /// Feed MAC changes as if the device's address changed.
@@ -190,21 +198,21 @@ pub async fn open_interface(
     )
 }
 
-/// Send one frame, with its offload metadata, to the interface writer.
+/// Send a batch of frames, with their offload metadata, to the
+/// interface writer.
 ///
-/// A writer with room takes the frame without a wait; one that fell
-/// behind gets a bounded wait, and a timeout drops the frame rather
+/// A writer with room takes the batch without a wait; one that fell
+/// behind gets a bounded wait, and a timeout drops the batch rather
 /// than block the engine loop.
-pub async fn write_frame(
-    writer: &mpsc::Sender<(Vec<u8>, mlan_core::frame::VnetHeader)>,
-    frame: Vec<u8>,
-    vnet: mlan_core::frame::VnetHeader,
-) {
+pub async fn write_frames(writer: &mpsc::Sender<FrameBatch>, frames: FrameBatch) {
     use tokio::sync::mpsc::error::TrySendError;
     use tokio::time::timeout;
-    let sent = match writer.try_send((frame, vnet)) {
+    if frames.is_empty() {
+        return;
+    }
+    let sent = match writer.try_send(frames) {
         Err(TrySendError::Full(item)) => item,
-        // A writer with room takes the frame, and a writer that is
+        // A writer with room takes the batch, and a writer that is
         // gone means the network is shutting down: nothing to wait
         // for either way.
         Ok(()) | Err(TrySendError::Closed(_)) => return,

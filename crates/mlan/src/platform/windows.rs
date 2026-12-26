@@ -17,6 +17,7 @@
 //! path. See `docs/CONFIGURATION.md`.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::Path;
 use std::ptr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,7 +33,7 @@ use mlan_core::{IpNet, Mac};
 use super::capacity;
 use super::packet_device::{self, NeighborIndex, Route, RouteTable, Routes};
 use super::tap_win;
-use super::{InterfaceIo, NeighborCommand};
+use super::{FrameBatch, InterfaceIo, NeighborCommand};
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 
 /// How often the route watcher re-reads the IP Helper table.
@@ -129,26 +130,28 @@ fn open_wintun(
 /// path.
 fn load_library() -> anyhow::Result<wintun::Wintun> {
     if let Ok(path) = std::env::var("MLAN_WINTUN_DLL") {
-        // SAFETY: the path names the Wintun library the operator
-        // placed.
-        return unsafe { wintun::load_from_path(&path) }
-            .map_err(|error| anyhow!("loading {path} failed: {error:?}"));
+        return load_library_from(Path::new(&path));
     }
     let beside_exe = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|dir| dir.join("wintun.dll")));
     if let Some(path) = beside_exe {
         if path.exists() {
-            // SAFETY: the path names the Wintun library the operator
-            // placed beside the daemon.
-            return unsafe { wintun::load_from_path(path.to_string_lossy().as_ref()) }
-                .map_err(|error| anyhow!("loading {} failed: {error:?}", path.display()));
+            return load_library_from(&path);
         }
     }
     // SAFETY: the library is resolved from the process search path,
     // which the operator prepared.
     unsafe { wintun::load() }
         .map_err(|error| anyhow!("no wintun.dll was found; see docs/STATUS.md: {error:?}"))
+}
+
+/// Load the Wintun library from one explicit path, naming the path in
+/// the error when the load fails.
+fn load_library_from(path: &Path) -> anyhow::Result<wintun::Wintun> {
+    // SAFETY: the path names the Wintun library the operator placed.
+    unsafe { wintun::load_from_path(path.to_string_lossy().as_ref()) }
+        .map_err(|error| anyhow!("loading {} failed: {error:?}", path.display()))
 }
 
 /// Wire the Wintun session into the daemon's channel plumbing.
@@ -159,8 +162,8 @@ fn spawn_wintun_tasks(
     index: Arc<NeighborIndex>,
     ifindex: u32,
 ) -> anyhow::Result<InterfaceIo> {
-    let (frames_tx, frames) = mpsc::channel::<(Vec<u8>, VnetHeader)>(capacity::FRAMES);
-    let (writer, mut writer_rx) = mpsc::channel::<(Vec<u8>, VnetHeader)>(capacity::WRITER);
+    let (frames_tx, frames) = mpsc::channel::<FrameBatch>(capacity::FRAMES);
+    let (writer, mut writer_rx) = mpsc::channel::<FrameBatch>(capacity::WRITER);
     let (neighbors, mut neighbors_rx) = mpsc::channel::<NeighborCommand>(capacity::NEIGHBORS);
     // A layer-3 interface has no hardware address to watch: the MAC is
     // synthetic, so no sender ever reports a change.
@@ -195,7 +198,10 @@ fn spawn_wintun_tasks(
                     ) else {
                         continue;
                     };
-                    if frames_tx.blocking_send((frame, VnetHeader::ZERO)).is_err() {
+                    if frames_tx
+                        .blocking_send(vec![(frame, VnetHeader::ZERO)])
+                        .is_err()
+                    {
                         return;
                     }
                 }
@@ -210,19 +216,21 @@ fn spawn_wintun_tasks(
 
     tokio::spawn(async move {
         let _reader = reader;
-        while let Some((frame, _vnet)) = writer_rx.recv().await {
-            let Some(packet) = packet_device::strip_frame(&frame) else {
-                debug!("drop: a frame the layer-3 device cannot carry");
-                continue;
-            };
-            let Ok(mut outbound) =
-                session.allocate_send_packet(u16::try_from(packet.len()).unwrap_or(u16::MAX))
-            else {
-                debug!("drop: the Wintun ring refused a packet");
-                continue;
-            };
-            outbound.bytes_mut().copy_from_slice(packet);
-            session.send_packet(outbound);
+        while let Some(batch) = writer_rx.recv().await {
+            for (frame, _vnet) in batch {
+                let Some(packet) = packet_device::strip_frame(&frame) else {
+                    debug!("drop: a frame the layer-3 device cannot carry");
+                    continue;
+                };
+                let Ok(mut outbound) =
+                    session.allocate_send_packet(u16::try_from(packet.len()).unwrap_or(u16::MAX))
+                else {
+                    debug!("drop: the Wintun ring refused a packet");
+                    continue;
+                };
+                outbound.bytes_mut().copy_from_slice(packet);
+                session.send_packet(outbound);
+            }
         }
         // The writer channel closed, so the network is shutting down:
         // stop the session, which ends the blocking receive of the
@@ -341,12 +349,13 @@ fn inet_address(
 mod tests {
     use super::*;
 
-    /// The Wintun library is absent from a stock machine; the layer
-    /// reports where it looked instead of an opaque load failure.
+    /// A missing Wintun library names the path it tried instead of an
+    /// opaque load failure, independent of what the host search path
+    /// happens to hold.
     #[test]
     fn the_missing_wintun_library_names_the_search() {
-        let Err(error) = load_library() else {
-            panic!("no wintun.dll sits beside the test binary")
+        let Err(error) = load_library_from(Path::new(r"C:\no-such-dir\wintun.dll")) else {
+            panic!("a missing library cannot load");
         };
         let text = format!("{error:#}");
         assert!(

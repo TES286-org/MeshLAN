@@ -3,13 +3,20 @@
 //! The engine reads full Ethernet frames from the TAP device and writes
 //! full frames back. What crosses the underlay is the compressed form:
 //! the `EtherType` followed by the payload, without either MAC address,
-//! and a marker-prefixed form for the frames that carry more. See
-//! `docs/PROTOCOL.md` for the layouts.
+//! without Ethernet padding or FCS, and a marker-prefixed form for the
+//! frames that carry more. See `docs/PROTOCOL.md` for the layouts.
 
 use crate::{Mac, BROADCAST_MAC};
 
 /// Bytes in an Ethernet II header.
 pub const ETH_HEADER_LEN: usize = 14;
+
+/// The smallest Ethernet frame from destination MAC through payload,
+/// without its 4-byte FCS: the header plus 46 payload bytes.
+pub const MIN_FRAME_LEN: usize = 60;
+
+/// Bytes in the fixed Ethernet/IPv4 ARP payload (RFC 826).
+const ARP_PAYLOAD_LEN: usize = 28;
 
 /// The smallest `EtherType` that is not an 802.3 length field.
 pub const MIN_ETHERTYPE: u16 = 0x0600;
@@ -614,9 +621,82 @@ fn split_uncompressed(data: &[u8]) -> Option<(u16, &[u8])> {
     Some((ethertype, &data[2..]))
 }
 
-/// Reconstruct the full frame the receiver writes to its TAP device.
+/// The payload bytes a frame carries, without Ethernet padding or a
+/// trailing FCS.
+///
+/// IPv4, IPv6, and ARP state their length in their own headers, so any
+/// bytes past that length are padding and the FCS an interface may have
+/// handed over. A frame that is too short, disagrees with its version,
+/// carries a length outside the payload, or uses another `EtherType`
+/// travels whole. A GSO super-frame must not pass through here: its IP
+/// length describes one segment, not the whole super-frame.
+pub fn trim_payload(ethertype: u16, payload: &[u8]) -> &[u8] {
+    let len = match ethertype {
+        ETHERTYPE_IPV4 => ipv4_payload_len(payload),
+        ETHERTYPE_IPV6 => ipv6_payload_len(payload),
+        ETHERTYPE_ARP => arp_payload_len(payload),
+        _ => None,
+    };
+    match len {
+        Some(len) => &payload[..len],
+        None => payload,
+    }
+}
+
+/// The payload length an IPv4 header states, when the header is valid
+/// and the stated total length fits the payload.
+fn ipv4_payload_len(payload: &[u8]) -> Option<usize> {
+    if payload.len() < 20 {
+        return None;
+    }
+    let first = payload[0];
+    let header_len = usize::from(first & 0x0f) * 4;
+    if first >> 4 != 4 || header_len < 20 {
+        return None;
+    }
+    let total_len = usize::from(u16::from_be_bytes([payload[2], payload[3]]));
+    (total_len >= header_len && total_len <= payload.len()).then_some(total_len)
+}
+
+/// The payload length an IPv6 header states, when the header is valid
+/// and the stated length fits the payload. A zero payload length on a
+/// frame with trailing bytes is a jumbogram or an offload super-frame,
+/// whose end the fixed header does not state.
+fn ipv6_payload_len(payload: &[u8]) -> Option<usize> {
+    if payload.len() < 40 || payload[0] >> 4 != 6 {
+        return None;
+    }
+    let payload_len = usize::from(u16::from_be_bytes([payload[4], payload[5]]));
+    if payload_len == 0 && payload.len() > 40 {
+        return None;
+    }
+    let total_len = 40 + payload_len;
+    (total_len <= payload.len()).then_some(total_len)
+}
+
+/// The fixed 28-byte payload length of an Ethernet/IPv4 ARP packet.
+fn arp_payload_len(payload: &[u8]) -> Option<usize> {
+    if payload.len() < ARP_PAYLOAD_LEN {
+        return None;
+    }
+    let ethernet_ipv4 = payload[0..2] == [0, 1]
+        && payload[2..4] == [0x08, 0x00]
+        && payload[4] == 6
+        && payload[5] == 4;
+    ethernet_ipv4.then_some(ARP_PAYLOAD_LEN)
+}
+
+/// Reconstruct the full frame the receiver writes to its TAP device:
+/// the Ethernet header, the payload, and zero padding up to the
+/// 60-byte minimum frame size. No FCS is appended: the outer AEAD
+/// authenticated the compressed frame, and the interface driver and
+/// the local Ethernet stack need no trailing checksum.
 pub fn reconstruct(ethertype: u16, payload: &[u8], dst: Mac, src: Mac) -> Vec<u8> {
-    build(dst, src, ethertype, payload)
+    let mut frame = build(dst, src, ethertype, payload);
+    if frame.len() < MIN_FRAME_LEN {
+        frame.resize(MIN_FRAME_LEN, 0);
+    }
+    frame
 }
 
 /// Whether the MAC addresses a group: broadcast or multicast. Such
@@ -694,6 +774,92 @@ mod tests {
         // The high byte of a real EtherType is at least 0x06; the
         // marker stays below that bound.
         assert!(MARK_GROUP < u8::try_from(MIN_ETHERTYPE >> 8).expect("fits a byte"));
+    }
+
+    #[test]
+    fn ipv4_padding_and_fcs_are_trimmed_to_the_stated_length() {
+        // A 20-byte IPv4 header with total length 28: eight data bytes.
+        let mut payload = vec![
+            0x45, 0, 0, 28, 0, 0, 0, 0, 64, 17, 0, 0, 192, 0, 2, 1, 192, 0, 2, 2,
+        ];
+        payload.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        let declared = payload.len();
+        payload.extend_from_slice(&[0xaa; 22]);
+        payload.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        let trimmed = trim_payload(ETHERTYPE_IPV4, &payload);
+        assert_eq!(trimmed.len(), declared);
+        assert_eq!(trimmed, &payload[..declared]);
+    }
+
+    #[test]
+    fn ipv6_padding_and_fcs_are_trimmed_to_the_stated_length() {
+        let mut payload = vec![0x60, 0, 0, 0, 0, 8, 17, 64];
+        payload.extend_from_slice(&[0u8; 32]);
+        payload.extend_from_slice(&[9u8; 8]);
+        let declared = payload.len();
+        assert_eq!(declared, 48);
+        payload.extend_from_slice(&[0xbb; 14]);
+        payload.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        let trimmed = trim_payload(ETHERTYPE_IPV6, &payload);
+        assert_eq!(trimmed.len(), declared);
+        assert_eq!(trimmed, &payload[..declared]);
+    }
+
+    #[test]
+    fn arp_padding_is_trimmed_to_the_fixed_payload() {
+        let mut payload = vec![
+            0, 1, 0x08, 0x00, 6, 4, 0, 1, 0x02, 0x11, 0x22, 0x33, 0x44, 0x55, 192, 0, 2, 1, 0, 0,
+            0, 0, 0, 0, 192, 0, 2, 2,
+        ];
+        assert_eq!(payload.len(), ARP_PAYLOAD_LEN);
+        let declared = payload.clone();
+        payload.extend_from_slice(&[0xcc; 18]);
+        assert_eq!(trim_payload(ETHERTYPE_ARP, &payload), declared.as_slice());
+        // An ARP-like payload with another hardware layout travels whole.
+        let foreign = [0u8, 2, 0x08, 0x00, 6, 4, 0, 1];
+        assert_eq!(trim_payload(ETHERTYPE_ARP, &foreign), foreign);
+    }
+
+    #[test]
+    fn malformed_or_unknown_payloads_travel_whole() {
+        let unknown = [0xaa, 0xbb, 0xcc, 0xdd];
+        assert_eq!(trim_payload(0x88b5, &unknown), unknown);
+        // Truncated IPv4, a wrong version, and a length beyond the
+        // payload all leave the bytes untouched.
+        let short = [0x45, 0, 0, 20];
+        assert_eq!(trim_payload(ETHERTYPE_IPV4, &short), short);
+        let mut wrong_version = [0u8; 20];
+        wrong_version[0] = 0x65;
+        wrong_version[3] = 20;
+        assert_eq!(trim_payload(ETHERTYPE_IPV4, &wrong_version), wrong_version);
+        let mut beyond = [0u8; 24];
+        beyond[0] = 0x45;
+        beyond[3] = 60;
+        assert_eq!(trim_payload(ETHERTYPE_IPV4, &beyond), beyond);
+        // A zero IPv6 payload length with trailing bytes states no end.
+        let mut ipv6 = [0u8; 48];
+        ipv6[0] = 0x60;
+        assert_eq!(trim_payload(ETHERTYPE_IPV6, &ipv6), ipv6);
+    }
+
+    #[test]
+    fn reconstruction_pads_short_frames_to_the_minimum_without_an_fcs() {
+        let dst: Mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x01];
+        let src: Mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x02];
+        let payload = &[0x5au8; 8];
+        let frame = reconstruct(ETHERTYPE_IPV4, payload, dst, src);
+        assert_eq!(frame.len(), MIN_FRAME_LEN);
+        let view = parse(&frame).expect("the reconstructed frame parses");
+        assert_eq!(view.dst, dst);
+        assert_eq!(view.src, src);
+        assert_eq!(view.ethertype, ETHERTYPE_IPV4);
+        assert_eq!(&view.payload[..payload.len()], payload);
+        assert!(view.payload[payload.len()..].iter().all(|&b| b == 0));
+        // A frame already at or above the minimum keeps its length.
+        let long = &[0x77u8; 100];
+        let frame = reconstruct(ETHERTYPE_IPV4, long, dst, src);
+        assert_eq!(frame.len(), ETH_HEADER_LEN + long.len());
+        assert_eq!(parse(&frame).unwrap().payload, long);
     }
 
     #[test]

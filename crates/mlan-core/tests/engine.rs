@@ -212,6 +212,16 @@ fn data_frame(dst: Mac, src: Mac, payload: &[u8]) -> Vec<u8> {
     frame::build(dst, src, ETHERTYPE_IPV4, payload)
 }
 
+/// Assert that a written frame carries `payload` followed by zero
+/// padding up to the 60-byte minimum Ethernet frame size.
+fn assert_frame_payload(frame_bytes: &[u8], payload: &[u8]) {
+    let view = frame::parse(frame_bytes).expect("a well-formed frame");
+    let min_payload = frame::MIN_FRAME_LEN - frame::ETH_HEADER_LEN;
+    assert_eq!(view.payload.len(), payload.len().max(min_payload));
+    assert_eq!(&view.payload[..payload.len()], payload);
+    assert!(view.payload[payload.len()..].iter().all(|&b| b == 0));
+}
+
 fn establish_session(pair: &mut Pair) {
     // A frame from the kernel pushes A to initiate lazily.
     pair.tap_a(&data_frame(MAC_B, MAC_A, b"hello"));
@@ -270,7 +280,7 @@ fn lazy_establishment_and_frame_exchange() {
     assert_eq!(view.dst, MAC_B);
     assert_eq!(view.src, MAC_A);
     assert_eq!(view.ethertype, ETHERTYPE_IPV4);
-    assert_eq!(view.payload, b"hello");
+    assert_frame_payload(&pair.frames_to_b[0], b"hello");
 
     // And back.
     pair.b
@@ -280,7 +290,43 @@ fn lazy_establishment_and_frame_exchange() {
     assert_eq!(pair.frames_to_a.len(), 1);
     let view = frame::parse(&pair.frames_to_a[0]).unwrap();
     assert_eq!(view.src, MAC_B);
-    assert_eq!(view.payload, b"reply");
+    assert_frame_payload(&pair.frames_to_a[0], b"reply");
+}
+
+#[test]
+fn ethernet_padding_and_fcs_do_not_cross_the_underlay() {
+    let mut pair = Pair::build();
+    establish_session(&mut pair);
+
+    // A valid IPv4 packet of total length 28: 20 header bytes and 8
+    // data bytes. The kernel's frame pads it to 60 bytes and an
+    // interface may append a trailing FCS.
+    let mut ip_packet = vec![0x45, 0, 0, 28, 0, 0, 0, 0, 64, 17, 0, 0];
+    ip_packet.extend_from_slice(&V4_A.octets());
+    ip_packet.extend_from_slice(&V4_B.octets());
+    ip_packet.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    let mut padded = data_frame(MAC_B, MAC_A, &ip_packet);
+    padded.resize(frame::MIN_FRAME_LEN, 0);
+    padded.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+
+    pair.tap_a(&padded);
+    let packets = pair.outbound_a();
+    assert_eq!(packets.len(), 1);
+    let (_, mut packet) = packets.into_iter().next().unwrap();
+    // The sealed packet carries only the EtherType, the 28-byte IPv4
+    // packet, and the GCM tag: no Ethernet padding or FCS.
+    assert_eq!(packet.len(), 2 + ip_packet.len() + 16);
+
+    pair.b.on_udp_packet(pair.now, ADDR_A, &mut packet);
+    pair.drain_b();
+    assert_eq!(pair.frames_to_b.len(), 1);
+    let written = &pair.frames_to_b[0];
+    assert_eq!(written.len(), frame::MIN_FRAME_LEN);
+    let view = frame::parse(written).expect("a well-formed frame");
+    assert_eq!(view.dst, MAC_B);
+    assert_eq!(view.src, MAC_A);
+    assert_eq!(&view.payload[..ip_packet.len()], ip_packet);
+    assert!(view.payload[ip_packet.len()..].iter().all(|&b| b == 0));
 }
 
 #[test]
@@ -330,19 +376,10 @@ fn reordered_packets_arrive_and_replays_deliver_again() {
     pair.b.on_udp_packet(pair.now, ADDR_A, &mut packets[2]);
     pair.drain_b();
 
-    let payloads: Vec<&[u8]> = pair
-        .frames_to_b
-        .iter()
-        .map(|f| frame::parse(f).unwrap().payload)
-        .collect();
-    assert_eq!(
-        payloads,
-        vec![
-            b"message 1".as_slice(),
-            b"message 0".as_slice(),
-            b"message 2".as_slice()
-        ]
-    );
+    let expected: [&[u8]; 3] = [b"message 1", b"message 0", b"message 2"];
+    for (frame_bytes, payload) in pair.frames_to_b.iter().zip(expected) {
+        assert_frame_payload(frame_bytes, payload);
+    }
 
     // A replayed packet is delivered again by design.
     pair.b.on_udp_packet(pair.now, ADDR_A, &mut replay);
@@ -440,8 +477,7 @@ fn sessions_run_over_an_ipv6_underlay() {
     pair.b.on_udp_packet(pair.now, ADDR_A_V6, &mut packet);
     pair.drain_b();
     assert_eq!(pair.frames_to_b.len(), 1);
-    let view = frame::parse(&pair.frames_to_b[0]).unwrap();
-    assert_eq!(view.payload, b"v6 underlay");
+    assert_frame_payload(&pair.frames_to_b[0], b"v6 underlay");
 }
 
 #[test]
@@ -701,7 +737,7 @@ fn broadcast_frames_without_resolution_travel_the_group_form() {
     assert_eq!(view.dst, [0xff; 6]);
     assert_eq!(view.src, MAC_A);
     assert_eq!(view.ethertype, ETHERTYPE_IPV4);
-    assert_eq!(view.payload, b"multicast-ish");
+    assert_frame_payload(&pair.frames_to_b[0], b"multicast-ish");
 }
 
 /// A node with sessions to two peers floods one group frame to both of
@@ -797,6 +833,209 @@ fn a_group_frame_floods_every_session_and_reflections_die() {
     assert!(a.take_actions().is_empty());
 }
 
+/// Establish a hub engine A's sessions with its two spokes B and C:
+/// one frame toward B's unknown MAC starts discovery toward both
+/// sessionless peers, and the responses complete both handshakes.
+fn establish_hub_and_spokes(a: &mut Engine, b: &mut Engine, c: &mut Engine, now: Instant) {
+    a.on_tap_frame(now, &data_frame(MAC_B, MAC_A, b"hello"), VNET_ZERO);
+    for _ in 0..16 {
+        for action in a.take_actions() {
+            if let Action::SendPacket { to, mut bytes } = action {
+                match to {
+                    ADDR_B => b.on_udp_packet(now, ADDR_A, &mut bytes),
+                    ADDR_C => c.on_udp_packet(now, ADDR_A, &mut bytes),
+                    other => panic!("unexpected destination {other}"),
+                }
+            }
+        }
+        for (engine, from) in [(&mut *b, ADDR_B), (&mut *c, ADDR_C)] {
+            for action in engine.take_actions() {
+                if let Action::SendPacket { mut bytes, .. } = action {
+                    a.on_udp_packet(now, from, &mut bytes);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn asymmetric_peers_reach_the_hub_but_not_each_other() {
+    let secrets_a = NodeSecrets::generate();
+    let secrets_b = NodeSecrets::generate();
+    let secrets_c = NodeSecrets::generate();
+    let binds = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    let id_a = secrets_a.identity();
+    let id_b = secrets_b.identity();
+    let id_c = secrets_c.identity();
+
+    // The hub lists both spokes; each spoke lists only the hub.
+    let config_a = node_config(
+        binds.clone(),
+        vec![v4_net(V4_A)],
+        ADDR_A.port(),
+        vec![
+            peer_config(id_b, secrets_b.kem_public().to_vec(), Some(ADDR_B)),
+            peer_config(id_c, secrets_c.kem_public().to_vec(), Some(ADDR_C)),
+        ],
+    );
+    let config_b = node_config(
+        binds.clone(),
+        vec![v4_net(V4_B)],
+        ADDR_B.port(),
+        vec![peer_config(id_a, secrets_a.kem_public().to_vec(), None)],
+    );
+    let config_c = node_config(
+        binds,
+        vec![v4_net(V4_C)],
+        ADDR_C.port(),
+        vec![peer_config(id_a, secrets_a.kem_public().to_vec(), None)],
+    );
+    let mut a = Engine::new(config_a, secrets_a, MAC_A).expect("engine A");
+    let mut b = Engine::new(config_b, secrets_b, MAC_B).expect("engine B");
+    let mut c = Engine::new(config_c, secrets_c, MAC_C).expect("engine C");
+    let now = Instant::now();
+    establish_hub_and_spokes(&mut a, &mut b, &mut c, now);
+    assert!(a.session_established(&id_b) && a.session_established(&id_c));
+    assert!(b.session_established(&id_a) && c.session_established(&id_a));
+
+    // Each spoke knows only the hub's MAC and addresses; the hub knows
+    // both spokes'.
+    let hub_facts = Some((Some(MAC_A), vec![IpAddr::V4(V4_A)]));
+    assert_eq!(b.neighbor_of(&id_a), hub_facts);
+    assert_eq!(c.neighbor_of(&id_a), hub_facts);
+    assert_eq!(
+        a.neighbor_of(&id_b),
+        Some((Some(MAC_B), vec![IpAddr::V4(V4_B)]))
+    );
+    assert_eq!(
+        a.neighbor_of(&id_c),
+        Some((Some(MAC_C), vec![IpAddr::V4(V4_C)]))
+    );
+    assert_eq!(b.neighbor_of(&id_c), None);
+    assert_eq!(c.neighbor_of(&id_b), None);
+
+    // The hub reaches both spokes.
+    a.on_tap_frame(now, &data_frame(MAC_B, MAC_A, b"to-b"), VNET_ZERO);
+    let actions = a.take_actions();
+    assert!(matches!(
+        actions.as_slice(),
+        [Action::SendPacket { to, .. }] if *to == ADDR_B
+    ));
+    for action in actions {
+        if let Action::SendPacket { mut bytes, .. } = action {
+            b.on_udp_packet(now, ADDR_A, &mut bytes);
+        }
+    }
+    let written_b: Vec<Vec<u8>> = b
+        .take_actions()
+        .into_iter()
+        .filter_map(|action| match action {
+            Action::WriteFrame { frame, .. } => Some(frame),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(written_b.len(), 1);
+    assert_frame_payload(&written_b[0], b"to-b");
+
+    a.on_tap_frame(now, &data_frame(MAC_C, MAC_A, b"to-c"), VNET_ZERO);
+    let actions = a.take_actions();
+    assert!(matches!(
+        actions.as_slice(),
+        [Action::SendPacket { to, .. }] if *to == ADDR_C
+    ));
+    for action in actions {
+        if let Action::SendPacket { mut bytes, .. } = action {
+            c.on_udp_packet(now, ADDR_A, &mut bytes);
+        }
+    }
+    let written_c: Vec<Vec<u8>> = c
+        .take_actions()
+        .into_iter()
+        .filter_map(|action| match action {
+            Action::WriteFrame { frame, .. } => Some(frame),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(written_c.len(), 1);
+    assert_frame_payload(&written_c[0], b"to-c");
+
+    // A spoke reaches the hub.
+    b.on_tap_frame(now, &data_frame(MAC_A, MAC_B, b"to-a"), VNET_ZERO);
+    let actions = b.take_actions();
+    assert!(matches!(
+        actions.as_slice(),
+        [Action::SendPacket { to, .. }] if *to == ADDR_A
+    ));
+    for action in actions {
+        if let Action::SendPacket { mut bytes, .. } = action {
+            a.on_udp_packet(now, ADDR_B, &mut bytes);
+        }
+    }
+    let written_a: Vec<Vec<u8>> = a
+        .take_actions()
+        .into_iter()
+        .filter_map(|action| match action {
+            Action::WriteFrame { frame, .. } => Some(frame),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(written_a.len(), 1);
+    assert_frame_payload(&written_a[0], b"to-a");
+
+    // Neither spoke can reach the other: a frame addressed to the
+    // other spoke's MAC finds no neighbour and starts no handshake.
+    b.on_tap_frame(now, &data_frame(MAC_C, MAC_B, b"to-c"), VNET_ZERO);
+    assert!(b.take_actions().is_empty());
+    c.on_tap_frame(now, &data_frame(MAC_B, MAC_C, b"to-b"), VNET_ZERO);
+    assert!(c.take_actions().is_empty());
+
+    // An ARP request from a spoke for the other spoke's overlay address
+    // finds no cache entry and triggers no packet toward the hub.
+    let mut arp = Vec::new();
+    arp.extend_from_slice(&1u16.to_be_bytes());
+    arp.extend_from_slice(&0x0800u16.to_be_bytes());
+    arp.push(6);
+    arp.push(4);
+    arp.extend_from_slice(&1u16.to_be_bytes());
+    arp.extend_from_slice(&MAC_B);
+    arp.extend_from_slice(&V4_B.octets());
+    arp.extend_from_slice(&[0u8; 6]);
+    arp.extend_from_slice(&V4_C.octets());
+    let request = frame::build([0xff; 6], MAC_B, ETHERTYPE_ARP, &arp);
+    b.on_tap_frame(now, &request, VNET_ZERO);
+    assert!(b.take_actions().is_empty());
+
+    // A group frame from a spoke reaches only the hub, which writes it
+    // to its own interface and never forwards it to the other spoke.
+    b.on_tap_frame(now, &data_frame([0xff; 6], MAC_B, b"everyone"), VNET_ZERO);
+    let actions = b.take_actions();
+    assert!(matches!(
+        actions.as_slice(),
+        [Action::SendPacket { to, .. }] if *to == ADDR_A
+    ));
+    for action in actions {
+        if let Action::SendPacket { mut bytes, .. } = action {
+            a.on_udp_packet(now, ADDR_B, &mut bytes);
+        }
+    }
+    let mut relayed = Vec::new();
+    let mut written = Vec::new();
+    for action in a.take_actions() {
+        match action {
+            Action::WriteFrame { frame, .. } => written.push(frame),
+            Action::SendPacket { to, .. } => relayed.push(to),
+            _ => {}
+        }
+    }
+    assert_eq!(written.len(), 1);
+    assert_frame_payload(&written[0], b"everyone");
+    assert!(
+        relayed.is_empty(),
+        "the hub does not re-flood a received group frame"
+    );
+    assert!(c.take_actions().is_empty());
+}
+
 #[test]
 fn offload_metadata_round_trips() {
     let mut pair = Pair::build();
@@ -816,8 +1055,7 @@ fn offload_metadata_round_trips() {
     pair.b.on_udp_packet(pair.now, ADDR_A, &mut packet);
     pair.drain_b();
     assert_eq!(pair.frames_to_b.len(), 1);
-    let written = frame::parse(&pair.frames_to_b[0]).unwrap();
-    assert_eq!(written.payload, b"partial checksum");
+    assert_frame_payload(&pair.frames_to_b[0], b"partial checksum");
 }
 
 /// A GSO super-frame on a path without the giant budget travels as
