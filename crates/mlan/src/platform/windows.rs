@@ -32,7 +32,7 @@ use mlan_core::{IpNet, Mac};
 use super::capacity;
 use super::packet_device::{self, NeighborIndex, Route, RouteTable, Routes};
 use super::tap_win;
-use super::{InterfaceIo, NeighborCommand};
+use super::{FrameBatch, InterfaceIo, NeighborCommand};
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 
 /// How often the route watcher re-reads the IP Helper table.
@@ -159,8 +159,8 @@ fn spawn_wintun_tasks(
     index: Arc<NeighborIndex>,
     ifindex: u32,
 ) -> anyhow::Result<InterfaceIo> {
-    let (frames_tx, frames) = mpsc::channel::<(Vec<u8>, VnetHeader)>(capacity::FRAMES);
-    let (writer, mut writer_rx) = mpsc::channel::<(Vec<u8>, VnetHeader)>(capacity::WRITER);
+    let (frames_tx, frames) = mpsc::channel::<FrameBatch>(capacity::FRAMES);
+    let (writer, mut writer_rx) = mpsc::channel::<FrameBatch>(capacity::WRITER);
     let (neighbors, mut neighbors_rx) = mpsc::channel::<NeighborCommand>(capacity::NEIGHBORS);
     // A layer-3 interface has no hardware address to watch: the MAC is
     // synthetic, so no sender ever reports a change.
@@ -195,7 +195,10 @@ fn spawn_wintun_tasks(
                     ) else {
                         continue;
                     };
-                    if frames_tx.blocking_send((frame, VnetHeader::ZERO)).is_err() {
+                    if frames_tx
+                        .blocking_send(vec![(frame, VnetHeader::ZERO)])
+                        .is_err()
+                    {
                         return;
                     }
                 }
@@ -210,19 +213,21 @@ fn spawn_wintun_tasks(
 
     tokio::spawn(async move {
         let _reader = reader;
-        while let Some((frame, _vnet)) = writer_rx.recv().await {
-            let Some(packet) = packet_device::strip_frame(&frame) else {
-                debug!("drop: a frame the layer-3 device cannot carry");
-                continue;
-            };
-            let Ok(mut outbound) =
-                session.allocate_send_packet(u16::try_from(packet.len()).unwrap_or(u16::MAX))
-            else {
-                debug!("drop: the Wintun ring refused a packet");
-                continue;
-            };
-            outbound.bytes_mut().copy_from_slice(packet);
-            session.send_packet(outbound);
+        while let Some(batch) = writer_rx.recv().await {
+            for (frame, _vnet) in batch {
+                let Some(packet) = packet_device::strip_frame(&frame) else {
+                    debug!("drop: a frame the layer-3 device cannot carry");
+                    continue;
+                };
+                let Ok(mut outbound) =
+                    session.allocate_send_packet(u16::try_from(packet.len()).unwrap_or(u16::MAX))
+                else {
+                    debug!("drop: the Wintun ring refused a packet");
+                    continue;
+                };
+                outbound.bytes_mut().copy_from_slice(packet);
+                session.send_packet(outbound);
+            }
         }
         // The writer channel closed, so the network is shutting down:
         // stop the session, which ends the blocking receive of the

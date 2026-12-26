@@ -6,11 +6,12 @@
 //! plumbing, the underlay socket, and the timer. The kernel-level
 //! counterpart runs in CI as `scripts/e2e-tap.sh`.
 
+use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use mlan::daemon;
-use mlan::platform::{self, InterfaceIo, MockKernel, NeighborCommand};
+use mlan::platform::{self, FrameBatch, InterfaceFrame, InterfaceIo, MockKernel, NeighborCommand};
 use mlan::transport::SocketSet;
 use mlan_core::crypto::NodeSecrets;
 use mlan_core::frame::{self, VnetHeader, ETHERTYPE_IPV4};
@@ -75,11 +76,42 @@ fn node_config_with_peers(
 
 /// A started node: the daemon task and the mock interface ends.
 struct Node {
-    kernel_tx: tokio::sync::mpsc::Sender<(Vec<u8>, mlan_core::frame::VnetHeader)>,
-    kernel_rx: tokio::sync::mpsc::Receiver<(Vec<u8>, mlan_core::frame::VnetHeader)>,
+    kernel_tx: tokio::sync::mpsc::Sender<FrameBatch>,
+    kernel_rx: tokio::sync::mpsc::Receiver<FrameBatch>,
+    written: VecDeque<InterfaceFrame>,
     neighbors: tokio::sync::mpsc::Receiver<NeighborCommand>,
     mac_tx: tokio::sync::mpsc::Sender<Mac>,
     handle: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+
+impl Node {
+    /// Feed one frame into the node's interface, as the kernel would.
+    async fn feed(&self, frame: Vec<u8>, vnet: VnetHeader) {
+        self.kernel_tx
+            .send(vec![(frame, vnet)])
+            .await
+            .expect("feed the interface");
+    }
+
+    /// Receive the next frame written to the interface, across batch
+    /// boundaries.
+    async fn recv_written(&mut self) -> Option<InterfaceFrame> {
+        if self.written.is_empty() {
+            let batch = self.kernel_rx.recv().await?;
+            self.written.extend(batch);
+        }
+        self.written.pop_front()
+    }
+
+    /// Return the next written frame when one is already queued.
+    fn try_recv_written(&mut self) -> Option<InterfaceFrame> {
+        if self.written.is_empty() {
+            if let Ok(batch) = self.kernel_rx.try_recv() {
+                self.written.extend(batch);
+            }
+        }
+        self.written.pop_front()
+    }
 }
 
 /// Build a mock interface with this node's MAC.
@@ -116,6 +148,7 @@ fn start_node_with_peers(
     Node {
         kernel_tx: kernel.frames_tx,
         kernel_rx: kernel.written,
+        written: VecDeque::new(),
         neighbors: kernel.neighbors_rx,
         mac_tx: kernel.mac_tx,
         handle,
@@ -162,15 +195,13 @@ async fn two_daemons_exchange_frames_over_udp() {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut delivered = None;
     while Instant::now() < deadline {
-        a.kernel_tx
-            .send((
-                frame::build(MAC_B, MAC_A, ETHERTYPE_IPV4, payload),
-                VNET_ZERO,
-            ))
-            .await
-            .expect("feed A's interface");
+        a.feed(
+            frame::build(MAC_B, MAC_A, ETHERTYPE_IPV4, payload),
+            VNET_ZERO,
+        )
+        .await;
         if let Ok(Some((frame, _))) =
-            tokio::time::timeout(Duration::from_millis(50), b.kernel_rx.recv()).await
+            tokio::time::timeout(Duration::from_millis(50), b.recv_written()).await
         {
             delivered = Some(frame);
             break;
@@ -197,18 +228,16 @@ async fn two_daemons_exchange_frames_over_udp() {
     );
 
     // And the reply travels back through the real socket.
-    b.kernel_tx
-        .send((
-            frame::build(MAC_A, MAC_B, ETHERTYPE_IPV4, b"reply"),
-            VNET_ZERO,
-        ))
-        .await
-        .expect("feed B's interface");
+    b.feed(
+        frame::build(MAC_A, MAC_B, ETHERTYPE_IPV4, b"reply"),
+        VNET_ZERO,
+    )
+    .await;
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut reply = None;
     while Instant::now() < deadline {
         if let Ok(Some((frame, _))) =
-            tokio::time::timeout(Duration::from_millis(50), a.kernel_rx.recv()).await
+            tokio::time::timeout(Duration::from_millis(50), a.recv_written()).await
         {
             reply = Some(frame);
             break;
@@ -258,15 +287,13 @@ async fn a_dual_stack_node_reaches_an_ipv6_only_peer() {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut delivered = None;
     while Instant::now() < deadline {
-        a.kernel_tx
-            .send((
-                frame::build(MAC_B, MAC_A, ETHERTYPE_IPV4, payload),
-                VNET_ZERO,
-            ))
-            .await
-            .expect("feed A's interface");
+        a.feed(
+            frame::build(MAC_B, MAC_A, ETHERTYPE_IPV4, payload),
+            VNET_ZERO,
+        )
+        .await;
         if let Ok(Some((frame, _))) =
-            tokio::time::timeout(Duration::from_millis(50), b.kernel_rx.recv()).await
+            tokio::time::timeout(Duration::from_millis(50), b.recv_written()).await
         {
             delivered = Some(frame);
             break;
@@ -275,18 +302,16 @@ async fn a_dual_stack_node_reaches_an_ipv6_only_peer() {
     let frame = delivered.expect("the frame arrives at B's interface");
     assert_frame_payload(&frame, payload);
 
-    b.kernel_tx
-        .send((
-            frame::build(MAC_A, MAC_B, ETHERTYPE_IPV4, b"reply"),
-            VNET_ZERO,
-        ))
-        .await
-        .expect("feed B's interface");
+    b.feed(
+        frame::build(MAC_A, MAC_B, ETHERTYPE_IPV4, b"reply"),
+        VNET_ZERO,
+    )
+    .await;
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut reply = None;
     while Instant::now() < deadline {
         if let Ok(Some((frame, _))) =
-            tokio::time::timeout(Duration::from_millis(50), a.kernel_rx.recv()).await
+            tokio::time::timeout(Duration::from_millis(50), a.recv_written()).await
         {
             reply = Some(frame);
             break;
@@ -345,15 +370,13 @@ async fn two_networks_run_independently_in_one_process() {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut delivered = None;
     while Instant::now() < deadline {
-        a1.kernel_tx
-            .send((
-                frame::build(MAC_B, MAC_A, ETHERTYPE_IPV4, payload),
-                VNET_ZERO,
-            ))
-            .await
-            .expect("feed network one on the A side");
+        a1.feed(
+            frame::build(MAC_B, MAC_A, ETHERTYPE_IPV4, payload),
+            VNET_ZERO,
+        )
+        .await;
         if let Ok(Some((frame, _))) =
-            tokio::time::timeout(Duration::from_millis(50), b1.kernel_rx.recv()).await
+            tokio::time::timeout(Duration::from_millis(50), b1.recv_written()).await
         {
             delivered = Some(frame);
             break;
@@ -364,15 +387,13 @@ async fn two_networks_run_independently_in_one_process() {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut delivered = None;
     while Instant::now() < deadline {
-        a2.kernel_tx
-            .send((
-                frame::build(MAC_D, MAC_C, ETHERTYPE_IPV4, b"net two"),
-                VNET_ZERO,
-            ))
-            .await
-            .expect("feed network two on the A side");
+        a2.feed(
+            frame::build(MAC_D, MAC_C, ETHERTYPE_IPV4, b"net two"),
+            VNET_ZERO,
+        )
+        .await;
         if let Ok(Some((frame, _))) =
-            tokio::time::timeout(Duration::from_millis(50), b2.kernel_rx.recv()).await
+            tokio::time::timeout(Duration::from_millis(50), b2.recv_written()).await
         {
             delivered = Some(frame);
             break;
@@ -383,17 +404,15 @@ async fn two_networks_run_independently_in_one_process() {
     // A frame for network one's B MAC fed into network two never
     // arrives there: the networks share nothing but the process.
     for _ in 0..3 {
-        a2.kernel_tx
-            .send((
-                frame::build(MAC_B, MAC_C, ETHERTYPE_IPV4, b"wrong net"),
-                VNET_ZERO,
-            ))
-            .await
-            .expect("feed network two with network one's destination");
+        a2.feed(
+            frame::build(MAC_B, MAC_C, ETHERTYPE_IPV4, b"wrong net"),
+            VNET_ZERO,
+        )
+        .await;
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(
-        b2.kernel_rx.try_recv().is_err(),
+        b2.try_recv_written().is_none(),
         "no frame crossed into network two"
     );
 
@@ -425,15 +444,12 @@ async fn broadcast_frames_cross_the_overlay() {
     // Bring the session up with unicast traffic first.
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        a.kernel_tx
-            .send((
-                frame::build(MAC_B, MAC_A, ETHERTYPE_IPV4, b"first"),
-                VNET_ZERO,
-            ))
-            .await
-            .expect("feed A's interface");
-        if let Ok(Some(_)) =
-            tokio::time::timeout(Duration::from_millis(50), b.kernel_rx.recv()).await
+        a.feed(
+            frame::build(MAC_B, MAC_A, ETHERTYPE_IPV4, b"first"),
+            VNET_ZERO,
+        )
+        .await;
+        if let Ok(Some(_)) = tokio::time::timeout(Duration::from_millis(50), b.recv_written()).await
         {
             break;
         }
@@ -445,15 +461,13 @@ async fn broadcast_frames_cross_the_overlay() {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut delivered = None;
     while Instant::now() < deadline {
-        a.kernel_tx
-            .send((
-                frame::build([0xff; 6], MAC_A, ETHERTYPE_IPV4, b"to everyone"),
-                VNET_ZERO,
-            ))
-            .await
-            .expect("feed A's interface with a broadcast");
+        a.feed(
+            frame::build([0xff; 6], MAC_A, ETHERTYPE_IPV4, b"to everyone"),
+            VNET_ZERO,
+        )
+        .await;
         if let Ok(Some((frame, _))) =
-            tokio::time::timeout(Duration::from_millis(50), b.kernel_rx.recv()).await
+            tokio::time::timeout(Duration::from_millis(50), b.recv_written()).await
         {
             delivered = Some(frame);
             break;
@@ -494,15 +508,13 @@ async fn the_first_broadcast_starts_the_lazy_handshake() {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut delivered = None;
     while Instant::now() < deadline {
-        a.kernel_tx
-            .send((
-                frame::build([0xff; 6], MAC_A, ETHERTYPE_IPV4, b"first"),
-                VNET_ZERO,
-            ))
-            .await
-            .expect("feed A's interface with a broadcast");
+        a.feed(
+            frame::build([0xff; 6], MAC_A, ETHERTYPE_IPV4, b"first"),
+            VNET_ZERO,
+        )
+        .await;
         if let Ok(Some((frame, _))) =
-            tokio::time::timeout(Duration::from_millis(50), b.kernel_rx.recv()).await
+            tokio::time::timeout(Duration::from_millis(50), b.recv_written()).await
         {
             delivered = Some(frame);
             break;
@@ -539,15 +551,12 @@ async fn a_gso_frame_splits_and_crosses_the_daemon() {
     // Bring the session up with unicast traffic first.
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        a.kernel_tx
-            .send((
-                frame::build(MAC_B, MAC_A, ETHERTYPE_IPV4, b"first"),
-                VNET_ZERO,
-            ))
-            .await
-            .expect("feed A's interface");
-        if let Ok(Some(_)) =
-            tokio::time::timeout(Duration::from_millis(50), b.kernel_rx.recv()).await
+        a.feed(
+            frame::build(MAC_B, MAC_A, ETHERTYPE_IPV4, b"first"),
+            VNET_ZERO,
+        )
+        .await;
+        if let Ok(Some(_)) = tokio::time::timeout(Duration::from_millis(50), b.recv_written()).await
         {
             break;
         }
@@ -570,13 +579,10 @@ async fn a_gso_frame_splits_and_crosses_the_daemon() {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut sub_frames = Vec::new();
     while Instant::now() < deadline {
-        a.kernel_tx
-            .send((super_frame.clone(), vnet))
-            .await
-            .expect("feed A's interface with the super-frame");
+        a.feed(super_frame.clone(), vnet).await;
         sub_frames.clear();
         tokio::time::sleep(Duration::from_millis(300)).await;
-        while let Ok((frame, _)) = b.kernel_rx.try_recv() {
+        while let Some((frame, _)) = b.try_recv_written() {
             sub_frames.push(frame);
             if sub_frames.len() >= 3 {
                 break;
@@ -683,15 +689,13 @@ async fn a_daemon_survives_an_interface_mac_change() {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut delivered = None;
     while Instant::now() < deadline {
-        a.kernel_tx
-            .send((
-                frame::build(MAC_B, MAC_A, ETHERTYPE_IPV4, b"first"),
-                VNET_ZERO,
-            ))
-            .await
-            .expect("feed A's interface");
+        a.feed(
+            frame::build(MAC_B, MAC_A, ETHERTYPE_IPV4, b"first"),
+            VNET_ZERO,
+        )
+        .await;
         if let Ok(Some((frame, _))) =
-            tokio::time::timeout(Duration::from_millis(50), b.kernel_rx.recv()).await
+            tokio::time::timeout(Duration::from_millis(50), b.recv_written()).await
         {
             delivered = Some(frame);
             break;
@@ -709,15 +713,13 @@ async fn a_daemon_survives_an_interface_mac_change() {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut delivered = None;
     while Instant::now() < deadline {
-        a.kernel_tx
-            .send((
-                frame::build(new_mac_b, MAC_A, ETHERTYPE_IPV4, b"after change"),
-                VNET_ZERO,
-            ))
-            .await
-            .expect("feed A's interface with the new destination");
+        a.feed(
+            frame::build(new_mac_b, MAC_A, ETHERTYPE_IPV4, b"after change"),
+            VNET_ZERO,
+        )
+        .await;
         if let Ok(Some((frame, _))) =
-            tokio::time::timeout(Duration::from_millis(50), b.kernel_rx.recv()).await
+            tokio::time::timeout(Duration::from_millis(50), b.recv_written()).await
         {
             delivered = Some(frame);
             break;
@@ -780,15 +782,13 @@ async fn asymmetric_peers_see_only_the_hub() {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut delivered = None;
     while Instant::now() < deadline {
-        hub.kernel_tx
-            .send((
-                frame::build(MAC_B, MAC_A, ETHERTYPE_IPV4, payload),
-                VNET_ZERO,
-            ))
-            .await
-            .expect("feed the hub's interface");
+        hub.feed(
+            frame::build(MAC_B, MAC_A, ETHERTYPE_IPV4, payload),
+            VNET_ZERO,
+        )
+        .await;
         if let Ok(Some((frame, _))) =
-            tokio::time::timeout(Duration::from_millis(50), spoke_b.kernel_rx.recv()).await
+            tokio::time::timeout(Duration::from_millis(50), spoke_b.recv_written()).await
         {
             delivered = Some(frame);
             break;
@@ -801,15 +801,13 @@ async fn asymmetric_peers_see_only_the_hub() {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut delivered = None;
     while Instant::now() < deadline {
-        hub.kernel_tx
-            .send((
-                frame::build(MAC_C, MAC_A, ETHERTYPE_IPV4, payload),
-                VNET_ZERO,
-            ))
-            .await
-            .expect("feed the hub's interface");
+        hub.feed(
+            frame::build(MAC_C, MAC_A, ETHERTYPE_IPV4, payload),
+            VNET_ZERO,
+        )
+        .await;
         if let Ok(Some((frame, _))) =
-            tokio::time::timeout(Duration::from_millis(50), spoke_c.kernel_rx.recv()).await
+            tokio::time::timeout(Duration::from_millis(50), spoke_c.recv_written()).await
         {
             delivered = Some(frame);
             break;
@@ -819,14 +817,12 @@ async fn asymmetric_peers_see_only_the_hub() {
 
     // A spoke reaches the hub.
     spoke_b
-        .kernel_tx
-        .send((
+        .feed(
             frame::build(MAC_A, MAC_B, ETHERTYPE_IPV4, b"b to hub"),
             VNET_ZERO,
-        ))
-        .await
-        .expect("feed spoke B's interface");
-    let (frame, _) = tokio::time::timeout(Duration::from_secs(1), hub.kernel_rx.recv())
+        )
+        .await;
+    let (frame, _) = tokio::time::timeout(Duration::from_secs(1), hub.recv_written())
         .await
         .expect("the hub receives within the deadline")
         .expect("a frame arrived");
@@ -846,35 +842,31 @@ async fn asymmetric_peers_see_only_the_hub() {
     // A unicast frame from spoke B toward spoke C's MAC does not
     // cross the hub or reach spoke C.
     spoke_b
-        .kernel_tx
-        .send((
+        .feed(
             frame::build(MAC_C, MAC_B, ETHERTYPE_IPV4, b"b to c"),
             VNET_ZERO,
-        ))
-        .await
-        .expect("feed spoke B's interface");
+        )
+        .await;
     tokio::time::sleep(Duration::from_millis(150)).await;
-    assert!(spoke_c.kernel_rx.try_recv().is_err());
-    assert!(hub.kernel_rx.try_recv().is_err());
+    assert!(spoke_c.try_recv_written().is_none());
+    assert!(hub.try_recv_written().is_none());
 
     // A broadcast from spoke B reaches the hub but is never re-flooded
     // to spoke C.
     spoke_b
-        .kernel_tx
-        .send((
+        .feed(
             frame::build([0xff; 6], MAC_B, ETHERTYPE_IPV4, b"b broadcast"),
             VNET_ZERO,
-        ))
-        .await
-        .expect("feed spoke B's interface");
-    let (frame, _) = tokio::time::timeout(Duration::from_secs(1), hub.kernel_rx.recv())
+        )
+        .await;
+    let (frame, _) = tokio::time::timeout(Duration::from_secs(1), hub.recv_written())
         .await
         .expect("the hub receives the broadcast")
         .expect("a frame arrived");
     assert_frame_payload(&frame, b"b broadcast");
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert!(
-        spoke_c.kernel_rx.try_recv().is_err(),
+        spoke_c.try_recv_written().is_none(),
         "the hub never forwards a received group frame"
     );
 

@@ -20,7 +20,6 @@
 //! interface offers them — and the kernel cache holds what the
 //! answers leave there. See `docs/ARCHITECTURE.md`.
 
-use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -38,7 +37,7 @@ use mlan_core::{IpNet, Mac};
 
 use super::capacity;
 use super::packet_device;
-use super::{InterfaceIo, NeighborCommand};
+use super::{FrameBatch, InterfaceIo, NeighborCommand};
 
 /// The unit range the daemon's public feth interfaces occupy. The
 /// configured name maps to one unit of the range; the service end
@@ -601,8 +600,8 @@ fn spawn_tasks(
     service: &str,
     mac: Mac,
 ) -> anyhow::Result<InterfaceIo> {
-    let (frames_tx, frames) = mpsc::channel::<(Vec<u8>, VnetHeader)>(capacity::FRAMES);
-    let (writer, mut writer_rx) = mpsc::channel::<(Vec<u8>, VnetHeader)>(capacity::WRITER);
+    let (frames_tx, frames) = mpsc::channel::<FrameBatch>(capacity::FRAMES);
+    let (writer, mut writer_rx) = mpsc::channel::<FrameBatch>(capacity::WRITER);
     let (neighbors, mut neighbors_rx) = mpsc::channel::<NeighborCommand>(capacity::NEIGHBORS);
     // The pair's MAC is one the daemon itself set, so no sender ever
     // reports a change.
@@ -623,8 +622,11 @@ fn spawn_tasks(
             // One readiness wait covers every frame the store holds:
             // each read carries a batch of frames, and the budget
             // counts frames so one task cannot monopolise the runtime
-            // between awaits.
+            // between awaits. The drained frames cross as one batch,
+            // with every frame moved out of the parse without a copy.
             let mut drained = 0;
+            let mut batch = FrameBatch::new();
+            let mut closed = false;
             loop {
                 let read = guard
                     .try_io(|inner| inner.get_ref().read(&mut buffer))
@@ -635,24 +637,30 @@ fn spawn_tasks(
                 match read {
                     Ok(Ok(count)) if count > 0 => {
                         let frames = parse_bpf_frames(&buffer[..count]);
-                        for frame in frames.iter().cloned() {
-                            if frames_tx.send((frame, VnetHeader::ZERO)).await.is_err() {
-                                return;
-                            }
-                        }
                         drained += frames.len();
+                        batch.extend(frames.into_iter().map(|frame| (frame, VnetHeader::ZERO)));
                         if drained >= READ_BUDGET {
                             break;
                         }
                     }
-                    Ok(Ok(_)) => return,
+                    Ok(Ok(_)) => {
+                        closed = true;
+                        break;
+                    }
                     Ok(Err(error)) if error.kind() == std::io::ErrorKind::WouldBlock => break,
                     Ok(Err(error)) => {
                         debug!(%error, "the BPF read failed");
-                        return;
+                        closed = true;
+                        break;
                     }
                     Err(_would_block) => break,
                 }
+            }
+            if !batch.is_empty() && frames_tx.send(batch).await.is_err() {
+                return;
+            }
+            if closed {
+                return;
             }
         }
     });
@@ -664,16 +672,18 @@ fn spawn_tasks(
         let writer = async_writer;
         // Drain the channel: every frame already queued crosses in one
         // pass, and the writer re-awaits writability only when the
-        // device actually refuses.
-        while let Some((frame, _)) = writer_rx.recv().await {
-            let mut queue = VecDeque::from([frame]);
+        // device actually refuses. The queue lives across passes, so a
+        // burst costs no allocation.
+        let mut queue: Vec<Vec<u8>> = Vec::with_capacity(WRITE_BUDGET);
+        while let Some(batch) = writer_rx.recv().await {
+            queue.extend(batch.into_iter().map(|(frame, _)| frame));
             while queue.len() < WRITE_BUDGET {
                 match writer_rx.try_recv() {
-                    Ok((frame, _)) => queue.push_back(frame),
+                    Ok(batch) => queue.extend(batch.into_iter().map(|(frame, _)| frame)),
                     Err(_) => break,
                 }
             }
-            for frame in queue {
+            for frame in queue.drain(..) {
                 'frame: loop {
                     // SAFETY: the frame outlives the call.
                     let written = writer.try_io(Interest::WRITABLE, |inner| unsafe {

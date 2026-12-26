@@ -15,7 +15,7 @@ use mlan_core::crypto::NodeSecrets;
 use mlan_core::{Mac, NodeConfig};
 
 use crate::config::Network;
-use crate::platform::{self, InterfaceIo, NeighborCommand};
+use crate::platform::{self, FrameBatch, InterfaceIo, NeighborCommand};
 use crate::transport::{datagram_pool, ReceiveBatch, SocketSet};
 
 /// The events the engine loop consumes.
@@ -26,9 +26,9 @@ use crate::transport::{datagram_pool, ReceiveBatch, SocketSet};
 enum Event {
     /// One burst of datagrams from the underlay.
     Udp(Vec<(SocketAddr, Vec<u8>)>),
-    /// One drain of Ethernet frames from the local kernel, with the
+    /// Bursts of Ethernet frames from the local kernel, with the
     /// offload metadata the platform layer read alongside each.
-    Tap(Vec<(Vec<u8>, mlan_core::frame::VnetHeader)>),
+    Tap(FrameBatch),
     /// The interface MAC changed under the daemon.
     Mac(Mac),
     /// The clock tick.
@@ -37,12 +37,6 @@ enum Event {
 
 /// How often the timer drives `Engine::on_tick`.
 const TICK_PERIOD: Duration = Duration::from_millis(250);
-
-/// How many queued interface frames one engine event carries. The
-/// platform readers drain a burst of frames per readiness, and this
-/// bound lets the forwarder carry what they queued without waiting
-/// for frames that have not arrived yet.
-const TAP_EVENT_BUDGET: usize = 64;
 
 /// Run every network of the configuration.
 ///
@@ -209,36 +203,10 @@ pub async fn drive(
         });
     }
 
-    // Interface frame forwarder. The frames the reader queued cross
-    // as one event, so a burst costs one channel hop and one clock
-    // reading instead of one per frame.
+    // Interface frame bursts and MAC changes cross to the engine loop
+    // directly, so a burst costs one wake and no forwarder task.
     let mut frames = io.frames;
-    let tap_events = events_tx.clone();
-    tokio::spawn(async move {
-        while let Some(frame) = frames.recv().await {
-            let mut batch = vec![frame];
-            while batch.len() < TAP_EVENT_BUDGET {
-                match frames.try_recv() {
-                    Ok(frame) => batch.push(frame),
-                    Err(_) => break,
-                }
-            }
-            if tap_events.send(Event::Tap(batch)).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    // Interface MAC change forwarder.
     let mut mac_changes = io.mac_changes;
-    let mac_events = events_tx.clone();
-    tokio::spawn(async move {
-        while let Some(mac) = mac_changes.recv().await {
-            if mac_events.send(Event::Mac(mac)).await.is_err() {
-                break;
-            }
-        }
-    });
 
     // Timer task.
     let timer_events = events_tx;
@@ -257,11 +225,19 @@ pub async fn drive(
 
     // Engine loop. The actions of one event leave in batches: the
     // datagrams of a flood or a burst cross in one group per family,
-    // and the outgoing group survives across events.
+    // the frames to the interface cross as one batch, and the outgoing
+    // groups survive across events.
     let writer = io.writer;
     let neighbors = io.neighbors;
     let mut packets = Vec::new();
-    while let Some(event) = events_rx.recv().await {
+    let mut outbound = FrameBatch::new();
+    loop {
+        let event = tokio::select! {
+            Some(event) = events_rx.recv() => event,
+            Some(batch) = frames.recv() => Event::Tap(batch),
+            Some(mac) = mac_changes.recv() => Event::Mac(mac),
+            else => break,
+        };
         let now = Instant::now();
         match event {
             Event::Udp(mut datagrams) => {
@@ -290,17 +266,18 @@ pub async fn drive(
         for action in engine.drain_actions() {
             match action {
                 mlan_core::Action::SendPacket { to, bytes } => packets.push((to, bytes)),
-                mlan_core::Action::WriteFrame { frame, vnet } => {
-                    platform::write_frame(&writer, frame, vnet).await;
-                }
+                mlan_core::Action::WriteFrame { frame, vnet } => outbound.push((frame, vnet)),
                 mlan_core::Action::InstallNeighbor { ip, mac } => {
+                    flush_writes(&writer, &mut outbound).await;
                     platform::send_neighbor(&neighbors, NeighborCommand::Install { ip, mac }).await;
                 }
                 mlan_core::Action::RemoveNeighbor { ip } => {
+                    flush_writes(&writer, &mut outbound).await;
                     platform::send_neighbor(&neighbors, NeighborCommand::Remove { ip }).await;
                 }
             }
         }
+        flush_writes(&writer, &mut outbound).await;
         if !packets.is_empty() {
             if let Err(error) = sockets.send_batch(&packets).await {
                 warn!(%error, "underlay send failed");
@@ -310,4 +287,13 @@ pub async fn drive(
     }
 
     Ok(())
+}
+
+/// Hand the frames one engine turn wrote to the interface writer as one
+/// channel item.
+async fn flush_writes(writer: &mpsc::Sender<FrameBatch>, outbound: &mut FrameBatch) {
+    if outbound.is_empty() {
+        return;
+    }
+    platform::write_frames(writer, std::mem::take(outbound)).await;
 }

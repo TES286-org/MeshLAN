@@ -28,7 +28,7 @@ use mlan_core::frame::{VnetHeader, VNET_HEADER_LEN};
 use mlan_core::{frame, IpNet, Mac};
 
 use super::capacity;
-use super::{InterfaceIo, NeighborCommand};
+use super::{FrameBatch, InterfaceFrame, InterfaceIo, NeighborCommand};
 use crate::pool::BufferPool;
 
 /// Register a TAP file descriptor with the tokio reactor.
@@ -334,10 +334,8 @@ fn spawn_tap_tasks(
     ifindex: u32,
     handle: rtnetlink::Handle,
 ) -> anyhow::Result<InterfaceIo> {
-    let (frames_tx, frames) =
-        mpsc::channel::<(Vec<u8>, mlan_core::frame::VnetHeader)>(capacity::FRAMES);
-    let (writer, mut writer_rx) =
-        mpsc::channel::<(Vec<u8>, mlan_core::frame::VnetHeader)>(capacity::WRITER);
+    let (frames_tx, frames) = mpsc::channel::<FrameBatch>(capacity::FRAMES);
+    let (writer, mut writer_rx) = mpsc::channel::<FrameBatch>(capacity::WRITER);
     let (neighbors, mut neighbors_rx) = mpsc::channel::<NeighborCommand>(capacity::NEIGHBORS);
     let (mac_tx, mac_changes) = mpsc::channel::<Mac>(capacity::MAC_CHANGES);
 
@@ -374,9 +372,13 @@ fn spawn_tap_tasks(
             };
             // Drain the device: one readiness wait covers every frame
             // the kernel queued, up to the read budget that keeps one
-            // task from monopolising the runtime between awaits.
+            // task from monopolising the runtime between awaits. The
+            // drain crosses to the engine as one batch, so a burst
+            // costs one channel send and one wake.
             let mut drained = 0;
-            loop {
+            let mut batch = FrameBatch::with_capacity(TAP_READ_BUDGET);
+            let mut closed = false;
+            while drained < TAP_READ_BUDGET {
                 let mut header = [0u8; VNET_HEADER_LEN];
                 let read = {
                     let slot = slots[drained]
@@ -398,9 +400,6 @@ fn spawn_tap_tasks(
                             trace!("drop: TAP read shorter than a virtio header");
                             reader_pool.return_buffer(buffer);
                             drained += 1;
-                            if drained >= TAP_READ_BUDGET {
-                                break;
-                            }
                             continue;
                         }
                         let (vnet, frame_len) = if vnet_hdr {
@@ -411,22 +410,27 @@ fn spawn_tap_tasks(
                         // SAFETY: `read_tap_frame` wrote `frame_len`
                         // bytes into the slot's spare capacity.
                         unsafe { buffer.set_len(frame_len) };
-                        if frames_tx.send((buffer, vnet)).await.is_err() {
-                            return;
-                        }
+                        batch.push((buffer, vnet));
                         drained += 1;
-                        if drained >= TAP_READ_BUDGET {
-                            break;
-                        }
                     }
-                    Ok(Ok(_)) => return,
+                    Ok(Ok(_)) => {
+                        closed = true;
+                        break;
+                    }
                     Ok(Err(error)) if error.kind() == std::io::ErrorKind::WouldBlock => break,
                     Ok(Err(error)) => {
                         debug!(%error, "TAP read failed");
-                        return;
+                        closed = true;
+                        break;
                     }
                     Err(_would_block) => break,
                 }
+            }
+            if !batch.is_empty() && frames_tx.send(batch).await.is_err() {
+                return;
+            }
+            if closed {
+                return;
             }
         }
     });
@@ -446,12 +450,12 @@ fn spawn_tap_tasks(
         // one pass, and the writer re-awaits writability only when the
         // device actually refuses. The queue lives across passes, so
         // a burst costs no allocation.
-        let mut queue: Vec<(Vec<u8>, VnetHeader)> = Vec::with_capacity(TAP_WRITE_BUDGET);
-        while let Some(frame) = writer_rx.recv().await {
-            queue.push(frame);
+        let mut queue: Vec<InterfaceFrame> = Vec::with_capacity(TAP_WRITE_BUDGET);
+        while let Some(batch) = writer_rx.recv().await {
+            queue.extend(batch);
             while queue.len() < TAP_WRITE_BUDGET {
                 match writer_rx.try_recv() {
-                    Ok(frame) => queue.push(frame),
+                    Ok(batch) => queue.extend(batch),
                     Err(_) => break,
                 }
             }

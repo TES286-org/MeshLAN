@@ -104,10 +104,10 @@ async fn run_once(port_a: u16, port_b: u16, frames: usize, frame: &[u8]) -> f64 
     while Instant::now() < deadline {
         a.kernel
             .frames_tx
-            .send((
+            .send(vec![(
                 frame::build(MAC_B, MAC_A, frame::ETHERTYPE_IPV4, b"warm"),
                 VnetHeader::ZERO,
-            ))
+            )])
             .await
             .expect("feed A's interface");
         if let Ok(Some(_)) =
@@ -131,7 +131,7 @@ async fn run_once(port_a: u16, port_b: u16, frames: usize, frame: &[u8]) -> f64 
         tokio::spawn(async move {
             for _ in 0..frames {
                 frames_tx
-                    .send((frame.clone(), VnetHeader::ZERO))
+                    .send(vec![(frame.clone(), VnetHeader::ZERO)])
                     .await
                     .expect("feed A's interface");
             }
@@ -147,8 +147,8 @@ async fn run_once(port_a: u16, port_b: u16, frames: usize, frame: &[u8]) -> f64 
         )
         .await
         {
-            Ok(Some(_)) => {
-                delivered += 1;
+            Ok(Some(batch)) => {
+                delivered += batch.len();
                 last_delivery = Instant::now();
             }
             Ok(None) | Err(_) => break,

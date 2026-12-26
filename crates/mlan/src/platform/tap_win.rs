@@ -49,7 +49,7 @@ use mlan_core::frame::VnetHeader;
 use mlan_core::{frame, IpNet, Mac};
 
 use super::capacity;
-use super::{InterfaceIo, NeighborCommand};
+use super::{FrameBatch, InterfaceIo, NeighborCommand};
 
 /// The class key the adapter instances of the network class live
 /// under: `ADAPTER_KEY` of `src/tap-windows.h` (tap-windows6).
@@ -644,8 +644,8 @@ fn device_path(guid: &str) -> String {
 /// Wire the adapter device into the daemon's channel plumbing.
 fn spawn_tap_tasks(device: TapDevice, name: String, mac: Mac) -> anyhow::Result<InterfaceIo> {
     let device = Arc::new(device);
-    let (frames_tx, frames) = mpsc::channel::<(Vec<u8>, VnetHeader)>(capacity::FRAMES);
-    let (writer, mut writer_rx) = mpsc::channel::<(Vec<u8>, VnetHeader)>(capacity::WRITER);
+    let (frames_tx, frames) = mpsc::channel::<FrameBatch>(capacity::FRAMES);
+    let (writer, mut writer_rx) = mpsc::channel::<FrameBatch>(capacity::WRITER);
     let (neighbors, mut neighbors_rx) = mpsc::channel::<NeighborCommand>(capacity::NEIGHBORS);
     // The adapter's MAC is one the driver itself generated or the
     // daemon set through the registry keyword, so no sender ever
@@ -683,7 +683,10 @@ fn spawn_tap_tasks(device: TapDevice, name: String, mac: Mac) -> anyhow::Result<
                     return;
                 }
                 let frame = buffer[..read as usize].to_vec();
-                if frames_tx.blocking_send((frame, VnetHeader::ZERO)).is_err() {
+                if frames_tx
+                    .blocking_send(vec![(frame, VnetHeader::ZERO)])
+                    .is_err()
+                {
                     return;
                 }
             }
@@ -696,21 +699,23 @@ fn spawn_tap_tasks(device: TapDevice, name: String, mac: Mac) -> anyhow::Result<
     std::thread::Builder::new()
         .name("mlan-tap-write".into())
         .spawn(move || {
-            while let Some((frame, _)) = writer_rx.blocking_recv() {
-                let mut written = 0u32;
-                let ok = unsafe {
-                    WriteFile(
-                        writer_device.handle,
-                        frame.as_ptr().cast(),
-                        u32::try_from(frame.len()).expect("the frame fits a u32"),
-                        std::ptr::from_mut(&mut written),
-                        std::ptr::null_mut(),
-                    )
-                };
-                if ok == 0 {
-                    let error = unsafe { GetLastError() };
-                    warn!(error, "the TAP write failed");
-                    return;
+            while let Some(batch) = writer_rx.blocking_recv() {
+                for (frame, _) in batch {
+                    let mut written = 0u32;
+                    let ok = unsafe {
+                        WriteFile(
+                            writer_device.handle,
+                            frame.as_ptr().cast(),
+                            u32::try_from(frame.len()).expect("the frame fits a u32"),
+                            std::ptr::from_mut(&mut written),
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if ok == 0 {
+                        let error = unsafe { GetLastError() };
+                        warn!(error, "the TAP write failed");
+                        return;
+                    }
                 }
             }
         })
