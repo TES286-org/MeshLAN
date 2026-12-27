@@ -85,8 +85,9 @@ pub async fn run(networks: Vec<Network>) -> anyhow::Result<()> {
         let merged = sockets.giant_supported();
         if giant_path_enabled(wants_giant, network.config.interface.offload, merged) {
             network.config.underlay.giant = true;
-            warn!(
-                "the giant path seals each super-frame as one UDP-GSO datagram; a lost segment discards the whole frame, so use it only on lossless or very low-loss underlays"
+            info!(
+                "the giant path seals each super-frame as one segmented burst; \
+                 one lost segment is recovered through the parity, two lose the frame"
             );
         } else if wants_giant {
             warn!(

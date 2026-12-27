@@ -10,6 +10,8 @@
 //!
 //! - [`frame`] parses and builds Ethernet frames and their compressed
 //!   form.
+//! - [`burst`] segments a giant data packet into runs the underlay
+//!   carries and one parity segment recovers.
 //! - [`arp`] and [`ndp`] answer ARP and NDP questions from the
 //!   neighbour cache.
 //! - [`wire`] encodes and decodes the two handshake messages.
@@ -21,6 +23,7 @@
 //!   [`engine::Action`] values.
 
 pub mod arp;
+pub mod burst;
 pub mod config;
 pub mod crypto;
 pub mod engine;

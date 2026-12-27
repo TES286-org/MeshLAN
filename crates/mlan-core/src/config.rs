@@ -80,16 +80,35 @@ impl NodeConfig {
     }
 
     /// The largest overlay MTU the giant path serves: the largest
-    /// header budget in use and the giant headroom, subtracted from
-    /// the largest IP datagram. The headroom keeps the largest giant
-    /// datagram below the 16-bit length boundary, where aggregation
-    /// layers between the two ends refuse datagrams silently. See
-    /// `GIANT_PATH_HEADROOM`.
+    /// sealed burst one underlay family in use accepts, minus what
+    /// the frame's own header spends. A giant packet travels as a
+    /// segmented burst — see `burst` — whose parity segment and
+    /// per-segment headers shrink the budget the frame payload fills;
+    /// the stride the underlay MTU leaves sets how much they cost.
+    /// The giant headroom keeps the largest merged datagram below the
+    /// 16-bit length boundary, where aggregation layers between the
+    /// two ends refuse datagrams silently. See `GIANT_PATH_HEADROOM`
+    /// and `burst::layout`.
     pub fn giant_overlay_mtu(&self) -> u16 {
-        let budget = self
-            .header_budget_in_use()
-            .unwrap_or(crate::OFFLOAD_OVERLAY_HEADER_BUDGET_V4);
-        crate::MAX_IP_DATAGRAM.saturating_sub(budget + crate::GIANT_PATH_HEADROOM)
+        let datagram_budget = usize::from(crate::MAX_IP_DATAGRAM - crate::GIANT_PATH_HEADROOM);
+        let mut cap = None;
+        for addr in self.underlay_addresses() {
+            let headers: u16 = match addr {
+                IpAddr::V4(_) => 20 + 8,
+                IpAddr::V6(_) => 40 + 8,
+            };
+            let stride = self.underlay.mtu.saturating_sub(headers);
+            let budget = crate::burst::sealed_budget(
+                stride,
+                datagram_budget.saturating_sub(usize::from(headers)),
+            );
+            // The offload form spends the most over the frame payload:
+            // the marker, the virtio net header, the `EtherType`, and
+            // the tag.
+            let family_cap = u16::try_from(budget.saturating_sub(29)).unwrap_or(0);
+            cap = Some(cap.map_or(family_cap, |cap: u16| cap.min(family_cap)));
+        }
+        cap.unwrap_or(0)
     }
 
     /// The largest header budget over the underlay addresses this node
@@ -308,32 +327,53 @@ mod tests {
     }
 
     #[test]
-    fn the_giant_cap_keeps_headroom_below_the_ip_limit() {
+    fn the_giant_cap_fits_the_largest_burst_under_the_ip_limit() {
         let mut config = config(
             vec![IpAddr::V4(Ipv4Addr::UNSPECIFIED)],
             vec![Some(v4_endpoint())],
         );
         config.interface.offload = true;
-        assert_eq!(
-            config.giant_overlay_mtu(),
-            crate::MAX_IP_DATAGRAM
-                - crate::OFFLOAD_OVERLAY_HEADER_BUDGET_V4
-                - crate::GIANT_PATH_HEADROOM
+        let cap = config.giant_overlay_mtu();
+        let stride = 1500 - 28;
+        // A full-MTU offload frame seals to the cap plus its own
+        // header overhead, and the burst it travels as stays below
+        // the 16-bit length boundary minus the giant headroom.
+        let sealed = usize::from(cap) + 29;
+        let layout = crate::burst::layout(sealed, stride).expect("the cap bursts");
+        assert!(
+            layout.burst_len + 28
+                <= usize::from(crate::MAX_IP_DATAGRAM) - usize::from(crate::GIANT_PATH_HEADROOM)
+        );
+        // One byte more of MTU crosses the budget.
+        let beyond = crate::burst::layout(sealed + 1, stride).expect("one more bursts too");
+        assert!(
+            beyond.burst_len + 28
+                > usize::from(crate::MAX_IP_DATAGRAM) - usize::from(crate::GIANT_PATH_HEADROOM)
         );
     }
 
     #[test]
     fn the_giant_cap_of_the_v6_family_stays_below_the_ip_limit() {
-        let mut config = config(
+        let mut v6 = config(
             vec![IpAddr::V6(Ipv6Addr::UNSPECIFIED)],
             vec![Some(v6_endpoint())],
         );
-        config.interface.offload = true;
-        assert_eq!(
-            config.giant_overlay_mtu(),
-            crate::MAX_IP_DATAGRAM
-                - crate::OFFLOAD_OVERLAY_HEADER_BUDGET_V6
-                - crate::GIANT_PATH_HEADROOM
+        v6.interface.offload = true;
+        let cap = v6.giant_overlay_mtu();
+        let stride = 1500 - 48;
+        let sealed = usize::from(cap) + 29;
+        let layout = crate::burst::layout(sealed, stride).expect("the cap bursts");
+        assert!(
+            layout.burst_len + 48
+                <= usize::from(crate::MAX_IP_DATAGRAM) - usize::from(crate::GIANT_PATH_HEADROOM)
         );
+        // The smaller stride of the IPv6 underlay costs more headers,
+        // so the v6 cap sits below the v4 one.
+        let mut v4 = config(
+            vec![IpAddr::V4(Ipv4Addr::UNSPECIFIED)],
+            vec![Some(v4_endpoint())],
+        );
+        v4.interface.offload = true;
+        assert!(v6.giant_overlay_mtu() < v4.giant_overlay_mtu());
     }
 }

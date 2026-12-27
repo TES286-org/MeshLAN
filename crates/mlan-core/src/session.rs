@@ -48,6 +48,24 @@ impl Role {
             Role::Responder => &keys.initiate,
         }
     }
+
+    /// The key this node authenticates burst segment headers with
+    /// under this role.
+    fn send_segment_key(self, keys: &SessionKeys) -> &crypto::SegmentKey {
+        match self {
+            Role::Initiator => &keys.initiate_segments,
+            Role::Responder => &keys.respond_segments,
+        }
+    }
+
+    /// The key this node verifies burst segment headers with under
+    /// this role.
+    fn recv_segment_key(self, keys: &SessionKeys) -> &crypto::SegmentKey {
+        match self {
+            Role::Initiator => &keys.respond_segments,
+            Role::Responder => &keys.initiate_segments,
+        }
+    }
 }
 
 /// One established session.
@@ -146,6 +164,34 @@ impl Session {
     ) -> Option<T> {
         self.recv
             .try_open(self.role.recv_key(&self.keys), packet, deliver)
+    }
+
+    /// The key that verifies the burst segment headers of this
+    /// session's incoming direction.
+    pub fn recv_segment_key(&self) -> &crypto::SegmentKey {
+        self.role.recv_segment_key(&self.keys)
+    }
+
+    /// Wrap one sealed packet into the segmented burst form of the
+    /// giant path, in segments of `stride` bytes. Returns `None` when
+    /// no lawful burst holds the packet; `burst::layout` states the
+    /// laws.
+    ///
+    /// The burst id derives from the handshake token and the send
+    /// counter, so every burst of the session names a different one
+    /// and two sessions never meet on the same id.
+    pub fn wrap_burst(&mut self, sealed: &[u8], stride: u16) -> Option<Vec<u8>> {
+        let id = self.burst_id();
+        crate::burst::build(self.role.send_segment_key(&self.keys), sealed, stride, id)
+    }
+
+    /// The id of the burst this session seals next: the handshake
+    /// token mixed with the send counter, which names every packet of
+    /// the direction once.
+    fn burst_id(&self) -> u32 {
+        let mut base = [0u8; 4];
+        base.copy_from_slice(&self.token[..4]);
+        u32::from_be_bytes(base).wrapping_add(u32::try_from(self.send_counter).unwrap_or(0))
     }
 
     /// The highest counter this session has decrypted, for tests and
@@ -276,7 +322,6 @@ impl RecvWindow {
             .expect("the accepted counter sits inside the window");
         self.used |= 1 << index;
     }
-
 }
 
 /// The candidate counters of one window, in the order to try them:
@@ -425,10 +470,13 @@ mod tests {
             csum_start: 20,
             csum_offset: 16,
         };
+        let segment_key = crypto::SegmentKey::new(&[0x42u8; 32]);
         let mut session = Session::new(
             SessionKeys {
                 initiate: traffic_key.clone(),
                 respond: traffic_key,
+                initiate_segments: segment_key.clone(),
+                respond_segments: segment_key,
             },
             Role::Initiator,
             [0u8; crate::sizes::TOKEN],

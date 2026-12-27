@@ -665,6 +665,101 @@ fn tcp_super_frame(dst: Mac, src: Mac, body: &[u8]) -> Vec<u8> {
     super_frame
 }
 
+/// One daemon configuration with the giant path on: an overlay MTU far
+/// beyond the derived one and the underlay flag the engine's giant
+/// form follows.
+#[cfg(target_os = "linux")]
+fn giant_node_config(port: u16, address: Ipv4Addr, peer: PeerConfig) -> NodeConfig {
+    let mut config = node_config(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)], port, address, peer);
+    config.interface.mtu = 60_500;
+    config.underlay.giant = true;
+    config
+}
+
+/// Start one daemon of the giant configuration on the loopback
+/// underlay with a mock interface.
+#[cfg(target_os = "linux")]
+fn start_giant_node(
+    port: u16,
+    address: Ipv4Addr,
+    mac: Mac,
+    secrets: NodeSecrets,
+    peer: PeerConfig,
+) -> Node {
+    let config = giant_node_config(port, address, peer);
+    let (io, kernel) = mock_interface(mac);
+    let sockets = SocketSet::bind(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], port, 1500)
+        .expect("bind the underlay sockets");
+    let handle = tokio::spawn(daemon::drive(config, secrets, io, sockets));
+    Node {
+        kernel_tx: kernel.frames_tx,
+        kernel_rx: kernel.written,
+        written: VecDeque::new(),
+        neighbors: kernel.neighbors_rx,
+        mac_tx: kernel.mac_tx,
+        handle,
+    }
+}
+
+/// A giant frame crosses the real socket path: the sender's burst
+/// leaves as one UDP-GSO datagram the kernel splits into wire-sized
+/// segments, and the receiver reassembles them — merged by the
+/// receive offload or one datagram each — into the one frame.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_giant_frame_crosses_as_a_burst_of_segments() {
+    let secrets_a = NodeSecrets::generate();
+    let secrets_b = NodeSecrets::generate();
+    let peer_of_b = PeerConfig {
+        id: secrets_b.identity(),
+        kem: secrets_b.kem_public().to_vec(),
+        endpoint: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 24796)),
+    };
+    let peer_of_a = PeerConfig {
+        id: secrets_a.identity(),
+        kem: secrets_a.kem_public().to_vec(),
+        endpoint: None,
+    };
+
+    let a = start_giant_node(24795, V4_A, MAC_A, secrets_a, peer_of_b);
+    let mut b = start_giant_node(24796, V4_B, MAC_B, secrets_b, peer_of_a);
+
+    // Bring the session up with unicast traffic first.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        a.feed(
+            frame::build(MAC_B, MAC_A, ETHERTYPE_IPV4, b"first"),
+            VNET_ZERO,
+        )
+        .await;
+        if let Ok(Some(_)) = tokio::time::timeout(Duration::from_millis(50), b.recv_written()).await
+        {
+            break;
+        }
+    }
+
+    // One giant frame: 60 KB of body, far beyond the wire budget,
+    // sealed whole and reassembled at the far side.
+    let body = vec![0xc3u8; 60_000];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut delivered = None;
+    while Instant::now() < deadline {
+        a.feed(frame::build(MAC_B, MAC_A, ETHERTYPE_IPV4, &body), VNET_ZERO)
+            .await;
+        if let Ok(Some((frame, _))) =
+            tokio::time::timeout(Duration::from_millis(50), b.recv_written()).await
+        {
+            delivered = Some(frame);
+            break;
+        }
+    }
+    let frame = delivered.expect("the giant frame arrives at B's interface");
+    assert_frame_payload(&frame, &body);
+
+    stop(&a);
+    stop(&b);
+}
+
 #[tokio::test]
 async fn a_daemon_survives_an_interface_mac_change() {
     let secrets_a = NodeSecrets::generate();

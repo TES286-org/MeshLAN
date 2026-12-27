@@ -25,9 +25,11 @@ pub const MSG_COOKIE_REPLY: u8 = 0x03;
 /// and the offload form. Version 3 added the two authentication tags
 /// of an initiation and the cookie reply that answers one. Version 4
 /// omits Ethernet padding and the FCS from the compressed payload, and
-/// rebuilds the minimum frame size on arrival. A handshake of one
-/// version refuses the other, so no session mixes them.
-pub const PROTOCOL_VERSION: u16 = 4;
+/// rebuilds the minimum frame size on arrival. Version 5 carries a
+/// giant data packet as a segmented burst with per-segment headers and
+/// one XOR parity segment. A handshake of one version refuses the
+/// other, so no session mixes them.
+pub const PROTOCOL_VERSION: u16 = 5;
 
 /// The address list of one side of a handshake.
 ///

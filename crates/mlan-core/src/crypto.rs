@@ -11,6 +11,7 @@
 
 use std::net::SocketAddr;
 
+use aes::cipher::block::BlockCipherEncrypt;
 use aes_gcm::aead::consts::U12;
 use aes_gcm::aead::inout::InOutBuf;
 use aes_gcm::aead::{AeadInOut, KeyInit, Tag};
@@ -34,6 +35,10 @@ mod labels {
     pub const INITIATE: &[u8] = b"MeshLAN-v1 initiate traffic";
     /// Traffic key of the responder's direction.
     pub const RESPOND: &[u8] = b"MeshLAN-v1 respond traffic";
+    /// Segment-header key of the initiator's direction.
+    pub const INITIATE_SEGMENT: &[u8] = b"MeshLAN-v1 initiate segment";
+    /// Segment-header key of the responder's direction.
+    pub const RESPOND_SEGMENT: &[u8] = b"MeshLAN-v1 respond segment";
     /// Confirmation MAC key.
     pub const CONFIRM: &[u8] = b"MeshLAN-v1 confirmation";
     /// The key of the address tag of an initiation.
@@ -262,11 +267,62 @@ pub struct SessionKeys {
     pub initiate: TrafficKey,
     /// The key this node encrypts with, when it was the responder.
     pub respond: TrafficKey,
+    /// The key that authenticates the burst segment headers this node
+    /// seals as the initiator; see [`burst`](crate::burst).
+    pub initiate_segments: SegmentKey,
+    /// The key that authenticates the burst segment headers this node
+    /// seals as the responder.
+    pub respond_segments: SegmentKey,
 }
 
 impl std::fmt::Debug for SessionKeys {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SessionKeys").finish_non_exhaustive()
+    }
+}
+
+/// A 256-bit AES key that authenticates the segment headers of a
+/// burst: one block encryption per header, the cheapest primitive
+/// the traffic key already pays for. The cipher never touches the
+/// segment payloads — the AES-GCM tag of the sealed packet the burst
+/// carries remains the only authenticator of the content — it covers
+/// the header fields alone, which makes a forged header as hard as
+/// guessing 64 bits of an AES output.
+#[derive(Clone)]
+pub struct SegmentKey {
+    cipher: aes::Aes256,
+}
+
+impl SegmentKey {
+    /// Build the key, and its key schedule, from raw bytes.
+    pub fn new(key: &[u8; sizes::AES_KEY]) -> SegmentKey {
+        SegmentKey {
+            cipher: aes::Aes256::new_from_slice(key).expect("the segment key length"),
+        }
+    }
+
+    /// The 8-byte tag of one burst segment header: the first block of
+    /// the header fields, zero-padded to the block size. The fields
+    /// of every segment of a burst are unique — the burst id alone
+    /// rules out repeats — so the block encryption is a function on
+    /// fresh inputs, and predicting its output on a new one is as
+    /// hard as AES itself.
+    pub fn header_tag(
+        &self,
+        fields: &[u8; crate::burst::FIELDS_LEN],
+    ) -> [u8; crate::burst::TAG_LEN] {
+        let mut block: aes::cipher::Block<aes::Aes256> = [0u8; 16].into();
+        block[..crate::burst::FIELDS_LEN].copy_from_slice(fields);
+        self.cipher.encrypt_block(&mut block);
+        let mut tag = [0u8; crate::burst::TAG_LEN];
+        tag.copy_from_slice(&block[..crate::burst::TAG_LEN]);
+        tag
+    }
+}
+
+impl std::fmt::Debug for SegmentKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SegmentKey").finish_non_exhaustive()
     }
 }
 
@@ -318,6 +374,14 @@ pub fn derive_session_keys(
     hk.expand(labels::RESPOND, &mut respond).expect("hkdf");
     let initiate = TrafficKey::new(&initiate);
     let respond = TrafficKey::new(&respond);
+    let mut initiate_segments = [0u8; sizes::AES_KEY];
+    hk.expand(labels::INITIATE_SEGMENT, &mut initiate_segments)
+        .expect("hkdf");
+    let initiate_segments = SegmentKey::new(&initiate_segments);
+    let mut respond_segments = [0u8; sizes::AES_KEY];
+    hk.expand(labels::RESPOND_SEGMENT, &mut respond_segments)
+        .expect("hkdf");
+    let respond_segments = SegmentKey::new(&respond_segments);
 
     let mut confirm_key = [0u8; sizes::AES_KEY];
     hk.expand(labels::CONFIRM, &mut confirm_key).expect("hkdf");
@@ -327,7 +391,15 @@ pub fn derive_session_keys(
     let mut confirm = [0u8; sizes::CONFIRM];
     confirm.copy_from_slice(&tag[..sizes::CONFIRM]);
 
-    (SessionKeys { initiate, respond }, confirm)
+    (
+        SessionKeys {
+            initiate,
+            respond,
+            initiate_segments,
+            respond_segments,
+        },
+        confirm,
+    )
 }
 
 /// The X25519 shared secret of an initiator completing a handshake.
