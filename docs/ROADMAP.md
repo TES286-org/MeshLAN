@@ -31,6 +31,13 @@ not scheduled; `docs/STATUS.md` records what is implemented.
   to the split.
 - **Path MTU adaptation.** Derive the overlay MTU from the observed
   path MTU rather than the configured assumption.
+- **Loss-resilient giant frames.** A giant data packet is sealed whole
+  and rides one UDP-GSO datagram, so one lost segment discards the
+  whole frame and costs the receiver a full candidate-window walk.
+  Options to evaluate: parity/FEC over the segments (one or two
+  erasures recovered for a few percent of bandwidth), or a loss
+  signal that falls the network back to split sub-frames when the
+  underlay loses segments.
 - **Receive-window resynchronization.** A loss burst wider than the
   forward window leaves the session's receive side silent until the
   next rekey; a resynchronization probe on total candidate failure

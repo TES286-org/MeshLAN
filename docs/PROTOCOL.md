@@ -484,6 +484,22 @@ layers between the two ends — veth merge, receive offloads, further
 encapsulation — refuse a datagram silently, in a place the two
 endpoints' own probes cannot see.
 
+A giant data packet is one sealed frame, so its UDP-GSO segments are
+not independently recoverable: if any segment is lost on the path, the
+receive offload hands the daemon partial datagrams instead of the
+whole packet — the bytes before the gap and the bytes after it — every
+candidate fails the AES-GCM tag, and the whole Ethernet frame is
+dropped. The failure is proportional to frame size: a 60 KB frame
+spans 41 segments of a 1500-byte path, so a 1% per-segment loss rate
+discards about one giant frame in three, while a plain 1.4 KB frame
+loses only itself. Each failed partial datagram also walks the full
+candidate window, up to `W_f + W_b` tag attempts over its bytes, and
+counts toward the endpoint's failure penalty, so a lossy giant path
+wastes CPU as well as bandwidth. Giant frames and the offload
+super-frame path therefore fit lossless or very low-loss underlays
+only; a lossy underlay should run plain frames (the derived MTU with
+offload off), which keep a loss to one small frame.
+
 A GSO super-frame on a node without the giant path travels split: the
 engine cuts the super-frame into sub-frames the path budget carries,
 and each sub-frame stands on the wire as a complete frame — the

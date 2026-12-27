@@ -6,6 +6,15 @@ versioning.
 
 ## Unreleased
 
+### Added
+
+- The daemon warns when the giant path is enabled that a lost UDP-GSO
+  segment discards the whole giant frame, and a protocol test pins the
+  partial-datagram failure: dropping any segment of a giant packet
+  leaves unopenable fragments and no delivered frame. The protocol,
+  configuration, and roadmap documents describe the loss amplification
+  and the plain-frame fallback for lossy underlays.
+
 ### Changed
 
 - The receive window keeps a bitmap of the counters each tag has

@@ -132,7 +132,10 @@ endpoint = "198.51.100.7:4700"
   to that size for the interface, and every node of the network must
   set the same mode. The value is bounded by the largest IP datagram
   minus the offload header budget and the giant headroom — 65350 over
-  IPv4, 65330 over IPv6 — and the daemon clamps anything larger.
+  IPv4, 65330 over IPv6 — and the daemon clamps anything larger. A
+  giant frame is sealed whole and rides one UDP-GSO datagram, so losing
+  any segment discards the whole frame; enable giant frames only on a
+  lossless or very low-loss underlay (see `docs/PROTOCOL.md`).
 - `offload` — whether the interface runs with the virtio net header
   and its offloads: checksum offload and TSO. Offload costs 11 bytes
   of the derived overlay MTU, which the marked form of a data packet
@@ -141,8 +144,11 @@ endpoint = "198.51.100.7:4700"
   the segment merge, a TSO super-frame takes the giant path as one
   data packet and the daemon caps the device's GSO size at the giant
   overlay MTU; a path without the merge splits each super-frame into
-  standalone frames. Off without it, the kernel computes checksums in
-  software and every frame travels in the unmarked form. The setting
+  standalone frames. A super-frame on the giant path is one sealed
+  frame, so losing any UDP-GSO segment discards the whole super-frame;
+  on a lossy underlay leave offload off instead. Off without it, the
+  kernel computes checksums in software and every frame travels in the
+  unmarked form. The setting
   must match across a network, because a node without the virtio mode
   cannot write a frame that carries offload metadata. A Linux-only
   setting: the devices of macOS and Windows carry no offloads, and the
