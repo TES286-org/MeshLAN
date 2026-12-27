@@ -897,6 +897,7 @@ dependencies = [
 name = "mlan-core"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "aes-gcm",
  "criterion",
  "ed25519-dalek",

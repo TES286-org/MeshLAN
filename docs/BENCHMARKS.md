@@ -105,8 +105,9 @@ size decides which one limits the daemon:
   the candidates before its own, which is why the candidate walk
   tries the counters nearest the expected one first and skips the
   counters the window has already accepted — the bitmap keeps one bit
-  per counter, and a re-delivered duplicate takes the second walk
-  over the accepted counters after the first pass fails. The micro
+  per counter, and a re-delivered duplicate fails the
+  unmarked candidates and is dropped: the window never tests a used
+  nonce twice. The micro
   benchmarks put the seal and the open of a full-MTU frame at the
   same order as one microsecond together, a per-core ceiling in the
   tens of gigabits per second of payload.
@@ -144,5 +145,18 @@ layer-3 devices of macOS and Windows one receive and one send per
 packet, all under the kernel's scheduling. The offload mode exists
 because of that floor: one TSO super-frame replaces dozens of
 per-frame pairs, and on a path that merges it rides the giant path
-with its size capped at what one data packet carries; on a path
+with its size capped at what one burst carries; on a path
 without the merge it splits into standalone frames.
+
+## The burst micro benchmarks
+
+The `burst` group of `crates/mlan-core/benches/throughput.rs` measures
+the giant form's own cost apart from the cipher: `build` wraps one
+sealed packet into the segmented form — the parity pass, the chunk
+copies, and one AES block per segment header — and `absorb` walks one
+merged datagram — a tag check per segment and a store per chunk into
+the sealed packet's own buffer. A 60 KB burst of a 1500-byte underlay
+builds in about 4.6 microseconds and absorbs in about 3.5, next to
+the roughly 40 microseconds of AES-GCM work the sealed packet itself
+costs at that size, so the form adds a fraction to the path it makes
+loss-resilient.

@@ -10,6 +10,7 @@ description = "MeshLAN protocol: framing, crypto, sessions, and engine"
 ml-kem = { version = "0.3", features = ["getrandom"] }
 ed25519-dalek = "3"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
+aes = "0.9"
 aes-gcm = "0.11"
 hkdf = "0.13"
 hmac = "0.13"

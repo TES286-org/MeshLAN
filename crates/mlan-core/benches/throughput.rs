@@ -6,6 +6,7 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use mlan_core::burst;
 use mlan_core::crypto::derive_session_keys;
 use mlan_core::session::{Role, Session};
 
@@ -175,11 +176,76 @@ fn bench_open_reordered(c: &mut Criterion) {
     group.finish();
 }
 
+/// The burst path of a giant packet: the sender wraps one sealed
+/// packet into the segmented form, and the receiver walks the merged
+/// datagram and stores every chunk the way the reassembly does. The
+/// sizes follow the giant traffic a 1500-byte underlay carries: a
+/// 60 KB frame — the ping size the kernel tests use — and the largest
+/// burst the giant overlay MTU serves.
+fn bench_burst(c: &mut Criterion) {
+    /// The wire budget of an IPv4 underlay of 1500 bytes.
+    const STRIDE: u16 = 1472;
+    const SIZES: [usize; 2] = [60_000, 62_970];
+
+    let key = mlan_core::crypto::SegmentKey::new(&[0x42u8; 32]);
+    let mut group = c.benchmark_group("burst");
+    for size in SIZES {
+        let payload = vec![0x5au8; size];
+        let (mut initiator, _) = session_pair();
+        let sealed = initiator.seal_frame(0x0800, &payload, None);
+        let layout = burst::layout(sealed.len(), STRIDE).expect("the benchmark size bursts");
+        group.throughput(Throughput::Bytes(sealed.len() as u64));
+
+        // The sender: one sealed packet in, the whole burst out.
+        group.bench_with_input(
+            BenchmarkId::new("build", sealed.len()),
+            &sealed,
+            |b, sealed| {
+                b.iter(|| black_box(burst::build(black_box(&key), black_box(sealed), STRIDE, 7)));
+            },
+        );
+
+        // The receiver: one merged datagram in, every chunk stored the
+        // way the reassembly stores it — a copy per chunk into the
+        // sealed packet's own buffer.
+        let burst = burst::build(&key, &sealed, STRIDE, 7).expect("the burst builds");
+        let chunk_len = layout.chunk_len();
+        group.bench_with_input(
+            BenchmarkId::new("absorb", sealed.len()),
+            &burst,
+            |b, burst| {
+                b.iter(|| {
+                    let mut buffer = vec![0u8; sealed.len()];
+                    let mut present = 0u64;
+                    black_box(burst::absorb_run(
+                        black_box(burst),
+                        black_box(&key),
+                        |_, index, chunk| {
+                            // The parity chunk holds no place in the
+                            // sealed packet; the reassembly keeps it
+                            // aside, which the count mirrors.
+                            if usize::from(index) >= layout.data_count {
+                                return;
+                            }
+                            let offset = usize::from(index) * chunk_len;
+                            buffer[offset..offset + chunk.len()].copy_from_slice(chunk);
+                            present |= 1 << index;
+                        },
+                    ));
+                    black_box((buffer, present));
+                });
+            },
+        );
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_copy,
     bench_seal,
     bench_open,
-    bench_open_reordered
+    bench_open_reordered,
+    bench_burst
 );
 criterion_main!(benches);

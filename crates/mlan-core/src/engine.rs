@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use tracing::{debug, info, trace};
 
+use crate::burst;
 use crate::crypto::{self, InitiatorSecrets, NodeSecrets, PeerKeys, ResponderSecrets, SessionKeys};
 use crate::frame::{self, EthFrameView};
 use crate::session::{Role, Session};
@@ -98,6 +99,18 @@ fn group_packet_len(payload_len: usize, vnet: &frame::VnetHeader) -> usize {
         + usize::from(!vnet.is_trivial()) * frame::VNET_HEADER_LEN
 }
 
+/// How many bursts one peer reassembles at once. A stream of giant
+/// frames under loss leaves an incomplete assembly behind until the
+/// tick drops it; the cap bounds what those hold, and a new burst
+/// evicts the oldest when the cap is full.
+const BURST_ASSEMBLIES: usize = 4;
+
+/// How long an incomplete burst waits for its missing segments
+/// before the tick drops it. The underlay reorders within one round
+/// trip almost always, and the counter window of the session bounds
+/// how late a straggler can still open.
+const BURST_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Tokens the responder remembers, to suppress duplicate and replayed
 /// initiations.
 const TOKEN_CACHE_CAPACITY: usize = 512;
@@ -142,6 +155,11 @@ pub struct Engine {
     our_mac: Mac,
     our_addresses: Vec<IpAddr>,
     peers: Vec<Peer>,
+    /// The bursts under reassembly, one queue per peer, parallel to
+    /// `peers`. The queues live outside `Peer` so a run's chunks
+    /// store into a queue while the session the run's headers
+    /// authenticate against stays borrowed.
+    bursts: Vec<Vec<BurstAssembly>>,
     mac_to_peer: HashMap<Mac, usize>,
     ip_to_mac: HashMap<IpAddr, Mac>,
     /// The underlay address of each peer, reversed, for the per-datagram
@@ -325,12 +343,16 @@ impl Engine {
                 rekey_at: Instant::now(),
             });
         }
+        let burst_queues = config.peers.len();
         Ok(Engine {
             our_addresses: config.interface.declared_addresses(),
             config,
             secrets,
             our_mac,
             peers,
+            bursts: std::iter::repeat_with(Vec::new)
+                .take(burst_queues)
+                .collect(),
             mac_to_peer: HashMap::new(),
             ip_to_mac: HashMap::new(),
             endpoint_peers,
@@ -401,6 +423,26 @@ impl Engine {
         if self.penalty_engaged(idx, now) {
             self.dispatch_control(now, from, bytes);
             return;
+        }
+        // The burst form first: a giant packet's segments carry a
+        // header a session key authenticates, which names them before
+        // any tag attempt — a merged burst never pays the candidate
+        // walk a bare datagram would. A datagram that parses as no
+        // burst — a data packet whose ciphertext happens to start
+        // with the magic byte — falls through to the data attempt.
+        if burst::looks_like_segment(bytes) {
+            match self.on_burst_datagram(idx, now, bytes) {
+                BurstOutcome::Delivered => {
+                    self.clear_data_failures(idx);
+                    return;
+                }
+                BurstOutcome::OpenFailed => {
+                    self.note_data_failure(idx, now);
+                    return;
+                }
+                BurstOutcome::Pending => return,
+                BurstOutcome::NotABurst => {}
+            }
         }
         if self.try_deliver_data(idx, bytes) {
             self.clear_data_failures(idx);
@@ -525,13 +567,13 @@ impl Engine {
             let Some(session) = self.peers[idx].session.as_mut() else {
                 return;
             };
-            let packet = session.seal_frame(eth.ethertype, eth.payload, Some(vnet));
+            let sealed = session.seal_frame(eth.ethertype, eth.payload, Some(vnet));
             debug!(
                 dst = frame::format_mac(&eth.dst),
                 to = %to,
                 "data packet sealed for the underlay"
             );
-            self.actions.push(Action::SendPacket { to, bytes: packet });
+            self.send_sealed(idx, to, sealed);
             return;
         }
         if !vnet.is_gso() {
@@ -611,11 +653,19 @@ impl Engine {
     /// Advance timers: pending retries, retry expiry, and the periodic
     /// re-handshake. The tick also reclaims the state the return-routability
     /// machinery tracks: cookies an initiator has forgotten, allowance
-    /// entries of sources gone quiet, and the one-second budget window.
+    /// entries of sources gone quiet, and the one-second budget window,
+    /// and drops the burst reassemblies whose segments never completed.
     pub fn on_tick(&mut self, now: Instant) {
         for idx in 0..self.peers.len() {
             self.step_pending(idx, now);
             self.step_rekey(idx, now);
+            self.bursts[idx].retain(|assembly| {
+                let fresh = now.duration_since(assembly.since) < BURST_TIMEOUT;
+                if !fresh {
+                    debug!(id = assembly.facts.id, "drop: burst reassembly timed out");
+                }
+                fresh
+            });
         }
         self.jar.prune(now);
         self.allowance
@@ -760,13 +810,13 @@ impl Engine {
             let Some(session) = self.peers[idx].session.as_mut() else {
                 continue;
             };
-            let packet = session.seal_group_frame(eth.dst, eth.ethertype, eth.payload, Some(vnet));
+            let sealed = session.seal_group_frame(eth.dst, eth.ethertype, eth.payload, Some(vnet));
             debug!(
                 dst = frame::format_mac(&eth.dst),
                 to = %to,
                 "group packet sealed for the underlay"
             );
-            self.actions.push(Action::SendPacket { to, bytes: packet });
+            self.send_sealed(idx, to, sealed);
         }
         if without_session {
             debug!(
@@ -777,26 +827,64 @@ impl Engine {
         }
     }
 
-    /// Whether a sealed packet reaches `to` as one datagram.
+    /// Whether a sealed packet reaches `to` as one burst on the
+    /// underlay.
     ///
     /// A packet within the underlay path budget always fits. A packet
-    /// beyond it fits only through the giant path: the underlay
-    /// socket segments it with UDP GSO and the path's receive offload
-    /// merges the segments back, which the daemon's start-up probe
-    /// verified for this node's underlay.
+    /// beyond it fits only through the giant form: the sealed packet
+    /// travels as a segmented burst — the underlay socket sends it
+    /// with UDP GSO (`UDP_SEGMENT`), which the kernel splits into
+    /// path-sized segments — whose merged datagram must stay below
+    /// the 16-bit IP length boundary with the giant headroom, and
+    /// which may span no more segments than the kernel's UDP-GSO
+    /// send accepts. The daemon's start-up probe records whether the
+    /// local underlay carries the segmented form at all.
     fn fits_wire(&self, to: SocketAddr, packet_len: usize) -> bool {
         let headers = match to.ip() {
             IpAddr::V4(_) => 20 + 8,
             IpAddr::V6(_) => 40 + 8,
         };
-        if packet_len + headers <= usize::from(self.config.underlay.mtu) {
+        let path_budget = usize::from(self.config.underlay.mtu).saturating_sub(headers);
+        if packet_len <= path_budget {
             return true;
         }
         if !self.config.underlay.giant {
             return false;
         }
-        let giant_budget = usize::from(crate::MAX_IP_DATAGRAM).saturating_sub(headers);
-        packet_len <= giant_budget
+        let datagram_budget = usize::from(crate::MAX_IP_DATAGRAM - crate::GIANT_PATH_HEADROOM)
+            .saturating_sub(headers);
+        let stride = u16::try_from(path_budget).expect("the wire budget fits the field");
+        burst::layout(packet_len, stride).is_some_and(|layout| layout.burst_len <= datagram_budget)
+    }
+
+    /// Queue one sealed data packet for `to`: a packet within the
+    /// path budget travels as its own datagram, and an oversized one
+    /// — the giant form — travels as the segmented burst the session
+    /// wraps it into. A packet no lawful burst holds is dropped,
+    /// which the `fits_wire` check upstream makes unreachable for
+    /// anything that reached this path.
+    fn send_sealed(&mut self, idx: usize, to: SocketAddr, sealed: Vec<u8>) {
+        let headers = match to.ip() {
+            IpAddr::V4(_) => 20 + 8,
+            IpAddr::V6(_) => 40 + 8,
+        };
+        let path_budget = usize::from(self.config.underlay.mtu).saturating_sub(headers);
+        if sealed.len() <= path_budget {
+            self.actions.push(Action::SendPacket { to, bytes: sealed });
+            return;
+        }
+        let stride = u16::try_from(path_budget).expect("the wire budget fits the field");
+        let Some(session) = self.peers[idx].session.as_mut() else {
+            return;
+        };
+        let Some(burst_bytes) = session.wrap_burst(&sealed, stride) else {
+            debug!(to = %to, "drop: no lawful burst holds the sealed packet");
+            return;
+        };
+        self.actions.push(Action::SendPacket {
+            to,
+            bytes: burst_bytes,
+        });
     }
 
     /// Decrypt one data packet under the session of peer `idx` and
@@ -811,6 +899,21 @@ impl Engine {
             trace!("drop: data packet shorter than an EtherType and a tag");
             return false;
         }
+        if self.open_data_packet(idx, packet) {
+            return true;
+        }
+        debug!(
+            peer = hex::encode(self.peers[idx].keys.id),
+            "drop: data packet failed every counter candidate"
+        );
+        false
+    }
+
+    /// Open one sealed data packet of the session of peer `idx` and
+    /// write the reconstructed frame to the interface. Returns
+    /// whether the packet was delivered; the plain receive path and
+    /// the burst reassembly share it.
+    fn open_data_packet(&mut self, idx: usize, packet: &mut [u8]) -> bool {
         let Some(peer_mac) = self.peers[idx].neighbor.as_ref().and_then(|n| n.mac) else {
             trace!("drop: peer declared no MAC to reconstruct the frame with");
             return false;
@@ -832,13 +935,89 @@ impl Engine {
                 vnet: decompressed.vnet.unwrap_or_default(),
             });
         });
-        if delivered.is_none() {
-            debug!(
-                peer = hex::encode(self.peers[idx].keys.id),
-                "drop: data packet failed every counter candidate"
-            );
-        }
         delivered.is_some()
+    }
+
+    /// Handle one datagram of the burst form from peer `idx`: walk
+    /// the run of segments it holds, verify every header against the
+    /// session's segment key, store the chunks in the reassembly
+    /// they name, and open the sealed packet once the run completes
+    /// it — every data chunk present, or one missing and the parity
+    /// at hand.
+    ///
+    /// A datagram whose leading header fails its tag or its fields is
+    /// no burst of this session — a data packet whose ciphertext
+    /// starts with the magic byte, most likely — and the caller falls
+    /// back to the data attempt. A run that stores chunks but
+    /// completes nothing stays pending: the reassembly waits for the
+    /// runs the loss split the burst into.
+    fn on_burst_datagram(&mut self, idx: usize, now: Instant, bytes: &mut [u8]) -> BurstOutcome {
+        let Some(session) = self.peers[idx].session.as_ref() else {
+            return BurstOutcome::NotABurst;
+        };
+        let key = session.recv_segment_key();
+        let mut stored = false;
+        let facts = burst::absorb_run(bytes, key, |facts, index, chunk| {
+            stored = true;
+            let assemblies = &mut self.bursts[idx];
+            if let Some(assembly) = assemblies
+                .iter_mut()
+                .find(|assembly| assembly.facts == *facts)
+            {
+                assembly.store(index, chunk);
+                return;
+            }
+            // A burst this queue holds no assembly for: the oldest
+            // leaves when the cap is full, and the new one takes its
+            // place.
+            while assemblies.len() >= BURST_ASSEMBLIES {
+                let oldest = assemblies
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, assembly)| assembly.since)
+                    .map(|(position, _)| position)
+                    .expect("the queue holds an assembly");
+                assemblies.remove(oldest);
+            }
+            assemblies.push(BurstAssembly::new(*facts, now));
+            assemblies
+                .last_mut()
+                .expect("the queue just grew")
+                .store(index, chunk);
+        });
+        let Some(facts) = facts else {
+            return BurstOutcome::NotABurst;
+        };
+        if !stored {
+            // The leading header verified but no chunk did: the run
+            // holds nothing worth an assembly.
+            return BurstOutcome::Pending;
+        }
+        let Some(position) = self.bursts[idx]
+            .iter()
+            .position(|assembly| assembly.facts == facts)
+        else {
+            return BurstOutcome::Pending;
+        };
+        if !self.bursts[idx][position].complete() {
+            return BurstOutcome::Pending;
+        }
+        let assembly = self.bursts[idx].remove(position);
+        debug!(
+            id = assembly.facts.id,
+            recovered = assembly.recovered,
+            "burst reassembled"
+        );
+        let mut sealed = assembly.buffer;
+        if self.open_data_packet(idx, &mut sealed) {
+            return BurstOutcome::Delivered;
+        }
+        debug!(
+            peer = hex::encode(self.peers[idx].keys.id),
+            id = facts.id,
+            "drop: reassembled burst failed every counter candidate"
+        );
+        BurstOutcome::OpenFailed
     }
 
     fn on_initiation(&mut self, now: Instant, from: SocketAddr, bytes: &[u8]) {
@@ -1092,6 +1271,10 @@ impl Engine {
                 Role::Initiator => self.config.session.handshake_period,
                 Role::Responder => self.config.session.responder_period(),
             };
+        // A fresh session means fresh counters and a fresh segment
+        // key; the bursts of the old one can neither open nor verify
+        // any more, so their reassemblies leave with it.
+        self.bursts[idx].clear();
         // A fresh session means fresh counters; whatever the old one's
         // endpoint failed belongs to it.
         self.clear_data_failures(idx);
@@ -1316,6 +1499,132 @@ impl Engine {
                 self.initiate(idx, now);
             }
         }
+    }
+}
+
+/// What one burst datagram left behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BurstOutcome {
+    /// The reassembly completed and the sealed packet opened; the
+    /// frame is on its way to the interface.
+    Delivered,
+    /// The reassembly completed but the sealed packet failed every
+    /// counter candidate: the content is nobody's.
+    OpenFailed,
+    /// Chunks were stored and the reassembly waits for more.
+    Pending,
+    /// The datagram is no burst of this session; the caller falls
+    /// back to the data attempt.
+    NotABurst,
+}
+
+/// One burst under reassembly: the sealed packet its chunks fill,
+/// the parity that covers a single hole, and the chunks that
+/// arrived.
+#[derive(Debug)]
+struct BurstAssembly {
+    /// The facts every segment header of the burst agreed on.
+    facts: burst::BurstFacts,
+    /// When the first chunk of the burst arrived.
+    since: Instant,
+    /// Whether completion needed the parity: a recovered chunk
+    /// arrived as no segment.
+    recovered: bool,
+    /// The sealed packet under construction: every data chunk lands
+    /// at its own offset.
+    buffer: Vec<u8>,
+    /// The parity chunk, when its segment arrived.
+    parity: Option<Vec<u8>>,
+    /// The data chunks that arrived, one bit each by chunk index.
+    present: u64,
+}
+
+impl BurstAssembly {
+    /// Build the assembly of one burst: an empty sealed packet and
+    /// no chunks. The facts come off a verified header, so they
+    /// describe a lawful burst.
+    fn new(facts: burst::BurstFacts, now: Instant) -> BurstAssembly {
+        BurstAssembly {
+            facts,
+            since: now,
+            recovered: false,
+            buffer: vec![0u8; usize::from(facts.sealed_len)],
+            parity: None,
+            present: 0,
+        }
+    }
+
+    /// The bytes one full chunk holds.
+    fn chunk_len(&self) -> usize {
+        usize::from(self.facts.stride) - burst::HEADER_LEN
+    }
+
+    /// Where chunk `index` lands in the sealed packet.
+    fn chunk_offset(&self, index: u8) -> usize {
+        usize::from(index) * self.chunk_len()
+    }
+
+    /// How many bytes of the sealed packet chunk `index` holds: a
+    /// full chunk, or the tail's remainder.
+    fn chunk_len_of(&self, index: u8) -> usize {
+        let sealed_len = usize::from(self.facts.sealed_len);
+        (self.chunk_offset(index) + self.chunk_len()).min(sealed_len) - self.chunk_offset(index)
+    }
+
+    /// Store one chunk. A chunk the assembly already holds changes
+    /// nothing — the first copy stays — and a chunk of the wrong
+    /// length holds no place at all.
+    fn store(&mut self, index: u8, chunk: &[u8]) {
+        let count = self.facts.data_count;
+        if usize::from(index) < usize::from(count) {
+            if self.present & (1 << index) != 0 || chunk.len() != self.chunk_len_of(index) {
+                return;
+            }
+            let offset = self.chunk_offset(index);
+            self.buffer[offset..offset + chunk.len()].copy_from_slice(chunk);
+            self.present |= 1 << index;
+        } else if index == count && self.parity.is_none() && chunk.len() == self.chunk_len() {
+            self.parity = Some(chunk.to_vec());
+        }
+    }
+
+    /// Whether the sealed packet is whole: every data chunk present,
+    /// or exactly one missing and the parity at hand to rebuild it.
+    /// The parity covers the chunks padded to the full chunk length —
+    /// the tail's pad is zero — so the rebuild XORs the parity with
+    /// every present chunk and takes the missing one's bytes out of
+    /// it.
+    fn complete(&mut self) -> bool {
+        let count = u64::from(self.facts.data_count);
+        let mask = (1u64 << count) - 1;
+        if self.present == mask {
+            return true;
+        }
+        let missing = !self.present & mask;
+        if missing.count_ones() != 1 {
+            return false;
+        }
+        let Some(parity) = self.parity.as_ref() else {
+            return false;
+        };
+        let index = u8::try_from(missing.trailing_zeros()).expect("the index fits a byte");
+        let mut chunk = parity.clone();
+        for present in 0..self.facts.data_count {
+            if present == index || self.present & (1 << present) == 0 {
+                continue;
+            }
+            let offset = self.chunk_offset(present);
+            let len = self.chunk_len_of(present);
+            for (x, byte) in chunk.iter_mut().zip(&self.buffer[offset..offset + len]) {
+                *x ^= *byte;
+            }
+        }
+        let offset = self.chunk_offset(index);
+        let len = self.chunk_len_of(index);
+        self.buffer[offset..offset + len].copy_from_slice(&chunk[..len]);
+        self.present |= 1 << index;
+        self.recovered = true;
+        true
     }
 }
 

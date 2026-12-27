@@ -20,9 +20,9 @@ plans.
 - Implicit nonce counters with a forward and backward window. The
   receive window keeps a bitmap of the counters each tag has
   accepted: the candidate walk skips them, so a reordered packet pays
-  attempts only for the counters the session has not delivered, and a
-  re-delivered duplicate decrypts in a second walk over the accepted
-  counters after the first pass fails.
+  attempts only for the counters the session has not delivered, and
+  a re-delivered duplicate fails every candidate and is dropped —
+  the window never tests a used nonce twice.
 - Proxy ARP and proxy NDP answered from the handshake-declared
   neighbour cache; permanent kernel neighbour entries.
 - Broadcast and multicast frames other than neighbour discovery, in a
@@ -40,12 +40,17 @@ plans.
   header is nonzero travels in a marked form that carries the
   header, so checksum and GSO metadata reach the receiving kernel.
 - Giant frames: a data packet larger than the underlay path budget
-  travels through the UDP-GSO path when the underlay merges segments,
-  and a GSO super-frame splits into budget-sized sub-frames when it
-  does not. With the interface offloads on, a TSO super-frame takes
-  the giant path whenever the probe records the merge, even with the
-  derived MTU. A jumbo frame without GSO metadata on a path without
-  the merge is dropped, never fragmented.
+  travels as a segmented burst through the UDP-GSO path — a header
+  per segment that a session key authenticates, and one XOR parity
+  segment that recovers any single lost segment. The receiver
+  reassembles from whatever runs of segments arrive, merged by the
+  receive offload or one datagram each, so the delivery no longer
+  depends on the merge. A GSO super-frame splits into budget-sized
+  sub-frames on a node without the giant path. With the interface
+  offloads on, a TSO super-frame takes the giant path whenever the
+  probe records the merge, even with the derived MTU. A jumbo frame
+  without GSO metadata on a path without the merge is dropped, never
+  fragmented.
 - Lazy session establishment with rate-limited discovery triggers.
 - The per-datagram peer dispatch from an endpoint map whose entries
   the roaming paths keep current, with the walk as the fallback.

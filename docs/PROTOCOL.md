@@ -34,8 +34,10 @@ the protocol: the daemon drops such frames at the TAP device.
 
 Because the ciphertext of a data packet is uniform, its first byte can
 collide with a control discriminator, so dispatch follows the session:
-a packet from the address a session runs with is decrypted as data
-first, and only when every counter candidate fails does it go through
+a packet from the address a session runs with is tried as a burst
+segment first — its form carries a header tag a session key
+authenticates, which names it before any decryption — then decrypted
+as data, and only when every counter candidate fails does it go through
 control parsing. A periodic re-handshake arrives from that same
 address, which is why the control parsing runs after the failed data
 attempt rather than instead of it. A packet from any other address goes
@@ -85,7 +87,7 @@ configuration completes no handshake from either side.
  0                   1                   2                   3
  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
 +---------------+-----------------------------------------------+
-| type = 0x01   |              version = 4                     |
+| type = 0x01   |              version = 5                     |
 +---------------+-----------------------------------------------+
 |                                                               |
 |                 token (32 bytes, random)                      |
@@ -146,7 +148,7 @@ triggers resends the same signed bytes with the cookie tag filled.
  0                   1                   2                   3
  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
 +---------------+-----------------------------------------------+
-| type = 0x02   |              version = 4                      |
+| type = 0x02   |              version = 5                      |
 +---------------+-----------------------------------------------+
 |                 token (32 bytes, echoed from the initiation) |
 |                                                               |
@@ -246,7 +248,7 @@ and drops the initiation:
  0                   1                   2                   3
  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
 +---------------+-----------------------------------------------+
-| type = 0x03   |              version = 4                      |
+| type = 0x03   |              version = 5                      |
 +---------------+-----------------------------------------------+
 |                 token (32 bytes, echoed from the initiation) |
 |                                                               |
@@ -418,36 +420,38 @@ traffic takes the first candidate — then one step forward and one
 step backward alternating, `last + 2`, `last`, `last + 3`, `last - 1`,
 and so on, because a reordered packet lands within a few counters of
 the expected one. The forward walk covers reordering after loss up to
-`last + W_f`; the backward walk covers re-delivered duplicates down
-to `last - W_b + 1`; the backward window, the smaller, ends first and
-the forward walk continues to its end alone.
+`last + W_f`; the backward walk covers the counters below the highest
+that the window has not accepted — a reordered arrival that follows a
+newer one, or the re-delivery of a packet whose first copy was lost —
+down to `last - W_b + 1`; the backward window, the smaller, ends first
+and the forward walk continues to its end alone.
 
 The window also keeps one bit per counter — a bitmap of the counters
 a tag has already accepted, the shape the anti-replay window of
 RFC 4303 §3.4.3 keeps for the same purpose of recording what a tag
-accepted. The first pass of the guess skips the marked counters, so a
-packet that lands below the highest spends its attempts on the
-counters the session has not delivered instead of re-trying the ones
-it has. When every unmarked candidate fails, a second pass walks the
-marked ones from the highest downward, and a re-delivered duplicate
-decrypts there: the one arrival whose counter the first pass cannot
-name is the one the window already holds. The duplicate pays the
-unmarked pass first, which bounds its cost at the same window the
-forgeries below pay; the bitmap moves with the highest, and a counter
-the window slides past loses its bit and its duplicate coverage with
-it.
+accepted. The walk skips the marked counters, so a packet that lands
+below the highest spends its attempts on the counters the session
+has not delivered instead of re-trying the ones it has. When every
+unmarked candidate fails, the packet is dropped: the one arrival
+whose counter the walk cannot name is a re-delivered duplicate of a
+counter the window already accepted, and the window never tests a
+used nonce twice. The bitmap moves with the highest, and a counter
+the window slides past loses its bit and its duplicate coverage
+with it.
 
 A packet whose counter falls outside the window fails every candidate
-and is dropped. The default forward window is `W_f = 64` and the
-backward window is `W_b = 16`. Each tried candidate is one AES-GCM
-authentication attempt; a forged packet costs the receiver at most
-`W_f + W_b` attempts before the tag check rejects it.
+and is dropped the same way. The default forward window is `W_f = 64`
+and the backward window is `W_b = 16`. Each tried candidate is one
+AES-GCM authentication attempt; a forged packet costs the receiver at
+most `W_f + W_b` attempts before the tag check rejects it.
 
 A retransmission at the TCP level produces a new IP packet, a new
 frame, and therefore a new counter, so the backward window only has to
 cover true packet duplication on the underlay. The counter window
-accepts replayed packets by design: anti-replay is the job of upper
-layers, which carry their own sequence numbers and checksums.
+rejects replayed packets by design: a duplicate never reaches the
+interface, which rids the overlay of most re-delivery at the session
+layer, and anti-replay beyond that stays the job of upper layers,
+which carry their own sequence numbers and checksums.
 
 A packet whose first byte names no control message and whose data
 attempt fails every candidate costs the receiver the full window of
@@ -464,41 +468,111 @@ spares the receiver from burning the attempts on.
 ## Giant frames
 
 A data packet larger than the underlay path budget travels only
-through the giant path. The underlay socket sends it with UDP GSO
-(`UDP_SEGMENT`), which the kernel splits into path-sized datagrams;
-the underlay path's receive offload (`UDP_GRO`) merges the segments
-back before the receiver's socket sees one datagram, so one decrypt
-covers the whole frame. The daemon probes the underlay for the merge
-at start-up and records the result in the configuration the engine
-sees; a network whose nodes disagree about the giant capability
-drops its oversized frames on the nodes without it. With the
-interface offloads on, a TSO super-frame takes the giant path as one
-data packet whenever the probe records the merge, even when the
+through the giant path, as a burst: a sequence of wire-budget-sized
+segments the underlay socket sends with UDP GSO (`UDP_SEGMENT`) in
+one call, which the kernel splits into path-sized datagrams. Each
+segment carries a 20-byte header, and one extra segment carries the
+parity of the others, so the receiver reassembles the sealed packet
+from whatever segments arrive and recovers any single lost one. The
+daemon probes the underlay at start-up and records the result in the
+configuration the engine sees; a network whose nodes disagree about
+the giant capability drops its oversized frames on the nodes without
+it. With the interface offloads on, a TSO super-frame takes the giant
+path as one burst whenever the probe records the merge, even when the
 overlay MTU stays at the derived value; the device's GSO cap keeps
-the super-frame within the giant bound. The overlay MTU a giant
-network may set is bounded by the largest IP datagram minus the
-offload header budget and a headroom of 128 bytes: 65350 for an IPv4
-underlay, 65330 for IPv6. The headroom keeps the largest giant
-datagram below the 16-bit IP length boundary, where aggregation
-layers between the two ends — veth merge, receive offloads, further
-encapsulation — refuse a datagram silently, in a place the two
-endpoints' own probes cannot see.
+the super-frame within the giant bound.
 
-A giant data packet is one sealed frame, so its UDP-GSO segments are
-not independently recoverable: if any segment is lost on the path, the
-receive offload hands the daemon partial datagrams instead of the
-whole packet — the bytes before the gap and the bytes after it — every
-candidate fails the AES-GCM tag, and the whole Ethernet frame is
-dropped. The failure is proportional to frame size: a 60 KB frame
-spans 41 segments of a 1500-byte path, so a 1% per-segment loss rate
-discards about one giant frame in three, while a plain 1.4 KB frame
-loses only itself. Each failed partial datagram also walks the full
-candidate window, up to `W_f + W_b` tag attempts over its bytes, and
-counts toward the endpoint's failure penalty, so a lossy giant path
-wastes CPU as well as bandwidth. Giant frames and the offload
-super-frame path therefore fit lossless or very low-loss underlays
-only; a lossy underlay should run plain frames (the derived MTU with
-offload off), which keep a loss to one small frame.
+### The burst form
+
+The sender cuts the sealed packet into chunks of the wire budget
+minus the header — the exact size the kernel's UDP-GSO split uses, so
+every header lands on a segment boundary — and lays the segments out
+in wire order: the parity segment first, then the data segments, with
+the tail — the only segment that may be shorter than the stride —
+last, so the kernel's split places it at the end. Each segment header
+holds:
+
+```text
+0   magic 0x00            names the form; no control message starts
+                           with it and no EtherType's first byte
+                           reaches it
+1   scheme 0x01           one XOR parity segment
+2   stride                the full segment size, header included
+4   chunk index           0..k-1 names a data chunk, k the parity
+5   data chunk count k
+6   sealed length         the bytes of the sealed packet
+8   burst id              32 bits, fresh per burst of a session
+12  header tag            8 bytes, below
+20  chunk bytes           the payload of the segment
+```
+
+All integers are big-endian. The header tag is the first eight bytes
+of one AES-256 block over the twelve field bytes, zero-padded, under
+a per-direction key the handshake derives alongside the traffic keys
+(`crypto::SegmentKey`, labels "MeshLAN-v1 initiate segment" and
+"MeshLAN-v1 respond segment"). One block encryption covers a header,
+so the form names itself before any tag attempt: a data packet's
+ciphertext is uniform, so its first byte matches the magic once per
+256 packets, and the tag settles those. The chunks carry no
+authentication of their own — the AES-GCM tag of the sealed packet
+the reassembly rebuilds remains the only authenticator of the
+content, so a tampered chunk loses exactly the frame a dropped
+segment would, and an attacker gains nothing beyond what jamming the
+underlay already buys.
+
+The parity chunk is the XOR of every data chunk, the tail padded with
+zeros to the full chunk length. The burst id is the handshake token
+mixed with the send counter, so every burst of a session names a
+different one and two sessions never meet on the same id.
+
+### Loss behaviour
+
+A path that loses one segment of a burst loses nothing: the receiver
+holds the chunks that arrived, and the parity rebuilds the missing
+one — wherever it sat, the parity itself included, whose loss leaves
+every data chunk present. Two lost segments lose the frame: one XOR
+parity covers one erasure, and covering two needs coded parity over a
+larger field, which costs a per-byte multiply on every send and stays
+future work. The loss arithmetic: a 60 KB frame spans 42 data
+segments of a 1500-byte path, so a 1% per-segment loss rate discards
+about one frame in three without the parity and about one in sixteen
+with it; a plain 1.4 KB frame still loses only itself, so a lossy
+underlay serves small frames better than any giant form.
+
+The receiver never depends on the merge. The underlay path's receive
+offload (`UDP_GRO`) merges consecutive surviving segments into one
+datagram, and a loss splits the burst into a prefix run and a suffix
+run; a path that merges nothing delivers every segment as its own
+datagram. Each datagram walks its headers — one tag check per
+segment — and stores the chunks in the reassembly the burst id names;
+the walk knows where every header sits, so a segment whose header
+fails its tag skips that segment alone and the chunks around it still
+reassemble, with the parity covering the hole. The reassembly
+completes when every data chunk is present, or exactly one is missing
+and the parity arrived; it then opens as any data packet, through the
+same counter-window guess. A re-delivered segment changes nothing: a
+chunk the reassembly holds keeps its first copy.
+
+The state is bounded. Four bursts reassemble per peer; a new burst
+evicts the oldest when the cap is full, an incomplete reassembly
+leaves two seconds after its first chunk, and a session replacement
+clears the queue. A burst whose reassembly completes but whose sealed
+packet fails every counter candidate — content nobody authenticated,
+two segments swapped for forgeries — counts one failure of the
+endpoint's data-failure penalty, the same as any unopenable datagram.
+
+### Sizes
+
+The kernel's own limits size the form: one UDP-GSO send spans at most
+64 segments (`UDP_MAX_SEGMENTS` in `net/ipv4/udp.c`), and the whole
+burst — what a merging path reassembles into one datagram — must
+stay below the 16-bit IP length boundary with the giant headroom of
+128 bytes, where aggregation layers between the two ends refuse
+datagrams silently in a place the two endpoints' own probes cannot
+see. The parity segment and the per-segment headers therefore lower
+the overlay MTU a giant network may set: 62998 for an IPv4 underlay
+of 1500 bytes, 62979 for IPv6, both computed from the underlay MTU by
+`NodeConfig::giant_overlay_mtu`.
 
 A GSO super-frame on a node without the giant path travels split: the
 engine cuts the super-frame into sub-frames the path budget carries,
@@ -514,9 +588,9 @@ byte-stream protocol are free; a super-frame of any other GSO type,
 whose headers do not parse, or whose TCP header carries a SYN — a
 segment the kernel always sends alone — is dropped. A frame beyond
 the path budget without GSO metadata — a jumbo datagram of a non-TCP
-flow on a path without the merge — is dropped as well: carrying it
-would need IP fragmentation on the underlay, which hides a
-misconfigured MTU behind a performance cliff.
+flow on a path without the giant capability — is dropped as well:
+carrying it would need IP fragmentation on the underlay, which hides
+a misconfigured MTU behind a performance cliff.
 
 A loss burst wider than the forward counter window leaves the
 session's receive side silent — every later packet's counter lies

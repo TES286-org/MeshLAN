@@ -8,23 +8,38 @@ versioning.
 
 ### Added
 
-- The daemon warns when the giant path is enabled that a lost UDP-GSO
-  segment discards the whole giant frame, and a protocol test pins the
-  partial-datagram failure: dropping any segment of a giant packet
-  leaves unopenable fragments and no delivered frame. The protocol,
-  configuration, and roadmap documents describe the loss amplification
-  and the plain-frame fallback for lossy underlays.
+- Loss-resilient giant frames: a data packet beyond the underlay path
+  budget travels as a segmented burst — a 20-byte header per segment
+  that a per-direction session key authenticates with one AES block,
+  and one XOR parity segment — so the receiver reassembles from
+  whatever runs of segments arrive, merged by the receive offload or
+  one datagram each, and recovers any single lost segment. Two lost
+  segments lose the frame after a bounded wait: the reassembly holds
+  four bursts per peer, drops an incomplete one two seconds after its
+  first chunk, and clears with the session. The burst form names
+  itself before any tag attempt, so a merged burst never pays the
+  candidate walk, and a data packet whose ciphertext starts with the
+  magic byte falls through to the data attempt unchanged. The kernel
+  limits the form — at most 64 segments per UDP-GSO send, the whole
+  burst below the 16-bit IP length boundary with the giant headroom —
+  which lowers the giant overlay MTU cap to 62998 over an IPv4
+  underlay of 1500 bytes and 62979 over IPv6. The protocol version is
+  5, so peers on different versions complete no handshake and no
+  session mixes the forms.
+- An end-to-end test carries a 60 KB frame through two full daemon
+  loops over real UDP sockets as one burst.
 
 ### Changed
 
-- The receive window keeps a bitmap of the counters each tag has
-  accepted, and the candidate walk skips them. A packet that lands
-  below the highest spends its AES-GCM attempts on the counters the
-  session has not delivered instead of re-trying the accepted ones; a
-  re-delivered duplicate decrypts in a second walk over the accepted
-  counters, from the highest downward, after the first pass fails, so
-  the duplicate coverage the backward window documents stays. A
-  forged packet still costs at most the counters of the two windows.
+- The receive window drops re-delivered duplicates instead of
+  decrypting them. The bitmap of accepted counters keeps the
+  candidate walk off the counters the session has delivered, and a
+  packet that fails every unmarked candidate is dropped — the window
+  never tests a used nonce twice, a replayed packet reaches no
+  interface, and a duplicate costs the one walk a forgery pays
+  instead of a second walk over the accepted counters. Reordered
+  packets still open: their counters sit below the highest unmarked,
+  and the backward candidates cover them.
 - The interface offload mode takes the giant path for TSO super-frames
   whenever the underlay probe records the merge. The daemon caps the
   device's GSO size at the giant overlay MTU and seals the whole

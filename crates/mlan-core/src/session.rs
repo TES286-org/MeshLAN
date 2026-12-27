@@ -3,8 +3,9 @@
 //! Each direction of a session keeps a 64-bit counter that doubles as
 //! the AES-GCM nonce; the counter never travels on the wire. The
 //! receiver guesses it within a window, and a bitmap of the counters
-//! the window has already accepted keeps the guess off them. See
-//! `docs/PROTOCOL.md`.
+//! the window has already accepted keeps the guess off them, so a
+//! packet the window already delivered — a re-delivered duplicate —
+//! fails the guess and is dropped. See `docs/PROTOCOL.md`.
 
 use std::time::Instant;
 
@@ -45,6 +46,24 @@ impl Role {
         match self {
             Role::Initiator => &keys.respond,
             Role::Responder => &keys.initiate,
+        }
+    }
+
+    /// The key this node authenticates burst segment headers with
+    /// under this role.
+    fn send_segment_key(self, keys: &SessionKeys) -> &crypto::SegmentKey {
+        match self {
+            Role::Initiator => &keys.initiate_segments,
+            Role::Responder => &keys.respond_segments,
+        }
+    }
+
+    /// The key this node verifies burst segment headers with under
+    /// this role.
+    fn recv_segment_key(self, keys: &SessionKeys) -> &crypto::SegmentKey {
+        match self {
+            Role::Initiator => &keys.respond_segments,
+            Role::Responder => &keys.initiate_segments,
         }
     }
 }
@@ -147,6 +166,34 @@ impl Session {
             .try_open(self.role.recv_key(&self.keys), packet, deliver)
     }
 
+    /// The key that verifies the burst segment headers of this
+    /// session's incoming direction.
+    pub fn recv_segment_key(&self) -> &crypto::SegmentKey {
+        self.role.recv_segment_key(&self.keys)
+    }
+
+    /// Wrap one sealed packet into the segmented burst form of the
+    /// giant path, in segments of `stride` bytes. Returns `None` when
+    /// no lawful burst holds the packet; `burst::layout` states the
+    /// laws.
+    ///
+    /// The burst id derives from the handshake token and the send
+    /// counter, so every burst of the session names a different one
+    /// and two sessions never meet on the same id.
+    pub fn wrap_burst(&mut self, sealed: &[u8], stride: u16) -> Option<Vec<u8>> {
+        let id = self.burst_id();
+        crate::burst::build(self.role.send_segment_key(&self.keys), sealed, stride, id)
+    }
+
+    /// The id of the burst this session seals next: the handshake
+    /// token mixed with the send counter, which names every packet of
+    /// the direction once.
+    fn burst_id(&self) -> u32 {
+        let mut base = [0u8; 4];
+        base.copy_from_slice(&self.token[..4]);
+        u32::from_be_bytes(base).wrapping_add(u32::try_from(self.send_counter).unwrap_or(0))
+    }
+
     /// The highest counter this session has decrypted, for tests and
     /// logging.
     pub fn highest_received(&self) -> Option<u64> {
@@ -175,7 +222,7 @@ impl std::fmt::Debug for Session {
 /// and so on — because a reordered packet lands within a few counters
 /// of the expected one while a candidate far away is almost always a
 /// forgery. The walk covers the forward window for reordering after
-/// loss and the backward window for re-delivered duplicates, and
+/// loss and the backward window for counters the window marked, and
 /// nothing outside them.
 ///
 /// The bitmap keeps one bit per counter of the window, set only after
@@ -183,11 +230,12 @@ impl std::fmt::Debug for Session {
 /// of RFC 4303 §3.4.3 keeps for the same purpose of recording what a
 /// tag accepted. The walk skips the set bits, so a packet that lands
 /// below the highest spends its attempts on the counters the session
-/// has not delivered instead of re-trying the ones it has; when every
-/// cleared bit fails, the set ones are walked from the highest
-/// downward, which decrypts a re-delivered duplicate — the one arrival
-/// whose counter the first pass cannot name is the one the window
-/// already holds.
+/// has not delivered instead of re-trying the ones it has. A packet
+/// whose counter the window already accepted — a re-delivered
+/// duplicate — fails every unmarked candidate and is dropped: the
+/// window never tests a used nonce twice, which keeps a replayed
+/// packet from reaching the interface and spares the tag attempts a
+/// second walk over the accepted counters would spend.
 #[derive(Debug, Default)]
 struct RecvWindow {
     highest: Option<u64>,
@@ -212,7 +260,10 @@ impl RecvWindow {
     /// Decrypt the packet with the first candidate whose tag accepts
     /// it, in place, and hand the plaintext to `deliver`. A rejected
     /// candidate leaves the packet untouched for the next, so the
-    /// candidates share the packet's one copy.
+    /// candidates share the packet's one copy. A packet whose counter
+    /// the window already accepted fails every candidate — the walk
+    /// skips the marked counters — and returns `None`: the duplicate
+    /// is dropped without a second attempt over the accepted ones.
     fn try_open<T>(
         &mut self,
         key: &TrafficKey,
@@ -222,16 +273,6 @@ impl RecvWindow {
         for counter in self.candidates() {
             if let Some(opened) = crypto::open_data(key, counter, packet) {
                 self.note_accepted(counter);
-                return Some(deliver(opened));
-            }
-        }
-        // Every candidate the window has not accepted failed, so the
-        // packet is a re-delivery of a counter the window accepted, or
-        // no packet of this session. The accepted counters, nearest
-        // the highest first, hold the duplicates; the rest of the
-        // arrivals end at the drop.
-        for counter in self.accepted_descending() {
-            if let Some(opened) = crypto::open_data(key, counter, packet) {
                 return Some(deliver(opened));
             }
         }
@@ -255,6 +296,7 @@ impl RecvWindow {
 
     /// Whether the window already accepted `counter`. Counters below
     /// the base hold no bit, so they read as unused.
+    #[cfg(test)]
     fn is_used(&self, counter: u64) -> bool {
         counter
             .checked_sub(self.base)
@@ -279,15 +321,6 @@ impl RecvWindow {
             .checked_sub(base)
             .expect("the accepted counter sits inside the window");
         self.used |= 1 << index;
-    }
-
-    /// The accepted counters of the backward window, from the highest
-    /// downward — the order a re-delivered duplicate is nearest in.
-    fn accepted_descending(&self) -> AcceptedCounters<'_> {
-        AcceptedCounters {
-            window: self,
-            step: 0,
-        }
     }
 }
 
@@ -367,34 +400,6 @@ impl Iterator for Candidates {
     }
 }
 
-/// The accepted counters of the backward window, from the highest
-/// downward: the counters whose bits are set, the nearest first.
-struct AcceptedCounters<'a> {
-    window: &'a RecvWindow,
-    step: usize,
-}
-
-impl Iterator for AcceptedCounters<'_> {
-    type Item = u64;
-
-    fn next(&mut self) -> Option<u64> {
-        let highest = self.window.highest?;
-        let backward = usize::try_from(RECV_WINDOW_BACKWARD).expect("the window fits a usize");
-        while self.step < backward {
-            // A counter below zero ends the backward window; the
-            // counters below the base read unused anyway, so their
-            // bits stop the walk there.
-            let counter =
-                highest.checked_sub(u64::try_from(self.step).expect("the window fits a u64"))?;
-            self.step += 1;
-            if self.window.is_used(counter) {
-                return Some(counter);
-            }
-        }
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -465,10 +470,13 @@ mod tests {
             csum_start: 20,
             csum_offset: 16,
         };
+        let segment_key = crypto::SegmentKey::new(&[0x42u8; 32]);
         let mut session = Session::new(
             SessionKeys {
                 initiate: traffic_key.clone(),
                 respond: traffic_key,
+                initiate_segments: segment_key.clone(),
+                respond_segments: segment_key,
             },
             Role::Initiator,
             [0u8; crate::sizes::TOKEN],
@@ -524,13 +532,19 @@ mod tests {
     }
 
     #[test]
-    fn duplicates_are_accepted_below_the_highest() {
+    fn re_delivered_duplicates_are_dropped() {
+        // The window marks every counter a tag accepted, and the
+        // candidate walk skips the marked ones. A re-delivered
+        // duplicate therefore fails every candidate and is dropped
+        // instead of decrypting a second time: the session never
+        // tests a used nonce again, which replays no packet to the
+        // interface and spends no tag attempts on the delivery.
         let key = key();
         let mut window = RecvWindow::default();
         let mut first = sealed(&key, 5);
         open_sealed(&mut window, &key, &mut first, |_| ());
         let mut duplicate = sealed(&key, 5);
-        assert!(open_sealed_bool(&mut window, &key, &mut duplicate));
+        assert!(!open_sealed_bool(&mut window, &key, &mut duplicate));
         assert_eq!(window.highest, Some(5));
     }
 
@@ -647,22 +661,18 @@ mod tests {
         assert_eq!(&unused[..5], &[3, 4, 5, 1, 6]);
         assert!(!unused.contains(&0), "the accepted counter is skipped");
         assert!(!unused.contains(&2), "the accepted counter is skipped");
-        // The accepted counters walk from the highest downward, in
-        // the order a re-delivered duplicate is nearest in.
-        let accepted: Vec<u64> = window.accepted_descending().collect();
-        assert_eq!(accepted, vec![2, 0]);
     }
 
     #[test]
-    fn a_duplicate_arriving_after_other_packets_still_opens() {
+    fn a_duplicate_arriving_after_other_packets_is_dropped() {
         // The counters 5 and 7 are accepted, so a re-delivery of 5
-        // rides out the whole unused pass first — every candidate it
-        // holds fails — and decrypts in the second pass over the
-        // accepted counters.
+        // rides out the whole unused pass and dies there: every
+        // candidate it holds fails, and the window spends no attempt
+        // on the accepted counters.
         let key = key();
         let mut window = window_with(&[5, 7]);
         let mut duplicate = sealed(&key, 5);
-        assert!(open_sealed_bool(&mut window, &key, &mut duplicate));
+        assert!(!open_sealed_bool(&mut window, &key, &mut duplicate));
         assert_eq!(window.highest, Some(7));
     }
 
@@ -680,8 +690,12 @@ mod tests {
             !window.is_used(4),
             "a counter below the window holds no bit"
         );
-        let accepted: Vec<u64> = window.accepted_descending().collect();
-        assert_eq!(accepted, (5..=20).rev().collect::<Vec<u64>>());
+        // A duplicate of any accepted counter fails the walk: the
+        // bitmap keeps it off the candidates.
+        let key = key();
+        let mut window = window_with(&(0..=20).collect::<Vec<u64>>());
+        let mut duplicate = sealed(&key, 20);
+        assert!(!open_sealed_bool(&mut window, &key, &mut duplicate));
     }
 
     #[test]

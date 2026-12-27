@@ -354,7 +354,7 @@ fn tampered_and_foreign_packets_are_dropped() {
 }
 
 #[test]
-fn reordered_packets_arrive_and_replays_deliver_again() {
+fn reordered_packets_arrive_and_replays_are_dropped() {
     let mut pair = Pair::build();
     establish_session(&mut pair);
 
@@ -381,10 +381,12 @@ fn reordered_packets_arrive_and_replays_deliver_again() {
         assert_frame_payload(frame_bytes, payload);
     }
 
-    // A replayed packet is delivered again by design.
+    // A replayed packet is dropped: the counter window marked the
+    // counter its first delivery accepted, and no candidate names it
+    // again. The replay writes no frame and costs one window walk.
     pair.b.on_udp_packet(pair.now, ADDR_A, &mut replay);
     pair.drain_b();
-    assert_eq!(pair.frames_to_b.len(), 4);
+    assert_eq!(pair.frames_to_b.len(), 3);
 }
 
 #[test]
