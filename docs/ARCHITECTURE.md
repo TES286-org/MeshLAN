@@ -48,13 +48,14 @@ the whole means the path merges the segments (`UDP_GRO`), one segment
 means it does not. A send of a datagram larger than the wire budget
 segments it with `UDP_SEGMENT` regardless, so the wire datagrams stay
 within the path MTU; the merge decides whether the receiver sees one
-datagram or several. `mlan::daemon` records the probe result in the
-engine configuration before any traffic flows: a jumbo overlay MTU
-needs the merge, and with the interface offloads on a TSO super-frame
-takes the giant path whenever the probe records the merge. The startup
-order follows it: sockets bind before the interface opens, because
-the MTU and the giant flag the interface and the engine take depend
-on it.
+datagram or several, and the burst reassembly carries the frame
+either way — the merge is a receive cost, not a delivery condition.
+`mlan::daemon` records the probe result in the engine configuration
+before any traffic flows: a jumbo overlay MTU needs the merge, and
+with the interface offloads on a TSO super-frame takes the giant
+path whenever the probe records the merge. The startup order follows
+it: sockets bind before the interface opens, because the MTU and the
+giant flag the interface and the engine take depend on it.
 
 ## The engine
 
@@ -283,10 +284,13 @@ front of the frame — the reader strips it into the offload metadata
 the engine carries in the data packets — and every write takes it
 back through one `writev` call. A GSO frame the kernel hands over
 travels whole through the giant path when the underlay probe records
-the merge, or as the sub-frames of a split otherwise, both in
-`docs/PROTOCOL.md`; the receiving side writes each frame with the
-metadata it arrived with, and the kernel's receive offload merges
-the segments back.
+the merge — sealed as one burst of budget-sized segments whose
+headers the engine lays out at the stride the kernel's split uses —
+or as the sub-frames of a split otherwise, both in
+`docs/PROTOCOL.md`; the receiving side reassembles the burst —
+merged by the receive offload or one datagram per segment — opens
+the sealed packet, and writes each frame with the metadata it
+arrived with.
 
 The Windows and macOS builds compile the same daemon around the
 engine over their devices: macOS over the feth pair, Windows over

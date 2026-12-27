@@ -22,22 +22,23 @@ not scheduled; `docs/STATUS.md` records what is implemented.
 - **A peer-path merge probe.** The giant path probes the merge on the
   node's own address, and the local delivery always answers yes: the
   loopback segments nothing. A path between peers can refuse the
-  merge — the veth underlay of `scripts/bench.sh` does — and a giant
-  data packet then dies as segments no receiver recombines, which the
-  giant row of the overlay benchmark measures as the collapse it is;
-  the offload mode carries its TSO super-frames the same way, so it
-  shares the probe. A probe the peers exchange at handshake would
-  measure the path in use, and a refusal could fall the network back
-  to the split.
+  merge — the veth underlay of `scripts/bench.sh` does — and the
+  burst reassembly carries the frame anyway, one datagram per
+  segment, so a refusal now costs receive events instead of the
+  frame. The probe still gates the giant path, because a burst
+  without the merge costs a receive event per segment; a probe the
+  peers exchange at handshake would measure the path in use, and a
+  refusal could fall the network back to the split.
 - **Path MTU adaptation.** Derive the overlay MTU from the observed
   path MTU rather than the configured assumption.
-- **Loss-resilient giant frames.** A giant data packet is sealed whole
-  and rides one UDP-GSO datagram, so one lost segment discards the
-  whole frame and costs the receiver a full candidate-window walk.
-  Options to evaluate: parity/FEC over the segments (one or two
-  erasures recovered for a few percent of bandwidth), or a loss
-  signal that falls the network back to split sub-frames when the
-  underlay loses segments.
+- **Two-erasure parity for giant bursts.** One XOR parity segment
+  recovers any single lost segment of a burst; two lost segments
+  lose the frame. A second parity over GF(256) — two erasures
+  recovered for another segment of bandwidth — needs a per-byte
+  multiply on every giant send and a per-byte solve on the recovery,
+  where the XOR parity costs one pass; the burst header already
+  carries the scheme, so a second parity is a sender and receiver
+  change alone.
 - **Receive-window resynchronization.** A loss burst wider than the
   forward window leaves the session's receive side silent until the
   next rekey; a resynchronization probe on total candidate failure
