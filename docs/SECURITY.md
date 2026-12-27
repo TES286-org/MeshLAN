@@ -38,10 +38,13 @@ into the overlay.
 
 ## What the protocol does not guarantee
 
-- **Anti-replay.** The counter window accepts any counter within the
-  window, including old ones. TCP, QUIC, and every protocol above IP
-  carry their own anti-replay machinery; the protocol counts on that
-  and skips the bytes an anti-replay window would cost.
+- **Anti-replay beyond a delivered packet.** The counter window drops
+  a re-delivered duplicate — a counter a tag already accepted never
+  opens again — but a captured packet whose counter the window never
+  accepted, because its first copy was lost, still opens while the
+  window covers it. TCP, QUIC, and every protocol above IP carry
+  their own anti-replay machinery; the protocol counts on that and
+  skips the bytes an anti-replay window would cost.
 - **Traffic analysis resistance.** Packet sizes and timing are
   visible on the underlay; only the payload is hidden.
 - **Denial-of-service resistance beyond the handshake path.** The
@@ -66,7 +69,10 @@ properties:
   headerless nonce. Thirty-two such packets from one endpoint
   engage a one-second penalty that skips the data attempt, a fresh
   handshake ends the penalty at once, and one delivered packet
-  clears the count.
+  clears the count. A forged burst segment costs one AES block —
+  its header tag — before it falls to the same data attempt, and a
+  completed reassembly whose sealed packet opens as nothing counts
+  one failure of the same penalty.
 - An initiation from a source that names no valid cookie costs the
   responder one HMAC (the address tag), and past the source's
   allowance buys a cookie reply instead of a signature check, an
