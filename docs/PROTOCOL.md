@@ -471,34 +471,41 @@ A data packet larger than the underlay path budget travels only
 through the giant path, as a burst: a sequence of wire-budget-sized
 segments the underlay socket sends with UDP GSO (`UDP_SEGMENT`) in
 one call, which the kernel splits into path-sized datagrams. Each
-segment carries a 20-byte header, and one extra segment carries the
-parity of the others, so the receiver reassembles the sealed packet
-from whatever segments arrive and recovers any single lost one. The
-daemon probes the underlay at start-up and records the result in the
-configuration the engine sees; a network whose nodes disagree about
-the giant capability drops its oversized frames on the nodes without
-it. With the interface offloads on, a TSO super-frame takes the giant
-path as one burst whenever the probe records the merge, even when the
-overlay MTU stays at the derived value; the device's GSO cap keeps
-the super-frame within the giant bound.
+segment carries a 20-byte header, and parity segments adapt to the
+number of data chunks: a short burst adds one XOR parity, a medium
+one two EVENODD parities, and a long one four EVENODD parities over
+two interleaved groups. The receiver reassembles the sealed packet
+from whatever segments arrive and rebuilds the lost chunks each
+group's surviving parity covers. The daemon probes the underlay at
+start-up and records the result in the configuration the engine
+sees; a network whose nodes disagree about the giant capability drops
+its oversized frames on the nodes without it. With the interface
+offloads on, a TSO super-frame takes the giant path as one burst
+whenever the probe records the merge, even when the overlay MTU stays
+at the derived value; the device's GSO cap keeps the super-frame
+within the giant bound.
 
 ### The burst form
 
 The sender cuts the sealed packet into chunks of the wire budget
 minus the header — the exact size the kernel's UDP-GSO split uses, so
 every header lands on a segment boundary — and lays the segments out
-in wire order: the parity segment first, then the data segments, with
-the tail — the only segment that may be shorter than the stride —
-last, so the kernel's split places it at the end. Each segment header
-holds:
+in wire order: the parity segments in slot order first, then the data
+segments, with the tail — the only segment that may be shorter than
+the stride — last, so the kernel's split places it at the end. Each
+segment header holds:
 
 ```text
 0   magic 0x00            names the form; no control message starts
                            with it and no EtherType's first byte
                            reaches it
-1   scheme 0x01           one XOR parity segment
+1   scheme                parity count and layout:
+                           0x01 one XOR parity
+                           0x02 two EVENODD parities, one group
+                           0x04 four EVENODD parities, two groups
 2   stride                the full segment size, header included
-4   chunk index           0..k-1 names a data chunk, k the parity
+4   chunk index           0..k-1 names a data chunk; k+s names the
+                           parity segment in slot s (0 <= s < r)
 5   data chunk count k
 6   sealed length         the bytes of the sealed packet
 8   burst id              32 bits, fresh per burst of a session
@@ -506,9 +513,17 @@ holds:
 20  chunk bytes           the payload of the segment
 ```
 
-All integers are big-endian. The header tag is the first eight bytes
-of one AES-256 block over the twelve field bytes, zero-padded, under
-a per-direction key the handshake derives alongside the traffic keys
+All integers are big-endian. The scheme is fixed by the data chunk
+count: 1 to 14 chunks use one XOR parity (`r = 1`), 15 to 42 use two
+EVENODD parities (`r = 2`), and 43 to 60 use four EVENODD parities
+(`r = 4`); larger counts are refused. Every burst therefore spans at
+most 64 segments. A parity segment's slot is its wire position among
+the parity segments, and its header index is `k + slot`; data chunk
+`i` has wire position `r + i`.
+
+The header tag is the first eight bytes of one AES-256 block over the
+twelve field bytes, zero-padded, under a per-direction key the
+handshake derives alongside the traffic keys
 (`crypto::SegmentKey`, labels "MeshLAN-v1 initiate segment" and
 "MeshLAN-v1 respond segment"). One block encryption covers a header,
 so the form names itself before any tag attempt: a data packet's
@@ -520,46 +535,109 @@ content, so a tampered chunk loses exactly the frame a dropped
 segment would, and an attacker gains nothing beyond what jamming the
 underlay already buys.
 
-The parity chunk is the XOR of every data chunk, the tail padded with
-zeros to the full chunk length. The burst id is the handshake token
-mixed with the send counter, so every burst of a session names a
-different one and two sessions never meet on the same id.
+The parity layout adapts to the data chunk count:
+
+- With `r = 1`, slot 0 is the XOR of every padded data chunk.
+- With `r = 2`, all data chunks form one EVENODD group; slot 0 is
+  its row XOR `P` and slot 1 its diagonal parity `Q`.
+- With `r = 4`, global data chunk index parity splits the chunks
+  into group 0 (even indices) and group 1 (odd indices). Slots 0 and
+  2 hold group 0's `P0` and `Q0`; slots 1 and 3 hold group 1's `P1`
+  and `Q1`. Parity slots and data chunks alternate groups along the
+  wire, so a contiguous block of up to four segments puts at most two
+  segments of either group into the block.
+
+An EVENODD group of `g` data chunks pads each chunk to the full chunk
+length and picks the smallest prime `p >= g` with `p >= 3`. Its
+leading `rows * block` bytes form `rows = p - 1` rows of `block =
+floor(chunk_len / rows)` bytes across the group's data columns; the
+remaining `chunk_len - rows * block` bytes are the tail. Write
+`D_j[i]` for row `i` of data chunk `j` in the group, treating row
+`p - 1` as zero everywhere. `P` is the full-chunk XOR of the group's
+padded data chunks, covering both the leading blocks and the tail.
+For the leading blocks, let
+
+```text
+S    = XOR over j >= 1 of D_j[(p - 1 - j) mod p]
+Q[i] = S XOR (XOR over all j of D_j[(i - j) mod p]),  0 <= i < p - 1
+```
+
+so the missing diagonal `p - 1` contributes the adjuster `S` to
+every stored diagonal. For each tail byte position, with the tail byte
+of data column `j` named `T_j`, `P` holds `XOR_j T_j` and `Q` holds
+`XOR_j ((j + 1) * T_j)`, where multiplication is in GF(256) modulo
+`x^8 + x^4 + x^3 + x^2 + 1` with `j + 1` as the field element. Send
+cost is XOR over the leading blocks and one GF(256) multiply per tail
+byte, which is shorter than the row count.
+
+Decoding is XOR-only over the leading blocks: one erased chunk in a
+group is rebuilt from `P`, or from `Q` alone when `P` was lost by
+solving the missing diagonal along the diagonal cycle, and two erased
+chunks are rebuilt by peeling the row and diagonal equations along
+that cycle. The tail solves the two GF(256) equations for its missing
+bytes. A group completes when its missing data chunks do not exceed
+its arrived parity segments: zero is already complete, one needs `P`
+or `Q`, and two need both; all groups must complete before the sealed
+packet opens. The burst id is the handshake token mixed with the send
+counter, so every burst of a session names a different one and two
+sessions never meet on the same id.
 
 ### Loss behaviour
 
-A path that loses one segment of a burst loses nothing: the receiver
-holds the chunks that arrived, and the parity rebuilds the missing
-one — wherever it sat, the parity itself included, whose loss leaves
-every data chunk present. Two lost segments lose the frame: one XOR
-parity covers one erasure, and covering two needs coded parity over a
-larger field, which costs a per-byte multiply on every send and stays
-future work. The loss arithmetic: a 60 KB frame spans 42 data
-segments of a 1500-byte path, so a 1% per-segment loss rate discards
-about one frame in three without the parity and about one in sixteen
-with it; a plain 1.4 KB frame still loses only itself, so a lossy
-underlay serves small frames better than any giant form.
+A burst recovers any contiguous loss block up to its parity count:
+one contiguous lost segment with `r = 1`, any two lost segments with
+`r = 2`, and any contiguous block of four with `r = 4`, since the
+striped wire order puts at most two of those four segments in either
+group. Each EVENODD group also recovers any two erased segments in
+the group, data or parity. At a per-segment loss rate of one percent
+or less, the scheme thresholds keep the unrecoverable probability
+below the loss probability of a single segment: a burst of at most 15
+segments with one XOR parity fails with probability about 0.0096; a
+burst of at most 44 segments with two EVENODD parities fails with
+probability about 0.0098; and with four parities each group carries
+at most 32 segments (30 data chunks and two parities) and fails with
+probability about 0.0040, leaving either group's failure below 0.0080.
+Beyond the guaranteed contiguous block the receiver still recovers
+whenever every group's missing data chunks fit its surviving parities.
+A plain 1.4 KB frame still loses only itself, so a lossy underlay
+serves small frames better than any giant form.
 
 The receiver never depends on the merge. The underlay path's receive
 offload (`UDP_GRO`) merges consecutive surviving segments into one
 datagram, and a loss splits the burst into a prefix run and a suffix
 run; a path that merges nothing delivers every segment as its own
-datagram. Each datagram walks its headers — one tag check per
-segment — and stores the chunks in the reassembly the burst id names;
-the walk knows where every header sits, so a segment whose header
-fails its tag skips that segment alone and the chunks around it still
-reassemble, with the parity covering the hole. The reassembly
-completes when every data chunk is present, or exactly one is missing
-and the parity arrived; it then opens as any data packet, through the
-same counter-window guess. A re-delivered segment changes nothing: a
-chunk the reassembly holds keeps its first copy.
+datagram. Because the offload matches only the flow and the segment
+size, one merged datagram may also carry the tail of one burst and
+the head of the next, or equal-sized segments of one burst in arrival
+order rather than wire order. Each verified header names its burst,
+chunk, and wire length, so the receiver walks every run a datagram
+carries in order, ends a run at a verified header of another burst,
+takes segments in the order they arrived, and completes a burst before
+walking the next; one datagram can deliver one burst and leave the
+next pending. Each run pays one tag check per segment and stores its
+chunks in the burst decode window; the walk knows where every header
+sits, so a segment whose header fails its tag skips that segment alone
+and the chunks around it still reassemble, with the parity covering
+the hole. Once the data chunks and surviving parities complete every
+group, the sealed packet opens as any data packet, through the same
+counter-window guess. A re-delivered segment changes nothing: a chunk
+the assembly holds keeps its first copy.
 
-The state is bounded. Four bursts reassemble per peer; a new burst
-evicts the oldest when the cap is full, an incomplete reassembly
-leaves two seconds after its first chunk, and a session replacement
-clears the queue. A burst whose reassembly completes but whose sealed
-packet fails every counter candidate — content nobody authenticated,
-two segments swapped for forgeries — counts one failure of the
-endpoint's data-failure penalty, the same as any unopenable datagram.
+The state is bounded to one open decode window per peer per session.
+The window remembers the newest burst id it has seen. A segment of
+that id stores into its assembly; a segment of a newer id — ordered
+by the burst id modulo 2^32, with the halfway distance treated as
+stale — closes the previous window immediately, dropping an
+incomplete burst without waiting for a timer, and opens a window for
+the newer burst; a segment of an older id is a stale straggler and is
+ignored. The newest id stays after its burst completes, so a
+duplicate segment cannot reopen a closed window, and a session
+replacement clears both the assembly and the remembered id. A burst
+whose assembly completes but whose sealed packet fails every counter
+candidate — content nobody authenticated, two segments swapped for
+forgeries — counts one failure of the endpoint's data-failure
+penalty, the same as any unopenable datagram; a verified stale or
+duplicate segment is ignored without counting a failure.
 
 ### Sizes
 
@@ -569,10 +647,15 @@ burst — what a merging path reassembles into one datagram — must
 stay below the 16-bit IP length boundary with the giant headroom of
 128 bytes, where aggregation layers between the two ends refuse
 datagrams silently in a place the two endpoints' own probes cannot
-see. The parity segment and the per-segment headers therefore lower
-the overlay MTU a giant network may set: 62998 for an IPv4 underlay
-of 1500 bytes, 62979 for IPv6, both computed from the underlay MTU by
-`NodeConfig::giant_overlay_mtu`.
+see. The parity segments and the per-segment headers therefore lower
+the overlay MTU a giant network may set: 60955 for an IPv4 underlay
+of 1500 bytes, 60115 for IPv6, both computed from the underlay MTU by
+`NodeConfig::giant_overlay_mtu`. At that stride the largest burst
+below the merged datagram budget carries 42 data chunks and two
+EVENODD parities; a 43rd chunk moves to four parities and crosses the
+budget. On smaller underlay MTUs, where the stride and the two-parity
+capacity shrink, the four-parity striped form carries frames the
+single-group form cannot fit.
 
 A GSO super-frame on a node without the giant path travels split: the
 engine cuts the super-frame into sub-frames the path budget carries,

@@ -31,14 +31,6 @@ not scheduled; `docs/STATUS.md` records what is implemented.
   refusal could fall the network back to the split.
 - **Path MTU adaptation.** Derive the overlay MTU from the observed
   path MTU rather than the configured assumption.
-- **Two-erasure parity for giant bursts.** One XOR parity segment
-  recovers any single lost segment of a burst; two lost segments
-  lose the frame. A second parity over GF(256) — two erasures
-  recovered for another segment of bandwidth — needs a per-byte
-  multiply on every giant send and a per-byte solve on the recovery,
-  where the XOR parity costs one pass; the burst header already
-  carries the scheme, so a second parity is a sender and receiver
-  change alone.
 - **Receive-window resynchronization.** A loss burst wider than the
   forward window leaves the session's receive side silent until the
   next rekey; a resynchronization probe on total candidate failure
