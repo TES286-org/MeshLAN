@@ -1,13 +1,16 @@
 //! Giant-path loss behaviour: a sealed giant frame travels as one
 //! segmented burst, so the receiver reassembles it from whatever runs
-//! of segments arrive and recovers any single lost segment through
-//! the parity.
+//! of segments arrive and recovers the lost blocks the burst's parity
+//! covers. A burst is adaptive: a short one carries one XOR parity, a
+//! medium one two EVENODD parities, and a long one four striped
+//! EVENODD parities over two interleaved groups.
 //!
 //! The tests simulate the receiver's UDP-GRO view: consecutive
 //! surviving segments arrive merged into one datagram each, the loss
 //! splitting the burst into a prefix run and a suffix run, and a
 //! path that merges nothing delivers every segment as its own
-//! datagram.
+//! datagram. A newer burst id closes the previous burst's decode
+//! window without a timer; an older id is a stale straggler.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
@@ -29,8 +32,11 @@ const V4_B: Ipv4Addr = Ipv4Addr::new(192, 168, 77, 2);
 const WIRE_BUDGET: usize = 1500 - 20 - 8;
 /// The largest overlay MTU the giant cap allows over an IPv4 underlay.
 const GIANT_MTU: u16 = 65350;
+/// An underlay MTU whose stride puts a 60 KB burst into the striped
+/// four-parity scheme while still fitting under the datagram budget.
+const STRIPED_UNDERLAY_MTU: u16 = 1073;
 
-fn node_config(port: u16, address: Ipv4Addr, peer: PeerConfig) -> NodeConfig {
+fn node_config(port: u16, address: Ipv4Addr, peer: PeerConfig, underlay_mtu: u16) -> NodeConfig {
     NodeConfig {
         interface: InterfaceConfig {
             name: "mlan0".into(),
@@ -45,7 +51,7 @@ fn node_config(port: u16, address: Ipv4Addr, peer: PeerConfig) -> NodeConfig {
         underlay: UnderlayConfig {
             bind: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
             port,
-            mtu: 1500,
+            mtu: underlay_mtu,
             giant: true,
         },
         session: SessionConfig {
@@ -79,8 +85,9 @@ fn pump(a: &mut Engine, b: &mut Engine, now: Instant) {
     }
 }
 
-/// Two engines with established sessions in both directions.
-fn warm_pair(now: Instant) -> (Engine, Engine) {
+/// Two engines with established sessions in both directions at the
+/// given underlay MTU.
+fn warm_pair_with_mtu(now: Instant, underlay_mtu: u16) -> (Engine, Engine) {
     let secrets_a = NodeSecrets::generate();
     let secrets_b = NodeSecrets::generate();
     let peer_of_a = PeerConfig {
@@ -94,13 +101,13 @@ fn warm_pair(now: Instant) -> (Engine, Engine) {
         endpoint: None,
     };
     let mut a = Engine::new(
-        node_config(ADDR_A.port(), V4_A, peer_of_a),
+        node_config(ADDR_A.port(), V4_A, peer_of_a, underlay_mtu),
         secrets_a,
         MAC_A,
     )
     .expect("engine A");
     let mut b = Engine::new(
-        node_config(ADDR_B.port(), V4_B, peer_of_b),
+        node_config(ADDR_B.port(), V4_B, peer_of_b, underlay_mtu),
         secrets_b,
         MAC_B,
     )
@@ -118,11 +125,16 @@ fn warm_pair(now: Instant) -> (Engine, Engine) {
     (a, b)
 }
 
-/// Seal one giant Ethernet frame from A and return the burst the
-/// underlay socket would segment. Every burst carries its own payload
-/// so the tests tell their deliveries apart.
-fn seal_giant(a: &mut Engine, now: Instant, fill: u8) -> Vec<u8> {
-    let giant = frame::build(MAC_B, MAC_A, ETHERTYPE_IPV4, &vec![fill; 60_000]);
+/// Two engines with established sessions at the normal 1500-byte
+/// underlay MTU.
+fn warm_pair(now: Instant) -> (Engine, Engine) {
+    warm_pair_with_mtu(now, 1500)
+}
+
+/// Seal one Ethernet frame of `payload_len` bytes from A and return
+/// the burst the underlay socket would segment.
+fn seal_payload(a: &mut Engine, now: Instant, payload_len: usize, fill: u8) -> Vec<u8> {
+    let giant = frame::build(MAC_B, MAC_A, ETHERTYPE_IPV4, &vec![fill; payload_len]);
     a.on_tap_frame(now, &giant, VnetHeader::ZERO);
     a.drain_actions()
         .find_map(|action| match action {
@@ -132,10 +144,27 @@ fn seal_giant(a: &mut Engine, now: Instant, fill: u8) -> Vec<u8> {
         .expect("the giant frame is sealed")
 }
 
+/// Seal one 60 KB giant Ethernet frame from A and return the burst
+/// the underlay socket would segment. Every burst carries its own
+/// payload so the tests tell their deliveries apart.
+fn seal_giant(a: &mut Engine, now: Instant, fill: u8) -> Vec<u8> {
+    seal_payload(a, now, 60_000, fill)
+}
+
+/// The wire stride named by the first segment header.
+fn wire_stride(burst: &[u8]) -> usize {
+    usize::from(u16::from_be_bytes([burst[2], burst[3]]))
+}
+
+/// The burst id named by the first segment header.
+fn burst_id(burst: &[u8]) -> u32 {
+    u32::from_be_bytes([burst[8], burst[9], burst[10], burst[11]])
+}
+
 /// The wire segments of one burst: the stride-sized pieces the
 /// kernel's UDP-GSO split builds, the last one short.
 fn segments_of(burst: &[u8]) -> Vec<&[u8]> {
-    burst.chunks(WIRE_BUDGET).collect()
+    burst.chunks(wire_stride(burst)).collect()
 }
 
 /// Feed one datagram to B, drain its actions, and report how many
@@ -151,6 +180,40 @@ fn deliver(b: &mut Engine, now: Instant, bytes: &[u8]) -> usize {
 /// Feed one datagram to B and report whether it wrote a frame.
 fn delivers(b: &mut Engine, now: Instant, bytes: &[u8]) -> bool {
     deliver(b, now, bytes) > 0
+}
+
+/// Deliver the surviving segments of `burst` as runs of consecutive
+/// segments, dropping the positions in `dropped`.
+fn deliver_dropping(b: &mut Engine, now: Instant, burst: &[u8], dropped: &[usize]) -> usize {
+    let segments = segments_of(burst);
+    let mut delivered = 0;
+    let mut run = Vec::new();
+    for (position, segment) in segments.iter().enumerate() {
+        if dropped.contains(&position) {
+            if !run.is_empty() {
+                delivered += deliver(b, now, &run);
+                run.clear();
+            }
+        } else {
+            run.extend_from_slice(segment);
+        }
+    }
+    if !run.is_empty() {
+        delivered += deliver(b, now, &run);
+    }
+    delivered
+}
+
+/// Drop `count` contiguous wire positions starting at `start`.
+fn deliver_dropping_range(
+    b: &mut Engine,
+    now: Instant,
+    burst: &[u8],
+    start: usize,
+    count: usize,
+) -> usize {
+    let dropped: Vec<usize> = (start..start + count).collect();
+    deliver_dropping(b, now, burst, &dropped)
 }
 
 #[test]
@@ -196,71 +259,242 @@ fn an_intact_burst_delivers_merged_and_segment_by_segment() {
 }
 
 #[test]
-fn any_single_lost_segment_is_recovered() {
+fn merged_adjacent_bursts_deliver_from_one_datagram() {
     let now = Instant::now();
     let (mut a, mut b) = warm_pair(now);
-    // Lose one segment at a time — the parity at the head, the first
-    // and last data segments, and the middle — and feed what the
-    // receive offload would hand over: the prefix run and the suffix
-    // run of the surviving segments, each merged into one datagram.
-    let burst = seal_giant(&mut a, now, 0x5a);
-    let segments = segments_of(&burst);
-    let drops = [
-        0,
+    let first = seal_giant(&mut a, now, 0x5a);
+    let second = seal_giant(&mut a, now, 0x5b);
+    assert_ne!(burst_id(&first), burst_id(&second));
+    let first_segments = segments_of(&first);
+    let second_segments = segments_of(&second);
+    // The receive offload fills up in the middle of the first burst,
+    // so one datagram carries its tail and the second burst's parity
+    // and leading data segments together.
+    let split = 28;
+    let head = 12;
+    let mut prefix = Vec::new();
+    for segment in &first_segments[..split] {
+        prefix.extend_from_slice(segment);
+    }
+    let mut mixed = Vec::new();
+    for segment in &first_segments[split..] {
+        mixed.extend_from_slice(segment);
+    }
+    for segment in &second_segments[..head] {
+        mixed.extend_from_slice(segment);
+    }
+    let mut rest = Vec::new();
+    for segment in &second_segments[head..] {
+        rest.extend_from_slice(segment);
+    }
+    assert_eq!(deliver(&mut b, now, &prefix), 0);
+    assert_eq!(
+        deliver(&mut b, now, &mixed),
         1,
-        segments.len() / 2,
-        segments.len() - 2,
-        segments.len() - 1,
-    ];
-    for &drop in &drops {
-        let burst = seal_giant(&mut a, now, 0x5a);
-        let segments = segments_of(&burst);
-        let mut prefix = Vec::new();
-        for segment in &segments[..drop] {
-            prefix.extend_from_slice(segment);
-        }
-        let mut suffix = Vec::new();
-        for segment in &segments[drop + 1..] {
-            suffix.extend_from_slice(segment);
-        }
-        let mut delivered = deliver(&mut b, now, &suffix);
-        delivered += deliver(&mut b, now, &prefix);
-        assert_eq!(
-            delivered,
-            1,
-            "the burst survives the loss of segment {drop} of {}",
-            segments.len()
-        );
-    }
-
-    // The loss of the parity segment alone costs nothing: every data
-    // segment is there.
-    let burst = seal_giant(&mut a, now, 0x5a);
-    let mut without_parity = Vec::new();
-    for segment in &segments_of(&burst)[1..] {
-        without_parity.extend_from_slice(segment);
-    }
-    assert_eq!(deliver(&mut b, now, &without_parity), 1);
+        "the first burst completes in the mixed datagram"
+    );
+    assert_eq!(
+        deliver(&mut b, now, &rest),
+        1,
+        "the second burst completes after its merged head"
+    );
 }
 
 #[test]
-fn two_lost_segments_lose_the_frame_and_leave_no_state_behind() {
+fn one_datagram_can_deliver_two_short_bursts() {
+    let now = Instant::now();
+    let (mut a, mut b) = warm_pair(now);
+    let first = seal_payload(&mut a, now, 20_000, 0x5a);
+    let second = seal_payload(&mut a, now, 20_000, 0x5b);
+    assert_ne!(burst_id(&first), burst_id(&second));
+    let mut merged = first.clone();
+    merged.extend_from_slice(&second);
+    assert_eq!(
+        deliver(&mut b, now, &merged),
+        2,
+        "both bursts open from one merged datagram"
+    );
+}
+
+#[test]
+fn parities_merged_with_the_previous_burst_still_recover_a_loss() {
+    let now = Instant::now();
+    let (mut a, mut b) = warm_pair(now);
+    let first = seal_giant(&mut a, now, 0x5a);
+    let second = seal_giant(&mut a, now, 0x5b);
+    let first_segments = segments_of(&first);
+    let second_segments = segments_of(&second);
+    let split = 30;
+    let head = 8;
+    let mut prefix = Vec::new();
+    for segment in &first_segments[..split] {
+        prefix.extend_from_slice(segment);
+    }
+    let mut mixed = Vec::new();
+    for segment in &first_segments[split..] {
+        mixed.extend_from_slice(segment);
+    }
+    for segment in &second_segments[..head] {
+        mixed.extend_from_slice(segment);
+    }
+    // Lose one data segment of the second burst. Its two parity
+    // segments arrived in the mixed datagram, so the burst recovers
+    // from the runs before and after the hole.
+    let lost = 20;
+    let mut before_lost = Vec::new();
+    for segment in &second_segments[head..lost] {
+        before_lost.extend_from_slice(segment);
+    }
+    let mut after_lost = Vec::new();
+    for segment in &second_segments[lost + 1..] {
+        after_lost.extend_from_slice(segment);
+    }
+    assert_eq!(deliver(&mut b, now, &prefix), 0);
+    assert_eq!(deliver(&mut b, now, &mixed), 1);
+    assert_eq!(deliver(&mut b, now, &before_lost), 0);
+    assert_eq!(deliver(&mut b, now, &after_lost), 1);
+}
+
+#[test]
+fn any_single_lost_segment_is_recovered() {
+    let now = Instant::now();
+    let (mut a, mut b) = warm_pair(now);
+    // Lose one segment at a time — each parity segment, the first and
+    // last data segments, and the middle — and feed what the receive
+    // offload would hand over: runs of surviving segments.
+    let burst = seal_giant(&mut a, now, 0x5a);
+    let segment_count = segments_of(&burst).len();
+    assert_eq!(burst[1], 2, "a 60 KB burst uses the two-parity scheme");
+    let drops = [
+        0,
+        1,
+        segment_count / 2,
+        segment_count - 2,
+        segment_count - 1,
+    ];
+    for drop in drops {
+        let burst = seal_giant(&mut a, now, 0x5a);
+        assert_eq!(
+            deliver_dropping(&mut b, now, &burst, &[drop]),
+            1,
+            "the burst survives the loss of segment {drop} of {segment_count}"
+        );
+    }
+}
+
+#[test]
+fn any_two_lost_segments_are_recovered() {
     let now = Instant::now();
     let (mut a, mut b) = warm_pair(now);
     let burst = seal_giant(&mut a, now, 0x5a);
-    let segments = segments_of(&burst);
-    // The first two segments — the parity and the first data chunk —
-    // are lost; the rest arrives as one suffix run.
-    let mut suffix = Vec::new();
-    for segment in &segments[2..] {
-        suffix.extend_from_slice(segment);
+    let segment_count = segments_of(&burst).len();
+    assert_eq!(burst[1], 2, "a 60 KB burst uses the two-parity scheme");
+    // Both parities, parity plus data, adjacent data chunks across
+    // the burst, the tail pair, and a far-apart pair.
+    let pairs = [
+        (0, 1),
+        (0, 2),
+        (1, 2),
+        (2, 3),
+        (segment_count / 2, segment_count / 2 + 1),
+        (segment_count - 2, segment_count - 1),
+        (0, segment_count - 1),
+    ];
+    for (first, second) in pairs {
+        let burst = seal_giant(&mut a, now, 0x5a);
+        assert_eq!(
+            deliver_dropping(&mut b, now, &burst, &[first, second]),
+            1,
+            "the burst recovers lost segments {first} and {second}"
+        );
     }
-    assert!(!delivers(&mut b, now, &suffix));
-    // The reassembly waits for the missing chunks until the tick
-    // drops it; nothing it holds keeps a later burst from landing.
-    b.on_tick(now + Duration::from_secs(3));
-    let intact = seal_giant(&mut a, now + Duration::from_secs(3), 0x5b);
-    assert!(delivers(&mut b, now + Duration::from_secs(3), &intact));
+    // Every contiguous block of two wire positions recovers, since
+    // EVENODD covers any two erasures.
+    for start in 0..segment_count - 1 {
+        let burst = seal_giant(&mut a, now, 0x5a);
+        assert_eq!(
+            deliver_dropping_range(&mut b, now, &burst, start, 2),
+            1,
+            "the burst recovers the contiguous block at {start}"
+        );
+    }
+}
+
+#[test]
+fn the_short_burst_uses_one_parity_and_recovers_one_loss() {
+    let now = Instant::now();
+    let (mut a, mut b) = warm_pair(now);
+    let burst = seal_payload(&mut a, now, 20_000, 0x5a);
+    assert_eq!(burst[1], 1, "a short burst uses the single XOR parity");
+    let segment_count = segments_of(&burst).len();
+    assert_eq!(segment_count, 15, "fourteen data chunks and one parity");
+    for drop in [0, 1, segment_count / 2, segment_count - 1] {
+        let burst = seal_payload(&mut a, now, 20_000, 0x5a);
+        assert_eq!(
+            deliver_dropping(&mut b, now, &burst, &[drop]),
+            1,
+            "the XOR burst survives segment {drop}"
+        );
+    }
+    let burst = seal_payload(&mut a, now, 20_000, 0x5a);
+    assert_eq!(
+        deliver_dropping_range(&mut b, now, &burst, 5, 2),
+        0,
+        "two lost segments exceed the single XOR parity"
+    );
+    let newer = seal_payload(&mut a, now, 20_000, 0x5b);
+    assert_eq!(deliver(&mut b, now, &newer), 1);
+}
+
+#[test]
+fn three_lost_segments_lose_the_frame_and_a_newer_burst_closes_it() {
+    let now = Instant::now();
+    let (mut a, mut b) = warm_pair(now);
+    let burst = seal_giant(&mut a, now, 0x5a);
+    let segment_count = segments_of(&burst).len();
+    // Three lost data chunks exceed the two EVENODD parities. The
+    // newer burst arrives without any tick and closes the old window.
+    let start = segment_count / 2;
+    assert_eq!(
+        deliver_dropping_range(&mut b, now, &burst, start, 3),
+        0,
+        "three lost segments exceed the two parities"
+    );
+    let intact = seal_giant(&mut a, now, 0x5b);
+    assert_eq!(deliver(&mut b, now, &intact), 1);
+}
+
+#[test]
+fn a_newer_burst_header_closes_the_previous_window_without_a_tick() {
+    let now = Instant::now();
+    let (mut a, mut b) = warm_pair(now);
+    let old = seal_giant(&mut a, now, 0x5a);
+    let old_segments = segments_of(&old);
+    let cut = old_segments.len() - 3;
+    let mut old_prefix = Vec::new();
+    for segment in &old_segments[..cut] {
+        old_prefix.extend_from_slice(segment);
+    }
+    assert_eq!(deliver(&mut b, now, &old_prefix), 0);
+
+    let new = seal_giant(&mut a, now, 0x5b);
+    let new_segments = segments_of(&new);
+    // The newer burst's first segment carries its header and closes the
+    // older burst's decode window.
+    assert_eq!(deliver(&mut b, now, new_segments[0]), 0);
+    // The older burst's missing tail arrives as a straggler: the
+    // closed window ignores it instead of reviving the old burst.
+    let mut old_suffix = Vec::new();
+    for segment in &old_segments[cut..] {
+        old_suffix.extend_from_slice(segment);
+    }
+    assert_eq!(deliver(&mut b, now, &old_suffix), 0);
+
+    let mut new_rest = Vec::new();
+    for segment in &new_segments[1..] {
+        new_rest.extend_from_slice(segment);
+    }
+    assert_eq!(deliver(&mut b, now, &new_rest), 1);
 }
 
 #[test]
@@ -269,7 +503,7 @@ fn stragglers_complete_a_burst_across_datagrams() {
     let (mut a, mut b) = warm_pair(now);
     // The burst arrives in three pieces, none whole alone: the last
     // three segments, the middle of the burst, and the first three —
-    // the parity and the first two data chunks. The pieces arrive
+    // the parity segments and the first data chunk. The pieces arrive
     // last-first, the way a path that reorders as it splits delivers
     // them.
     let burst = seal_giant(&mut a, now, 0x5a);
@@ -292,43 +526,145 @@ fn stragglers_complete_a_burst_across_datagrams() {
 }
 
 #[test]
-fn the_reassembly_holds_a_bounded_number_of_bursts() {
+fn only_the_newest_bursts_window_stays_open() {
     let now = Instant::now();
     let (mut a, mut b) = warm_pair(now);
-    // Four bursts wait incomplete — only their prefixes arrive — and
-    // a fifth completes on arrival, evicting the oldest waiter.
-    let mut prefixes = Vec::new();
-    for fill in 0x5a..=0x5d {
-        let burst = seal_giant(&mut a, now, fill);
-        let segments = segments_of(&burst);
-        let mut prefix = Vec::new();
-        for segment in &segments[..segments.len() / 2] {
-            prefix.extend_from_slice(segment);
-        }
-        prefixes.push((burst, prefix));
+    let burst_1 = seal_giant(&mut a, now, 0x5a);
+    let burst_2 = seal_giant(&mut a, now, 0x5b);
+    let burst_3 = seal_giant(&mut a, now, 0x5c);
+    let segments_1 = segments_of(&burst_1);
+    let segments_2 = segments_of(&burst_2);
+    let segments_3 = segments_of(&burst_3);
+    let half_1 = segments_1.len() / 2;
+    let half_2 = segments_2.len() / 2;
+    let half_3 = segments_3.len() / 2;
+    let mut prefix_1 = Vec::new();
+    for segment in &segments_1[..half_1] {
+        prefix_1.extend_from_slice(segment);
     }
-    for (_, prefix) in &prefixes {
-        assert!(!delivers(&mut b, now, prefix));
+    let mut prefix_2 = Vec::new();
+    for segment in &segments_2[..half_2] {
+        prefix_2.extend_from_slice(segment);
     }
-    let fifth = seal_giant(&mut a, now, 0x64);
-    assert!(delivers(&mut b, now, &fifth));
-    // The completions of the waiting bursts: the oldest was evicted
-    // by the fifth, so its stragglers rebuild only a partial
-    // assembly and deliver nothing; the other three complete.
-    for (position, (burst, prefix)) in prefixes.iter().enumerate() {
-        let segments = segments_of(burst);
-        let mut suffix = Vec::new();
-        for segment in &segments[segments.len() / 2..] {
-            suffix.extend_from_slice(segment);
+    let mut prefix_3 = Vec::new();
+    for segment in &segments_3[..half_3] {
+        prefix_3.extend_from_slice(segment);
+    }
+    let mut suffix_1 = Vec::new();
+    for segment in &segments_1[half_1..] {
+        suffix_1.extend_from_slice(segment);
+    }
+    let mut suffix_2 = Vec::new();
+    for segment in &segments_2[half_2..] {
+        suffix_2.extend_from_slice(segment);
+    }
+    let mut suffix_3 = Vec::new();
+    for segment in &segments_3[half_3..] {
+        suffix_3.extend_from_slice(segment);
+    }
+    assert_eq!(deliver(&mut b, now, &prefix_1), 0);
+    assert_eq!(deliver(&mut b, now, &prefix_2), 0);
+    // Burst 1's suffix is an old straggler already closed by burst 2.
+    assert_eq!(deliver(&mut b, now, &suffix_1), 0);
+    assert_eq!(deliver(&mut b, now, &prefix_3), 0);
+    // Burst 2's suffix is an old straggler closed by burst 3.
+    assert_eq!(deliver(&mut b, now, &suffix_2), 0);
+    // Burst 3 is the newest window and completes.
+    assert_eq!(deliver(&mut b, now, &suffix_3), 1);
+}
+
+#[test]
+fn a_completed_burst_does_not_reopen_for_duplicates() {
+    let now = Instant::now();
+    let (mut a, mut b) = warm_pair(now);
+    let burst = seal_giant(&mut a, now, 0x5a);
+    assert_eq!(deliver(&mut b, now, &burst), 1);
+    // Duplicates of the completed burst neither deliver again nor
+    // count as data failures toward the penalty window.
+    for _ in 0..40 {
+        assert_eq!(deliver(&mut b, now, &burst), 0);
+    }
+    let fresh = seal_giant(&mut a, now, 0x5b);
+    assert_eq!(
+        deliver(&mut b, now, &fresh),
+        1,
+        "duplicates leave no failure penalty behind"
+    );
+}
+
+#[test]
+fn a_new_session_clears_the_old_burst_window() {
+    let now = Instant::now();
+    let (mut a, mut b) = warm_pair(now);
+    let old = seal_giant(&mut a, now, 0x5a);
+    let old_id = burst_id(&old);
+    let old_segments = segments_of(&old);
+    let mut prefix = Vec::new();
+    for segment in &old_segments[..old_segments.len() / 2] {
+        prefix.extend_from_slice(segment);
+    }
+    assert_eq!(deliver(&mut b, now, &prefix), 0);
+
+    // Re-handshake until the new session's burst id is older than the
+    // old window's newest id: only a cleared window accepts it. The
+    // probability of missing that ordering in 64 fresh sessions is
+    // negligible.
+    let mut delivered = false;
+    for attempt in 0..64u8 {
+        let new_mac: Mac = [0x02, 0x11, 0x22, 0x33, 0x55, attempt];
+        a.on_mac_change(now, new_mac);
+        pump(&mut a, &mut b, now);
+        for _ in a.drain_actions() {}
+        for _ in b.drain_actions() {}
+        let fresh = seal_giant(&mut a, now, 0x5b);
+        let fresh_id = burst_id(&fresh);
+        let backwards = fresh_id.wrapping_sub(old_id) >= 1 << 31;
+        if fresh_id != old_id && backwards {
+            assert_eq!(
+                deliver(&mut b, now, &fresh),
+                1,
+                "the fresh session's burst opens despite an older id"
+            );
+            delivered = true;
+            break;
         }
-        let _ = prefix;
-        let delivered = delivers(&mut b, now, &suffix);
+    }
+    assert!(
+        delivered,
+        "a fresh burst id older than the old one appeared"
+    );
+}
+
+#[test]
+fn striped_bursts_recover_four_contiguous_losses_and_fail_five() {
+    let now = Instant::now();
+    let (mut a, mut b) = warm_pair_with_mtu(now, STRIPED_UNDERLAY_MTU);
+    let burst = seal_giant(&mut a, now, 0x5a);
+    assert_eq!(burst[1], 4, "a long burst uses the striped scheme");
+    let segment_count = segments_of(&burst).len();
+    assert_eq!(
+        segment_count, 63,
+        "fifty-nine data chunks and four parities"
+    );
+    let starts = [0, 1, 2, 3, 10, segment_count / 2, segment_count - 4];
+    for start in starts {
+        let burst = seal_giant(&mut a, now, 0x5a);
         assert_eq!(
-            delivered,
-            position != 0,
-            "only the evicted oldest fails to complete"
+            deliver_dropping_range(&mut b, now, &burst, start, 4),
+            1,
+            "the striped burst recovers the contiguous four-block at {start}"
         );
     }
+    for start in [0, segment_count / 2, segment_count - 5] {
+        let burst = seal_giant(&mut a, now, 0x5a);
+        assert_eq!(
+            deliver_dropping_range(&mut b, now, &burst, start, 5),
+            0,
+            "five contiguous losses exceed the striped parity at {start}"
+        );
+    }
+    let intact = seal_giant(&mut a, now, 0x5b);
+    assert_eq!(deliver(&mut b, now, &intact), 1);
 }
 
 #[test]

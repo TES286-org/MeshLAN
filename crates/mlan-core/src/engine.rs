@@ -99,18 +99,6 @@ fn group_packet_len(payload_len: usize, vnet: &frame::VnetHeader) -> usize {
         + usize::from(!vnet.is_trivial()) * frame::VNET_HEADER_LEN
 }
 
-/// How many bursts one peer reassembles at once. A stream of giant
-/// frames under loss leaves an incomplete assembly behind until the
-/// tick drops it; the cap bounds what those hold, and a new burst
-/// evicts the oldest when the cap is full.
-const BURST_ASSEMBLIES: usize = 4;
-
-/// How long an incomplete burst waits for its missing segments
-/// before the tick drops it. The underlay reorders within one round
-/// trip almost always, and the counter window of the session bounds
-/// how late a straggler can still open.
-const BURST_TIMEOUT: Duration = Duration::from_secs(2);
-
 /// Tokens the responder remembers, to suppress duplicate and replayed
 /// initiations.
 const TOKEN_CACHE_CAPACITY: usize = 512;
@@ -155,11 +143,11 @@ pub struct Engine {
     our_mac: Mac,
     our_addresses: Vec<IpAddr>,
     peers: Vec<Peer>,
-    /// The bursts under reassembly, one queue per peer, parallel to
-    /// `peers`. The queues live outside `Peer` so a run's chunks
-    /// store into a queue while the session the run's headers
-    /// authenticate against stays borrowed.
-    bursts: Vec<Vec<BurstAssembly>>,
+    /// The burst decode window of each peer, parallel to `peers`.
+    /// The windows live outside `Peer` so a run's chunks store into
+    /// a window while the session the run's headers authenticate
+    /// against stays borrowed.
+    bursts: Vec<BurstWindow>,
     mac_to_peer: HashMap<Mac, usize>,
     ip_to_mac: HashMap<IpAddr, Mac>,
     /// The underlay address of each peer, reversed, for the per-datagram
@@ -350,7 +338,7 @@ impl Engine {
             secrets,
             our_mac,
             peers,
-            bursts: std::iter::repeat_with(Vec::new)
+            bursts: std::iter::repeat_with(BurstWindow::default)
                 .take(burst_queues)
                 .collect(),
             mac_to_peer: HashMap::new(),
@@ -431,7 +419,7 @@ impl Engine {
         // burst — a data packet whose ciphertext happens to start
         // with the magic byte — falls through to the data attempt.
         if burst::looks_like_segment(bytes) {
-            match self.on_burst_datagram(idx, now, bytes) {
+            match self.on_burst_datagram(idx, bytes) {
                 BurstOutcome::Delivered => {
                     self.clear_data_failures(idx);
                     return;
@@ -653,19 +641,11 @@ impl Engine {
     /// Advance timers: pending retries, retry expiry, and the periodic
     /// re-handshake. The tick also reclaims the state the return-routability
     /// machinery tracks: cookies an initiator has forgotten, allowance
-    /// entries of sources gone quiet, and the one-second budget window,
-    /// and drops the burst reassemblies whose segments never completed.
+    /// entries of sources gone quiet, and the one-second budget window.
     pub fn on_tick(&mut self, now: Instant) {
         for idx in 0..self.peers.len() {
             self.step_pending(idx, now);
             self.step_rekey(idx, now);
-            self.bursts[idx].retain(|assembly| {
-                let fresh = now.duration_since(assembly.since) < BURST_TIMEOUT;
-                if !fresh {
-                    debug!(id = assembly.facts.id, "drop: burst reassembly timed out");
-                }
-                fresh
-            });
         }
         self.jar.prune(now);
         self.allowance
@@ -939,85 +919,80 @@ impl Engine {
     }
 
     /// Handle one datagram of the burst form from peer `idx`: walk
-    /// the run of segments it holds, verify every header against the
-    /// session's segment key, store the chunks in the reassembly
-    /// they name, and open the sealed packet once the run completes
-    /// it — every data chunk present, or one missing and the parity
-    /// at hand.
+    /// each run of segments it holds — a receive offload may merge the
+    /// end of one burst with the start of the next, or segments out of
+    /// wire order — verify every header against the session's segment
+    /// key, store the chunks in the burst's decode window, and open a
+    /// sealed packet as soon as its window holds enough data and
+    /// parity to rebuild every chunk.
     ///
     /// A datagram whose leading header fails its tag or its fields is
     /// no burst of this session — a data packet whose ciphertext
     /// starts with the magic byte, most likely — and the caller falls
     /// back to the data attempt. A run that stores chunks but
-    /// completes nothing stays pending: the reassembly waits for the
-    /// runs the loss split the burst into.
-    fn on_burst_datagram(&mut self, idx: usize, now: Instant, bytes: &mut [u8]) -> BurstOutcome {
+    /// completes nothing stays pending: the window waits for the
+    /// other runs the loss split the burst into, and a newer burst
+    /// id closes it without a timer. A run of an older burst id is a
+    /// stale straggler; once the newest burst completed, duplicates
+    /// of it are ignored for the rest of the session.
+    fn on_burst_datagram(&mut self, idx: usize, bytes: &mut [u8]) -> BurstOutcome {
         let Some(session) = self.peers[idx].session.as_ref() else {
             return BurstOutcome::NotABurst;
         };
         let key = session.recv_segment_key();
-        let mut stored = false;
-        let facts = burst::absorb_run(bytes, key, |facts, index, chunk| {
-            stored = true;
-            let assemblies = &mut self.bursts[idx];
-            if let Some(assembly) = assemblies
-                .iter_mut()
-                .find(|assembly| assembly.facts == *facts)
-            {
-                assembly.store(index, chunk);
-                return;
+        let mut completed: Vec<BurstAssembly> = Vec::new();
+        let mut parsed = false;
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let window = &mut self.bursts[idx];
+            let Some((facts, consumed)) =
+                burst::absorb_run(&bytes[offset..], key, |facts, index, chunk| {
+                    window.ingest(facts, index, chunk);
+                })
+            else {
+                break;
+            };
+            parsed = true;
+            if let Some(assembly) = window.take_complete(&facts) {
+                debug!(
+                    id = assembly.facts.id,
+                    recovered = assembly.recovered,
+                    "burst reassembled"
+                );
+                completed.push(assembly);
             }
-            // A burst this queue holds no assembly for: the oldest
-            // leaves when the cap is full, and the new one takes its
-            // place.
-            while assemblies.len() >= BURST_ASSEMBLIES {
-                let oldest = assemblies
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, assembly)| assembly.since)
-                    .map(|(position, _)| position)
-                    .expect("the queue holds an assembly");
-                assemblies.remove(oldest);
+            if consumed == 0 {
+                break;
             }
-            assemblies.push(BurstAssembly::new(*facts, now));
-            assemblies
-                .last_mut()
-                .expect("the queue just grew")
-                .store(index, chunk);
-        });
-        let Some(facts) = facts else {
-            return BurstOutcome::NotABurst;
-        };
-        if !stored {
-            // The leading header verified but no chunk did: the run
-            // holds nothing worth an assembly.
-            return BurstOutcome::Pending;
+            offset += consumed;
         }
-        let Some(position) = self.bursts[idx]
-            .iter()
-            .position(|assembly| assembly.facts == facts)
-        else {
-            return BurstOutcome::Pending;
-        };
-        if !self.bursts[idx][position].complete() {
-            return BurstOutcome::Pending;
+        // The key borrow ends with the walk; the completed bursts open
+        // under the same session below.
+        let mut delivered = false;
+        let mut open_failed = false;
+        for assembly in completed {
+            let sealed_len = usize::from(assembly.facts.sealed_len);
+            let id = assembly.facts.id;
+            let mut buffer = assembly.buffer;
+            if self.open_data_packet(idx, &mut buffer[..sealed_len]) {
+                delivered = true;
+            } else {
+                debug!(
+                    peer = hex::encode(self.peers[idx].keys.id),
+                    id, "drop: reassembled burst failed every counter candidate"
+                );
+                open_failed = true;
+            }
         }
-        let assembly = self.bursts[idx].remove(position);
-        debug!(
-            id = assembly.facts.id,
-            recovered = assembly.recovered,
-            "burst reassembled"
-        );
-        let mut sealed = assembly.buffer;
-        if self.open_data_packet(idx, &mut sealed) {
-            return BurstOutcome::Delivered;
+        if !parsed {
+            BurstOutcome::NotABurst
+        } else if delivered {
+            BurstOutcome::Delivered
+        } else if open_failed {
+            BurstOutcome::OpenFailed
+        } else {
+            BurstOutcome::Pending
         }
-        debug!(
-            peer = hex::encode(self.peers[idx].keys.id),
-            id = facts.id,
-            "drop: reassembled burst failed every counter candidate"
-        );
-        BurstOutcome::OpenFailed
     }
 
     fn on_initiation(&mut self, now: Instant, from: SocketAddr, bytes: &[u8]) {
@@ -1273,7 +1248,7 @@ impl Engine {
             };
         // A fresh session means fresh counters and a fresh segment
         // key; the bursts of the old one can neither open nor verify
-        // any more, so their reassemblies leave with it.
+        // any more, so their decode window resets with it.
         self.bursts[idx].clear();
         // A fresh session means fresh counters; whatever the old one's
         // endpoint failed belongs to it.
@@ -1518,23 +1493,115 @@ enum BurstOutcome {
     NotABurst,
 }
 
+/// One peer's burst decode window: the newest burst id seen and, while
+/// it stays open, the assembly of that burst.
+///
+/// A newer burst id closes the open window at once — the previous
+/// burst can no longer complete from chunks of a later burst, so the
+/// receiver drops it instead of waiting for a timeout. Reordering is
+/// settled by the burst id order: an older id is a stale straggler,
+/// and a duplicate of the newest burst after it completed matches no
+/// open assembly.
+#[derive(Debug, Default)]
+struct BurstWindow {
+    /// The newest burst id of the session seen so far. It stays after
+    /// completion and remains even when the assembly is cleared.
+    newest_id: Option<u32>,
+    /// The assembly of `newest_id` while its window is open; `None`
+    /// once the burst completed or before any burst arrived.
+    assembly: Option<BurstAssembly>,
+}
+
+impl BurstWindow {
+    /// Forget the window and the newest id: used when a fresh session
+    /// replaces the current one.
+    fn clear(&mut self) {
+        self.newest_id = None;
+        self.assembly = None;
+    }
+
+    /// Observe the verified facts of a run's leading header and
+    /// report whether its chunks belong to the open window.
+    ///
+    /// The first burst opens the window; the same burst's later runs
+    /// join it; a newer burst closes the previous window (dropping it
+    /// when incomplete) and opens a fresh one. An older burst id and a
+    /// duplicate of a completed newest burst are both ignored.
+    fn observe(&mut self, facts: &burst::BurstFacts) -> bool {
+        match self.newest_id {
+            None => {
+                self.newest_id = Some(facts.id);
+                self.assembly = Some(BurstAssembly::new(*facts));
+                true
+            }
+            Some(newest) if facts.id == newest => self
+                .assembly
+                .as_ref()
+                .is_some_and(|assembly| assembly.facts == *facts),
+            Some(newest) if burst_id_is_newer(facts.id, newest) => {
+                if let Some(old) = self.assembly.take() {
+                    debug!(
+                        id = old.facts.id,
+                        "drop: incomplete burst closed by newer burst"
+                    );
+                }
+                self.newest_id = Some(facts.id);
+                self.assembly = Some(BurstAssembly::new(*facts));
+                true
+            }
+            Some(_) => false,
+        }
+    }
+
+    /// Observe one verified chunk of a run and store it when the run
+    /// belongs to the open window.
+    fn ingest(&mut self, facts: &burst::BurstFacts, index: u8, chunk: &[u8]) {
+        if !self.observe(facts) {
+            return;
+        }
+        if let Some(assembly) = self.assembly.as_mut() {
+            assembly.store(index, chunk);
+        }
+    }
+
+    /// Take the open assembly when `facts` names its burst and the
+    /// stored chunks now complete the sealed packet. A stale burst,
+    /// a duplicate, or a burst still missing chunks returns nothing.
+    fn take_complete(&mut self, facts: &burst::BurstFacts) -> Option<BurstAssembly> {
+        if !self.observe(facts) {
+            return None;
+        }
+        let assembly = self.assembly.as_mut()?;
+        if assembly.facts != *facts || !assembly.complete() {
+            return None;
+        }
+        self.assembly.take()
+    }
+}
+
+/// Whether burst id `candidate` is newer than `current` in the
+/// modulo-2^32 serial order. The halfway distance is ambiguous and
+/// treated as not newer.
+fn burst_id_is_newer(candidate: u32, current: u32) -> bool {
+    let distance = candidate.wrapping_sub(current);
+    distance != 0 && distance < 1 << 31
+}
+
 /// One burst under reassembly: the sealed packet its chunks fill,
-/// the parity that covers a single hole, and the chunks that
-/// arrived.
+/// the parity chunks that arrived, and the data chunks present.
 #[derive(Debug)]
 struct BurstAssembly {
     /// The facts every segment header of the burst agreed on.
     facts: burst::BurstFacts,
-    /// When the first chunk of the burst arrived.
-    since: Instant,
-    /// Whether completion needed the parity: a recovered chunk
-    /// arrived as no segment.
+    /// Whether completion needed parity: a recovered chunk arrived
+    /// as no segment.
     recovered: bool,
-    /// The sealed packet under construction: every data chunk lands
-    /// at its own offset.
+    /// The sealed packet under construction, padded to full chunks:
+    /// every data chunk lands at its own offset and the tail's pad
+    /// stays zero.
     buffer: Vec<u8>,
-    /// The parity chunk, when its segment arrived.
-    parity: Option<Vec<u8>>,
+    /// The parity payloads that arrived, indexed by parity slot.
+    parities: [Option<Vec<u8>>; burst::MAX_PARITY_SEGMENTS],
     /// The data chunks that arrived, one bit each by chunk index.
     present: u64,
 }
@@ -1543,13 +1610,14 @@ impl BurstAssembly {
     /// Build the assembly of one burst: an empty sealed packet and
     /// no chunks. The facts come off a verified header, so they
     /// describe a lawful burst.
-    fn new(facts: burst::BurstFacts, now: Instant) -> BurstAssembly {
+    fn new(facts: burst::BurstFacts) -> BurstAssembly {
+        let chunk_len = usize::from(facts.stride) - burst::HEADER_LEN;
+        let data_count = usize::from(facts.data_count);
         BurstAssembly {
             facts,
-            since: now,
             recovered: false,
-            buffer: vec![0u8; usize::from(facts.sealed_len)],
-            parity: None,
+            buffer: vec![0u8; data_count * chunk_len],
+            parities: std::array::from_fn(|_| None),
             present: 0,
         }
     }
@@ -1576,55 +1644,50 @@ impl BurstAssembly {
     /// length holds no place at all.
     fn store(&mut self, index: u8, chunk: &[u8]) {
         let count = self.facts.data_count;
-        if usize::from(index) < usize::from(count) {
+        if index < count {
             if self.present & (1 << index) != 0 || chunk.len() != self.chunk_len_of(index) {
                 return;
             }
             let offset = self.chunk_offset(index);
             self.buffer[offset..offset + chunk.len()].copy_from_slice(chunk);
             self.present |= 1 << index;
-        } else if index == count && self.parity.is_none() && chunk.len() == self.chunk_len() {
-            self.parity = Some(chunk.to_vec());
+            return;
         }
+        let Some(slot) = index.checked_sub(count).map(usize::from) else {
+            return;
+        };
+        let parities = self.facts.parity_count().unwrap_or(0);
+        if slot >= parities
+            || slot >= self.parities.len()
+            || self.parities[slot].is_some()
+            || chunk.len() != self.chunk_len()
+        {
+            return;
+        }
+        self.parities[slot] = Some(chunk.to_vec());
     }
 
-    /// Whether the sealed packet is whole: every data chunk present,
-    /// or exactly one missing and the parity at hand to rebuild it.
-    /// The parity covers the chunks padded to the full chunk length —
-    /// the tail's pad is zero — so the rebuild XORs the parity with
-    /// every present chunk and takes the missing one's bytes out of
-    /// it.
+    /// Whether the sealed packet is whole: either every data chunk
+    /// arrived, or the surviving parity in each group rebuilds the
+    /// missing chunks. The recovery marks every chunk it rebuilt in
+    /// `present`, so a later call skips the work already done.
     fn complete(&mut self) -> bool {
-        let count = u64::from(self.facts.data_count);
+        let count = usize::from(self.facts.data_count);
         let mask = (1u64 << count) - 1;
         if self.present == mask {
             return true;
         }
-        let missing = !self.present & mask;
-        if missing.count_ones() != 1 {
-            return false;
+        let before = self.present;
+        let complete = burst::recover(
+            &self.facts,
+            &mut self.buffer,
+            &mut self.present,
+            &self.parities,
+        );
+        if self.present != before {
+            self.recovered = true;
         }
-        let Some(parity) = self.parity.as_ref() else {
-            return false;
-        };
-        let index = u8::try_from(missing.trailing_zeros()).expect("the index fits a byte");
-        let mut chunk = parity.clone();
-        for present in 0..self.facts.data_count {
-            if present == index || self.present & (1 << present) == 0 {
-                continue;
-            }
-            let offset = self.chunk_offset(present);
-            let len = self.chunk_len_of(present);
-            for (x, byte) in chunk.iter_mut().zip(&self.buffer[offset..offset + len]) {
-                *x ^= *byte;
-            }
-        }
-        let offset = self.chunk_offset(index);
-        let len = self.chunk_len_of(index);
-        self.buffer[offset..offset + len].copy_from_slice(&chunk[..len]);
-        self.present |= 1 << index;
-        self.recovered = true;
-        true
+        complete
     }
 }
 
@@ -1645,4 +1708,23 @@ fn is_control_discriminator(bytes: &[u8]) -> bool {
         bytes.first(),
         Some(&wire::MSG_INITIATION | &wire::MSG_RESPONSE | &wire::MSG_COOKIE_REPLY)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::burst_id_is_newer;
+
+    #[test]
+    fn burst_ids_order_by_serial_arithmetic() {
+        assert!(burst_id_is_newer(2, 1));
+        assert!(!burst_id_is_newer(1, 2));
+        assert!(!burst_id_is_newer(7, 7));
+        // Wrapping past the top of the id space stays ordered.
+        assert!(burst_id_is_newer(0, u32::MAX));
+        assert!(!burst_id_is_newer(u32::MAX, 0));
+        // The halfway distance is ambiguous and treated as stale.
+        assert!(burst_id_is_newer((1 << 31) - 1, 0));
+        assert!(!burst_id_is_newer(1 << 31, 0));
+        assert!(!burst_id_is_newer((1 << 31) + 1, 0));
+    }
 }

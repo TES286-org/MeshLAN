@@ -388,13 +388,13 @@ echo "$PING" | grep -q ' 0% packet loss' \
 # of two megabytes across the overlay must arrive intact. The MTU
 # requests the giant cap: the largest burst that fits below the
 # 16-bit IP length boundary with the giant headroom, minus what the
-# parity segment and the per-segment headers of the burst form cost
+# parity segments and the per-segment headers of the burst form cost
 # over a 1500-byte IPv4 underlay.
 IF_E=mlanteste
 IF_F=mlantestf
 PORT_E=4790
 PORT_F=4791
-GIANT_CAP=62998
+GIANT_CAP=60955
 
 command -v python3 >/dev/null 2>&1 \
     || fail "python3 is required for the giant-mode transfer"

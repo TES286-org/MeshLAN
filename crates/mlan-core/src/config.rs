@@ -82,9 +82,10 @@ impl NodeConfig {
     /// The largest overlay MTU the giant path serves: the largest
     /// sealed burst one underlay family in use accepts, minus what
     /// the frame's own header spends. A giant packet travels as a
-    /// segmented burst — see `burst` — whose parity segment and
-    /// per-segment headers shrink the budget the frame payload fills;
-    /// the stride the underlay MTU leaves sets how much they cost.
+    /// segmented burst — see `burst` — whose adaptive parity segments
+    /// and per-segment headers shrink the budget the frame payload
+    /// fills; the stride the underlay MTU leaves sets how much they
+    /// cost.
     /// The giant headroom keeps the largest merged datagram below the
     /// 16-bit length boundary, where aggregation layers between the
     /// two ends refuse datagrams silently. See `GIANT_PATH_HEADROOM`
@@ -334,6 +335,7 @@ mod tests {
         );
         config.interface.offload = true;
         let cap = config.giant_overlay_mtu();
+        assert_eq!(cap, 60_955);
         let stride = 1500 - 28;
         // A full-MTU offload frame seals to the cap plus its own
         // header overhead, and the burst it travels as stays below
@@ -360,6 +362,7 @@ mod tests {
         );
         v6.interface.offload = true;
         let cap = v6.giant_overlay_mtu();
+        assert_eq!(cap, 60_115);
         let stride = 1500 - 48;
         let sealed = usize::from(cap) + 29;
         let layout = crate::burst::layout(sealed, stride).expect("the cap bursts");
