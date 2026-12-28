@@ -181,11 +181,12 @@ fn bench_open_reordered(c: &mut Criterion) {
 /// datagram and stores every chunk the way the reassembly does. The
 /// sizes follow the giant traffic a 1500-byte underlay carries: a
 /// 60 KB frame — the ping size the kernel tests use — and the largest
-/// burst the giant overlay MTU serves.
+/// sealed packet the giant overlay MTU serves at that underlay MTU.
 fn bench_burst(c: &mut Criterion) {
     /// The wire budget of an IPv4 underlay of 1500 bytes.
     const STRIDE: u16 = 1472;
-    const SIZES: [usize; 2] = [60_000, 62_970];
+    /// Frame payload sizes: 60 KB and the largest one the giant cap holds.
+    const SIZES: [usize; 2] = [60_000, 60_966];
 
     let key = mlan_core::crypto::SegmentKey::new(&[0x42u8; 32]);
     let mut group = c.benchmark_group("burst");
@@ -207,22 +208,23 @@ fn bench_burst(c: &mut Criterion) {
 
         // The receiver: one merged datagram in, every chunk stored the
         // way the reassembly stores it — a copy per chunk into the
-        // sealed packet's own buffer.
+        // padded sealed packet buffer.
         let burst = burst::build(&key, &sealed, STRIDE, 7).expect("the burst builds");
         let chunk_len = layout.chunk_len();
+        let padded_len = layout.data_count * chunk_len;
         group.bench_with_input(
             BenchmarkId::new("absorb", sealed.len()),
             &burst,
             |b, burst| {
                 b.iter(|| {
-                    let mut buffer = vec![0u8; sealed.len()];
+                    let mut buffer = vec![0u8; padded_len];
                     let mut present = 0u64;
                     black_box(burst::absorb_run(
                         black_box(burst),
                         black_box(&key),
                         |_, index, chunk| {
-                            // The parity chunk holds no place in the
-                            // sealed packet; the reassembly keeps it
+                            // The parity chunks hold no place in the
+                            // sealed packet; the reassembly keeps them
                             // aside, which the count mirrors.
                             if usize::from(index) >= layout.data_count {
                                 return;

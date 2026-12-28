@@ -72,7 +72,11 @@ properties:
   clears the count. A forged burst segment costs one AES block —
   its header tag — before it falls to the same data attempt, and a
   completed reassembly whose sealed packet opens as nothing counts
-  one failure of the same penalty.
+  one failure of the same penalty. A header that passes the segment
+  tag can open or close a peer's one decode window, so a malicious
+  peer can discard only its own incomplete burst, never another
+  peer's; a verified stale or duplicate segment is ignored without
+  counting a failure.
 - An initiation from a source that names no valid cookie costs the
   responder one HMAC (the address tag), and past the source's
   allowance buys a cookie reply instead of a signature check, an

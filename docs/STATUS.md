@@ -41,16 +41,21 @@ plans.
   header, so checksum and GSO metadata reach the receiving kernel.
 - Giant frames: a data packet larger than the underlay path budget
   travels as a segmented burst through the UDP-GSO path — a header
-  per segment that a session key authenticates, and one XOR parity
-  segment that recovers any single lost segment. The receiver
+  per segment that a session key authenticates, and adaptive parity
+  that recovers a contiguous lost block: one XOR parity for a short
+  burst, two EVENODD parities for a medium one, and four EVENODD
+  parities over two interleaved groups for a long one. The receiver
   reassembles from whatever runs of segments arrive, merged by the
-  receive offload or one datagram each, so the delivery no longer
-  depends on the merge. A GSO super-frame splits into budget-sized
-  sub-frames on a node without the giant path. With the interface
-  offloads on, a TSO super-frame takes the giant path whenever the
-  probe records the merge, even with the derived MTU. A jumbo frame
-  without GSO metadata on a path without the merge is dropped, never
-  fragmented.
+  receive offload — including adjacent bursts in one datagram or
+  segments in arrival order — or one datagram each, so the delivery
+  no longer depends on the merge. Each peer keeps one decode window;
+  a newer burst id closes the previous burst at once and older or
+  duplicate ids are ignored, without waiting for a timer. A GSO
+  super-frame splits into budget-sized sub-frames on a node without
+  the giant path. With the interface offloads on, a TSO super-frame
+  takes the giant path whenever the probe records the merge, even
+  with the derived MTU. A jumbo frame without GSO metadata on a path
+  without the merge is dropped, never fragmented.
 - Lazy session establishment with rate-limited discovery triggers.
 - The per-datagram peer dispatch from an endpoint map whose entries
   the roaming paths keep current, with the walk as the fallback.

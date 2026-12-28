@@ -288,9 +288,9 @@ the merge — sealed as one burst of budget-sized segments whose
 headers the engine lays out at the stride the kernel's split uses —
 or as the sub-frames of a split otherwise, both in
 `docs/PROTOCOL.md`; the receiving side reassembles the burst —
-merged by the receive offload or one datagram per segment — opens
-the sealed packet, and writes each frame with the metadata it
-arrived with.
+merged by the receive offload or one datagram per segment, with a
+newer burst id closing the previous decode window — opens the sealed
+packet, and writes each frame with the metadata it arrived with.
 
 The Windows and macOS builds compile the same daemon around the
 engine over their devices: macOS over the feth pair, Windows over

@@ -11,21 +11,29 @@ versioning.
 - Loss-resilient giant frames: a data packet beyond the underlay path
   budget travels as a segmented burst — a 20-byte header per segment
   that a per-direction session key authenticates with one AES block,
-  and one XOR parity segment — so the receiver reassembles from
-  whatever runs of segments arrive, merged by the receive offload or
-  one datagram each, and recovers any single lost segment. Two lost
-  segments lose the frame after a bounded wait: the reassembly holds
-  four bursts per peer, drops an incomplete one two seconds after its
-  first chunk, and clears with the session. The burst form names
-  itself before any tag attempt, so a merged burst never pays the
-  candidate walk, and a data packet whose ciphertext starts with the
-  magic byte falls through to the data attempt unchanged. The kernel
-  limits the form — at most 64 segments per UDP-GSO send, the whole
-  burst below the 16-bit IP length boundary with the giant headroom —
-  which lowers the giant overlay MTU cap to 62998 over an IPv4
-  underlay of 1500 bytes and 62979 over IPv6. The protocol version is
-  5, so peers on different versions complete no handshake and no
-  session mixes the forms.
+  and adaptive parity — so the receiver reassembles from whatever
+  runs of segments arrive, merged by the receive offload or one
+  datagram each. A short burst adds one XOR parity, a medium one two
+  EVENODD parities, and a long one four striped EVENODD parities over
+  two interleaved groups, so any contiguous lost block up to the
+  parity count recovers and the expected frame loss stays below the
+  single-segment loss rate at ordinary loss rates. One decode window
+  per peer orders bursts by burst id: a newer id closes the previous
+  burst immediately without a timeout, while older ids and duplicates
+  are ignored; a session replacement clears the window. A merged
+  datagram may carry the tail of one burst and the head of the next,
+  or equal-sized segments in arrival order; the receiver walks every
+  run it carries in order and the next burst starts at its verified
+  header. The burst form
+  names itself before any tag attempt, so a merged burst never pays
+  the candidate walk, and a data packet whose ciphertext starts with
+  the magic byte falls through to the data attempt unchanged. The
+  kernel limits the form — at most 64 segments per UDP-GSO send, the
+  whole burst below the 16-bit IP length boundary with the giant
+  headroom — which lowers the giant overlay MTU cap to 60955 over an
+  IPv4 underlay of 1500 bytes and 60115 over IPv6. The protocol
+  version is 5, so peers on different versions complete no handshake
+  and no session mixes the forms.
 - An end-to-end test carries a 60 KB frame through two full daemon
   loops over real UDP sockets as one burst.
 

@@ -1,45 +1,60 @@
-//! The burst form of a giant data packet: per-segment headers and one
-//! XOR parity segment.
+//! The burst form of a giant data packet: per-segment headers and an
+//! adaptive erasure code built around block erasures.
 //!
 //! A data packet larger than the underlay path budget cannot travel as
 //! one UDP datagram, so the giant path hands the whole sealed packet
 //! to UDP GSO and the kernel splits it into path-sized segments. A
 //! receiver that the path's receive offload serves sees the segments
 //! merged back into one datagram, but the merge is all-or-nothing:
-//! lose one segment anywhere and the merged remains fail the AES-GCM
-//! tag, which loses the whole frame — a 60 KB frame spans 41 segments
-//! of a 1500-byte path, so a one-percent per-segment loss rate kills
-//! one frame in three.
+//! lose one segment anywhere and the merged datagram fails the AES-GCM
+//! tag, which loses the whole frame. The burst form lays the sealed
+//! packet out as segments of the wire budget, each prefixed with a
+//! small header that names its place in the burst, and adds parity
+//! segments that recover lost ones.
 //!
-//! The burst form fixes the loss instead of avoiding it. The sender
-//! lays the sealed packet out as segments of the wire budget — the
-//! size the kernel's UDP-GSO split uses — each prefixed with a small
-//! header that names its place in the burst, and appends one parity
-//! segment whose chunk is the XOR of every data chunk. The headers
-//! let the receiver reassemble from whatever runs of segments arrive,
-//! merged or not, and the parity recovers any single lost segment:
-//! one erasure costs 2.4 percent of bandwidth on a 60 KB frame
-//! instead of the frame.
+//! The parity budget adapts to the number of data chunks:
 //!
-//! The wire order is the parity segment first, then the data
-//! segments, with the tail — the only segment that may be shorter
-//! than the stride — last, so the kernel's split places every header
-//! at a multiple of the stride. Every header carries a tag under a
-//! per-direction session key (see `crypto::SegmentKey`): one AES
-//! block over the header fields, which makes the form unmistakable
-//! for a data packet before any tag attempt and a forged header as
-//! hard as 64 bits of an AES output. The chunks themselves stay
-//! unauthenticated until the reassembled packet opens — the AES-GCM
-//! tag of the sealed packet remains the only authenticator of the
-//! content, so a tampered chunk loses exactly the frame a dropped
-//! segment would.
+//! - A short burst (at most 14 data chunks) adds one XOR parity
+//!   segment.
+//! - A medium burst (at most 42 data chunks) adds two EVENODD parity
+//!   segments: row XOR `P` and diagonal XOR `Q`.
+//! - A long burst (at most 60 data chunks) adds four parity segments in
+//!   two interleaved EVENODD groups. The wire alternates groups, so a
+//!   contiguous erasure block of up to four segments puts at most two
+//!   erasures in either group.
 //!
-//! The size laws, from the kernel's own limits: one UDP-GSO send
-//! spans at most `UDP_MAX_SEGMENTS` segments, and the datagram a
-//! merge reassembles — here the whole burst — must stay below the
-//! 16-bit IP length boundary, minus the headroom the giant path keeps
-//! for the aggregation layers between the two ends. `layout` encodes
-//! both; the engine and the configuration share it.
+//! Each EVENODD group recovers any two erased segments, data or parity,
+//! with XOR-only decoding over the bulk of each chunk. The short tail
+//! of a chunk below the array's row boundary is covered by a
+//! two-parity Reed-Solomon code over GF(256), so the group covers the
+//! whole chunk. Both EVENODD groups share one XOR pass over the data
+//! and no per-byte multiply outside the small tail.
+//!
+//! At a per-segment loss rate of one percent, the binomial probability
+//! of more erasures than the parity count is below one percent for
+//! every burst size the policy admits: at most 15 segments with one
+//! parity, at most 44 with two, and at most 32 per group with four.
+//! A contiguous loss block of up to the parity count is recovered
+//! deterministically.
+//!
+//! The wire order is the parity segments first, then the data segments,
+//! with the tail — the only segment that may be shorter than the
+//! stride — last, so the kernel's split places every header at a
+//! multiple of the stride. Every header carries a tag under a
+//! per-direction session key (see `crypto::SegmentKey`): one AES block
+//! over the header fields, which makes the form unmistakable for a
+//! data packet before any tag attempt and a forged header as hard as 64
+//! bits of an AES output. The chunks themselves stay unauthenticated
+//! until the reassembled packet opens — the AES-GCM tag of the sealed
+//! packet remains the only authenticator of the content, so a tampered
+//! chunk loses exactly the frame a dropped segment would.
+//!
+//! The size laws, from the kernel's own limits: one UDP-GSO send spans
+//! at most `UDP_MAX_SEGMENTS` segments, and the datagram a merge
+//! reassembles — here the whole burst — must stay below the 16-bit IP
+//! length boundary, minus the headroom the giant path keeps for the
+//! aggregation layers between the two ends. `layout` encodes all these
+//! laws; the engine and the configuration share it.
 
 /// The first byte of every segment header. No control message starts
 /// with it and no `EtherType` begins with a byte below `0x06`, so the
@@ -47,14 +62,38 @@
 /// sends; the header tag settles the rest.
 pub const MAGIC: u8 = 0x00;
 
-/// The parity scheme the burst form uses: one extra segment whose
-/// chunk is the XOR of every data chunk, padded to the chunk length,
-/// which recovers any single lost data segment — or makes the loss of
-/// the parity itself free.
+/// One XOR parity segment: the XOR of every data chunk, padded to the
+/// chunk length, which recovers any single lost segment.
 pub const SCHEME_XOR: u8 = 0x01;
 
-/// How many parity segments the burst form appends.
-pub const PARITY_SEGMENTS: usize = 1;
+/// Two EVENODD parity segments over one group: row XOR `P` and
+/// diagonal XOR `Q`. Recovers any two lost segments, data or parity,
+/// including a contiguous block of two.
+pub const SCHEME_EVENODD: u8 = 0x02;
+
+/// Four EVENODD parity segments over two interleaved groups: slots 0
+/// and 2 cover group 0, slots 1 and 3 cover group 1. Recovers any two
+/// erased segments in either group, including a contiguous block of
+/// four across the burst.
+pub const SCHEME_STRIPED_EVENODD: u8 = 0x04;
+
+/// The most parity segments any scheme adds: the striped EVENODD
+/// form carries four, and the others fewer.
+pub const MAX_PARITY_SEGMENTS: usize = 4;
+
+/// The longest burst that the single XOR parity covers while keeping
+/// the unrecoverable probability at or below a one-percent per-segment
+/// loss rate.
+pub const XOR_MAX_DATA_CHUNKS: usize = 14;
+
+/// The longest burst that one EVENODD group covers under the same
+/// bound: 42 data chunks and two parity segments.
+pub const EVENODD_MAX_DATA_CHUNKS: usize = 42;
+
+/// The longest data chunk count any scheme carries. Two striped EVENODD
+/// groups keep every group at 30 data chunks and the whole burst at 64
+/// segments, the kernel's UDP-GSO cap.
+pub const MAX_DATA_CHUNKS: usize = 60;
 
 /// The length of one segment header: the fields the tag covers, then
 /// the tag.
@@ -69,12 +108,80 @@ pub const FIELDS_LEN: usize = 12;
 pub const TAG_LEN: usize = 8;
 
 /// The most segments one burst may span. The kernel's UDP-GSO send
-/// refuses more: `UDP_MAX_SEGMENTS` in `net/ipv4/udp.c`.
+/// refuses more: `UDP_MAX_SEGMENTS` in `net/ipv4/udp.c`. The adaptive
+/// scheme caps data chunks at 60 and parity segments at four, so every
+/// lawful burst stays within this limit.
 pub const MAX_SEGMENTS: usize = 64;
 
 /// The shortest packet the burst form carries: an `EtherType` and an
 /// AES-GCM tag.
 const MIN_SEALED_LEN: usize = 2 + crate::sizes::AES_TAG;
+
+/// How many parity segments a scheme appends, or `None` when the
+/// scheme byte names no scheme this implementation defines.
+pub fn parity_segments(scheme: u8) -> Option<usize> {
+    match scheme {
+        SCHEME_XOR => Some(1),
+        SCHEME_EVENODD => Some(2),
+        SCHEME_STRIPED_EVENODD => Some(4),
+        _ => None,
+    }
+}
+
+/// The scheme a burst of `data_count` chunks carries, or `None` when
+/// the count exceeds what any scheme covers.
+fn scheme_for(data_count: usize) -> Option<u8> {
+    if data_count == 0 {
+        None
+    } else if data_count <= XOR_MAX_DATA_CHUNKS {
+        Some(SCHEME_XOR)
+    } else if data_count <= EVENODD_MAX_DATA_CHUNKS {
+        Some(SCHEME_EVENODD)
+    } else if data_count <= MAX_DATA_CHUNKS {
+        Some(SCHEME_STRIPED_EVENODD)
+    } else {
+        None
+    }
+}
+
+/// How many data chunks a scheme splits into parity groups.
+pub(crate) fn group_count(scheme: u8) -> usize {
+    match scheme {
+        SCHEME_STRIPED_EVENODD => 2,
+        SCHEME_XOR | SCHEME_EVENODD => 1,
+        _ => 0,
+    }
+}
+
+/// The parity slot that holds kind `0` (`P`) or `1` (`Q`) of `group`,
+/// or `None` when the scheme has no such parity. A slot is also the
+/// wire position of the parity segment (and its header index is
+/// `data_count + slot`).
+pub(crate) fn parity_slot(scheme: u8, group: usize, kind: usize) -> Option<usize> {
+    match scheme {
+        SCHEME_XOR if group == 0 && kind == 0 => Some(0),
+        SCHEME_EVENODD if group == 0 && kind < 2 => Some(kind),
+        SCHEME_STRIPED_EVENODD if group < 2 && kind < 2 => Some(group + 2 * kind),
+        _ => None,
+    }
+}
+
+/// The number of data chunks in `group`.
+fn group_data_count(scheme: u8, data_count: usize, group: usize) -> usize {
+    match scheme {
+        SCHEME_STRIPED_EVENODD if group < 2 => (data_count + 1 - group) / 2,
+        SCHEME_XOR | SCHEME_EVENODD if group == 0 => data_count,
+        _ => 0,
+    }
+}
+
+/// The global data chunk index of local column `local` in `group`.
+fn group_chunk_index(scheme: u8, group: usize, local: usize) -> usize {
+    match scheme {
+        SCHEME_STRIPED_EVENODD => group + 2 * local,
+        _ => local,
+    }
+}
 
 /// The layout of one burst: the facts the sender builds from and the
 /// receiver checks against.
@@ -86,11 +193,18 @@ pub struct Layout {
     pub stride: u16,
     /// How many data chunks the sealed packet splits into.
     pub data_count: usize,
+    /// The erasure-coding scheme the burst uses.
+    pub scheme: u8,
     /// The bytes of the whole burst: every segment, headers included.
     pub burst_len: usize,
 }
 
 impl Layout {
+    /// How many parity segments the burst carries.
+    pub fn parity_count(&self) -> usize {
+        parity_segments(self.scheme).expect("a lawful layout names a scheme")
+    }
+
     /// The bytes one data chunk holds: the stride without the header.
     pub fn chunk_len(&self) -> usize {
         usize::from(self.stride) - HEADER_LEN
@@ -107,8 +221,8 @@ impl Layout {
 /// `sealed_len` bytes in segments of `stride`, or `None` when no
 /// lawful burst holds it: the stride must leave room for a header and
 /// a chunk byte, the sealed length must fit the field that carries
-/// it, and the segments — data plus parity — must stay within the
-/// kernel's UDP-GSO limit.
+/// it, the chunk count must fit a scheme, and the segments — data
+/// plus parity — must stay within the kernel's UDP-GSO limit.
 pub fn layout(sealed_len: usize, stride: u16) -> Option<Layout> {
     let stride_len = usize::from(stride);
     if stride_len <= HEADER_LEN {
@@ -119,14 +233,17 @@ pub fn layout(sealed_len: usize, stride: u16) -> Option<Layout> {
     }
     let chunk_len = stride_len - HEADER_LEN;
     let data_count = sealed_len.div_ceil(chunk_len);
-    if data_count + PARITY_SEGMENTS > MAX_SEGMENTS {
+    let scheme = scheme_for(data_count)?;
+    let parities = parity_segments(scheme)?;
+    if data_count + parities > MAX_SEGMENTS {
         return None;
     }
     let tail_len = sealed_len - chunk_len * (data_count - 1);
-    let burst_len = (data_count + PARITY_SEGMENTS - 1) * stride_len + HEADER_LEN + tail_len;
+    let burst_len = (data_count + parities - 1) * stride_len + HEADER_LEN + tail_len;
     Some(Layout {
         stride,
         data_count,
+        scheme,
         burst_len,
     })
 }
@@ -159,6 +276,8 @@ pub fn sealed_budget(stride: u16, datagram_budget: usize) -> usize {
 pub struct BurstFacts {
     /// The stride every segment of the burst was cut at.
     pub stride: u16,
+    /// The erasure-coding scheme the burst carries.
+    pub scheme: u8,
     /// How many data chunks the burst carries.
     pub data_count: u8,
     /// The length of the sealed packet the chunks reassemble into.
@@ -169,6 +288,11 @@ pub struct BurstFacts {
 }
 
 impl BurstFacts {
+    /// How many parity segments the burst carries.
+    pub fn parity_count(&self) -> Option<usize> {
+        parity_segments(self.scheme)
+    }
+
     /// The layout the facts describe, when they describe a lawful one.
     fn layout(&self) -> Option<Layout> {
         let stride_len = usize::from(self.stride);
@@ -178,11 +302,18 @@ impl BurstFacts {
         }
         let chunk_len = stride_len - HEADER_LEN;
         let data_count = usize::from(self.data_count);
+        // The scheme must be the one this chunk count selects: the
+        // sender never mixes schemes for one count, and a header whose
+        // scheme disagrees is not a burst any sender built.
+        if scheme_for(data_count) != Some(self.scheme) {
+            return None;
+        }
+        let parities = self.parity_count()?;
         // The chunk count and the sealed length must agree: the full
         // chunks before the last one leave a positive tail the last
         // one holds, and no chunk before the last is short.
-        if data_count < 2
-            || data_count + PARITY_SEGMENTS > MAX_SEGMENTS
+        if data_count == 0
+            || data_count + parities > MAX_SEGMENTS
             || sealed_len < MIN_SEALED_LEN
             || sealed_len <= chunk_len * (data_count - 1)
             || sealed_len > chunk_len * data_count
@@ -193,19 +324,30 @@ impl BurstFacts {
         Some(Layout {
             stride: self.stride,
             data_count,
-            burst_len: (data_count + PARITY_SEGMENTS - 1) * stride_len + HEADER_LEN + tail_len,
+            scheme: self.scheme,
+            burst_len: (data_count + parities - 1) * stride_len + HEADER_LEN + tail_len,
         })
     }
 
     /// The chunk index a segment at `position` wire places after the
-    /// one before it carries: the parity segment comes first, then
+    /// one before it carries: the parity segments come first, then
     /// the data chunks in order, and nothing follows the tail.
     fn successor(&self, index: u8) -> Option<u8> {
-        let count = self.data_count;
-        match index {
-            i if i == count => Some(0),
-            i if usize::from(i) + 1 < usize::from(count) => Some(i + 1),
-            _ => None,
+        let count = usize::from(self.data_count);
+        let parities = self.parity_count()?;
+        let current = usize::from(index);
+        if current >= count + parities {
+            None
+        } else if current >= count {
+            if current + 1 < count + parities {
+                Some(index + 1)
+            } else {
+                Some(0)
+            }
+        } else if current + 1 < count {
+            Some(index + 1)
+        } else {
+            None
         }
     }
 }
@@ -219,7 +361,7 @@ pub fn looks_like_segment(bytes: &[u8]) -> bool {
     bytes.first() == Some(&MAGIC) && bytes.len() > HEADER_LEN
 }
 
-/// Build the burst of one sealed packet: the parity segment first,
+/// Build the burst of one sealed packet: the parity segments first,
 /// then the data segments, the tail last. Every segment carries its
 /// header with the tag over the fields. Returns `None` when no lawful
 /// burst holds the packet; `layout` states the laws.
@@ -230,38 +372,64 @@ pub fn build(
     id: u32,
 ) -> Option<Vec<u8>> {
     let layout = layout(sealed.len(), stride)?;
+    let parities = layout.parity_count();
     let chunk_len = layout.chunk_len();
+    let stride_len = usize::from(stride);
     let mut out = vec![0u8; layout.burst_len];
 
-    // The parity chunk: the XOR of every data chunk, the tail padded
-    // with the zeros the buffer began as.
-    let parity_chunk = &mut out[HEADER_LEN..HEADER_LEN + chunk_len];
-    for chunk in sealed.chunks(chunk_len) {
-        for (parity, byte) in parity_chunk.iter_mut().zip(chunk) {
-            *parity ^= *byte;
+    match layout.scheme {
+        SCHEME_XOR => {
+            // The parity chunk: the XOR of every data chunk, the tail
+            // padded with the zeros the buffer began as.
+            let parity_chunk = &mut out[HEADER_LEN..HEADER_LEN + chunk_len];
+            for chunk in sealed.chunks(chunk_len) {
+                xor_into(parity_chunk, chunk);
+            }
         }
+        SCHEME_EVENODD | SCHEME_STRIPED_EVENODD => {
+            for group in 0..group_count(layout.scheme) {
+                let p_slot =
+                    parity_slot(layout.scheme, group, 0).expect("the group has a P parity");
+                let q_slot =
+                    parity_slot(layout.scheme, group, 1).expect("the group has a Q parity");
+                let (p_chunk, q_chunk) =
+                    parity_payloads_mut(&mut out, stride_len, p_slot, q_slot, chunk_len);
+                encode_evenodd_group(
+                    sealed,
+                    layout.scheme,
+                    layout.data_count,
+                    group,
+                    chunk_len,
+                    p_chunk,
+                    q_chunk,
+                );
+            }
+        }
+        _ => unreachable!("the layout names a lawful scheme"),
     }
 
     // The data chunks, each behind its header, one stride apart.
     for (i, chunk) in sealed.chunks(chunk_len).enumerate() {
-        let offset = (i + PARITY_SEGMENTS) * usize::from(stride) + HEADER_LEN;
+        let offset = (i + parities) * stride_len + HEADER_LEN;
         out[offset..offset + chunk.len()].copy_from_slice(chunk);
     }
 
-    // The headers: the parity segment names the data count as its
-    // index, the data segments name their chunk.
-    for position in 0..=layout.data_count {
-        let index = if position == 0 {
-            layout.data_count
+    // The headers: the parity segments name the data count and the
+    // chunks past it; the data segments name their own chunk.
+    let total_segments = layout.data_count + parities;
+    for position in 0..total_segments {
+        let index = if position < parities {
+            layout.data_count + position
         } else {
-            position - 1
+            position - parities
         };
-        let offset = position * usize::from(stride);
+        let offset = position * stride_len;
         put_header(
             &mut out[offset..offset + HEADER_LEN],
             key,
+            layout.scheme,
             stride,
-            u8::try_from(index).expect("the chunk count fits a byte"),
+            u8::try_from(index).expect("the chunk index fits a byte"),
             u8::try_from(layout.data_count).expect("the chunk count fits a byte"),
             sealed.len(),
             id,
@@ -270,81 +438,755 @@ pub fn build(
     Some(out)
 }
 
-/// Walk one datagram of a burst — a run of consecutive segments, as
-/// the receive offload merged them or the loss split them — verify
-/// every header's tag, and hand each chunk to `absorb` with its chunk
-/// index. Returns the facts the verified headers agree on, or `None`
-/// when the first header fails its tag or its fields.
+/// Two disjoint parity payloads in the wire-order prefix of `out`.
+fn parity_payloads_mut(
+    out: &mut [u8],
+    stride_len: usize,
+    first: usize,
+    second: usize,
+    chunk_len: usize,
+) -> (&mut [u8], &mut [u8]) {
+    assert!(first < second, "P precedes Q in wire order");
+    let first_start = first * stride_len + HEADER_LEN;
+    let second_start = second * stride_len + HEADER_LEN;
+    let (before, after) = out.split_at_mut(second_start);
+    (
+        &mut before[first_start..first_start + chunk_len],
+        &mut after[..chunk_len],
+    )
+}
+
+/// The GF(256) exponential and logarithm tables the tail code uses,
+/// with generator 2 and the reduction polynomial `0x11d`
+/// (`x^8 + x^4 + x^3 + x^2 + 1`). The tables double the exponential
+/// table so a sum of two logarithms indexes it without a reduction.
+#[allow(clippy::cast_possible_truncation)]
+const fn gf_tables() -> ([u8; 512], [u8; 256]) {
+    let mut exp = [0u8; 512];
+    let mut log = [0u8; 256];
+    let mut value = 1u16;
+    let mut power = 0usize;
+    while power < 255 {
+        exp[power] = value as u8;
+        log[value as usize] = power as u8;
+        value <<= 1;
+        if value & 0x100 != 0 {
+            value ^= 0x11d;
+        }
+        power += 1;
+    }
+    let mut i = 255;
+    while i < 512 {
+        exp[i] = exp[i - 255];
+        i += 1;
+    }
+    (exp, log)
+}
+
+/// The GF(256) tables, built at compile time.
+const GF_TABLES: ([u8; 512], [u8; 256]) = gf_tables();
+
+/// Multiply two elements of GF(256).
+fn gf_mul(a: u8, b: u8) -> u8 {
+    if a == 0 || b == 0 {
+        0
+    } else {
+        let (exp, log) = &GF_TABLES;
+        exp[usize::from(log[a as usize]) + usize::from(log[b as usize])]
+    }
+}
+
+/// The multiplicative inverse of a nonzero element of GF(256).
+fn gf_inv(a: u8) -> u8 {
+    debug_assert_ne!(a, 0);
+    let (exp, log) = &GF_TABLES;
+    exp[255 - usize::from(log[a as usize])]
+}
+
+/// XOR `src` into `dst`, stopping at the shorter slice.
+fn xor_into(dst: &mut [u8], src: &[u8]) {
+    for (target, byte) in dst.iter_mut().zip(src) {
+        *target ^= *byte;
+    }
+}
+
+/// A slice of `len` bytes of data chunk `chunk_index` starting at
+/// `offset`, clamped to the sealed packet's end and padded implicitly
+/// with zeros by its shorter length.
+fn chunk_part(
+    sealed: &[u8],
+    chunk_len: usize,
+    chunk_index: usize,
+    offset: usize,
+    len: usize,
+) -> &[u8] {
+    if offset >= chunk_len {
+        return &[];
+    }
+    let chunk_start = chunk_index * chunk_len;
+    let start = chunk_start + offset;
+    if start >= sealed.len() {
+        return &[];
+    }
+    let end = (start + len).min(chunk_start + chunk_len).min(sealed.len());
+    &sealed[start..end]
+}
+
+/// The full padded data chunk at `index` in a reassembly buffer.
+fn padded_chunk(buffer: &[u8], chunk_len: usize, index: usize) -> &[u8] {
+    let start = index * chunk_len;
+    &buffer[start..start + chunk_len]
+}
+
+/// The smallest prime at least `count`, and at least three: the
+/// EVENODD array code needs an odd prime for its diagonal cycle.
+fn prime_for_columns(count: usize) -> usize {
+    let mut candidate = count.max(3);
+    while !is_prime(candidate) {
+        candidate += 1;
+    }
+    candidate
+}
+
+/// Whether `n` is prime, by trial division.
+fn is_prime(n: usize) -> bool {
+    if n < 2 {
+        return false;
+    }
+    let mut divisor = 2;
+    while divisor * divisor <= n {
+        if n.is_multiple_of(divisor) {
+            return false;
+        }
+        divisor += 1;
+    }
+    true
+}
+
+/// Encode one EVENODD group into its row parity `p` and diagonal
+/// parity `q`, given the data chunks in wire order.
 ///
-/// The walk knows where every header sits — one stride apart from the
-/// one before — so a header that fails its tag costs its segment
-/// alone: the walk skips the segment and continues with the next,
-/// whose index the wire order names just the same. The chunks around
-/// a corrupted segment still reassemble, and the parity covers the
-/// hole. A short trailing segment holds the tail — the last data
-/// chunk — and nothing else; the walk accepts it as such and no
+/// The leading `rows * block` bytes of every chunk form an array of
+/// `rows = p - 1` rows by `p` data columns. `P` is the row XOR — the
+/// plain XOR of every data chunk — and `Q` is the diagonal XOR
+/// `q[d] = s XOR sum_j data[j][(d - j) mod p]` where the adjuster
+/// `s` is the XOR of the blocks on the missing diagonal `p - 1`.
+/// The remaining tail bytes form one GF(256) symbol each under a
+/// two-parity systematic code: `P` is their XOR and `Q` weights
+/// column `j` by `j + 1`.
+fn encode_evenodd_group(
+    sealed: &[u8],
+    scheme: u8,
+    data_count: usize,
+    group: usize,
+    chunk_len: usize,
+    p: &mut [u8],
+    q: &mut [u8],
+) {
+    let group_data = group_data_count(scheme, data_count, group);
+    let prime = prime_for_columns(group_data);
+    let rows = prime - 1;
+    let block = chunk_len / rows;
+    let logical = block * rows;
+    let tail = chunk_len - logical;
+    p.fill(0);
+    q.fill(0);
+
+    // Row parity is the plain XOR of the padded data chunks.
+    for local in 0..group_data {
+        let index = group_chunk_index(scheme, group, local);
+        xor_into(p, chunk_part(sealed, chunk_len, index, 0, chunk_len));
+    }
+
+    if block > 0 {
+        // The adjuster is the XOR of the blocks on the missing
+        // diagonal `p - 1`; each data column has exactly one block
+        // there except column zero, whose missing-diagonal row is the
+        // imaginary row `p - 1`.
+        let mut adjuster = vec![0u8; block];
+        for local in 0..group_data {
+            let missing_row = (prime - 1 + prime - (local % prime)) % prime;
+            if missing_row < rows {
+                let index = group_chunk_index(scheme, group, local);
+                let part = chunk_part(sealed, chunk_len, index, missing_row * block, block);
+                xor_into(&mut adjuster, part);
+            }
+        }
+        for row in 0..rows {
+            q[row * block..(row + 1) * block].copy_from_slice(&adjuster);
+        }
+        // Every block on a stored diagonal enters that diagonal's Q
+        // row; the missing diagonal's blocks are already folded in
+        // through the adjuster.
+        for local in 0..group_data {
+            let index = group_chunk_index(scheme, group, local);
+            for row in 0..rows {
+                let part = chunk_part(sealed, chunk_len, index, row * block, block);
+                if part.is_empty() {
+                    continue;
+                }
+                let diagonal = (row + local) % prime;
+                if diagonal < rows {
+                    let start = diagonal * block;
+                    xor_into(&mut q[start..start + block], part);
+                }
+            }
+        }
+    }
+
+    if tail > 0 {
+        for local in 0..group_data {
+            let index = group_chunk_index(scheme, group, local);
+            let weight =
+                u8::try_from(local + 1).expect("a group column weight fits a nonzero byte");
+            let part = chunk_part(sealed, chunk_len, index, logical, tail);
+            for (x, &byte) in part.iter().enumerate() {
+                q[logical + x] ^= gf_mul(weight, byte);
+            }
+        }
+    }
+}
+
+/// Recover the missing data chunks of one parity group in place in the
+/// padded reassembly buffer, setting their bits in `present`. `p` and
+/// `q` are the group's surviving parity chunks, when their segments
+/// arrived. Returns whether the group is now complete: either every
+/// data chunk is present, or the surviving parity covers the missing
+/// ones. Nothing is changed when the group cannot yet recover.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn recover_group(
+    scheme: u8,
+    data_count: usize,
+    chunk_len: usize,
+    group: usize,
+    buffer: &mut [u8],
+    present: &mut u64,
+    p: Option<&[u8]>,
+    q: Option<&[u8]>,
+) -> bool {
+    let groups = group_count(scheme);
+    if scheme == 0 || groups == 0 || group >= groups {
+        return false;
+    }
+    debug_assert!(buffer.len() >= data_count * chunk_len);
+    let group_data = group_data_count(scheme, data_count, group);
+    let mut missing = [0usize; 2];
+    let mut missing_count = 0usize;
+    for local in 0..group_data {
+        let index = group_chunk_index(scheme, group, local);
+        if *present & (1u64 << index) == 0 {
+            if missing_count == missing.len() {
+                return false;
+            }
+            missing[missing_count] = local;
+            missing_count += 1;
+        }
+    }
+    if missing_count == 0 {
+        return true;
+    }
+
+    if scheme == SCHEME_XOR {
+        if missing_count != 1 {
+            return false;
+        }
+        let Some(p) = p else {
+            return false;
+        };
+        let local = missing[0];
+        let index = group_chunk_index(scheme, group, local);
+        let mut recovered = p[..chunk_len].to_vec();
+        for other in 0..group_data {
+            if other == local {
+                continue;
+            }
+            let other_index = group_chunk_index(scheme, group, other);
+            if *present & (1u64 << other_index) == 0 {
+                continue;
+            }
+            xor_into(&mut recovered, padded_chunk(buffer, chunk_len, other_index));
+        }
+        write_chunk(buffer, chunk_len, index, &recovered, present);
+        return true;
+    }
+
+    if missing_count == 1 {
+        let local = missing[0];
+        let index = group_chunk_index(scheme, group, local);
+        let recovered = if let Some(p) = p {
+            let mut recovered = p[..chunk_len].to_vec();
+            for other in 0..group_data {
+                if other == local {
+                    continue;
+                }
+                let other_index = group_chunk_index(scheme, group, other);
+                if *present & (1u64 << other_index) == 0 {
+                    continue;
+                }
+                xor_into(&mut recovered, padded_chunk(buffer, chunk_len, other_index));
+            }
+            recovered
+        } else if let Some(q) = q {
+            rebuild_one_from_q(
+                buffer,
+                scheme,
+                data_count,
+                chunk_len,
+                group,
+                *present,
+                local,
+                &q[..chunk_len],
+            )
+        } else {
+            return false;
+        };
+        write_chunk(buffer, chunk_len, index, &recovered, present);
+        return true;
+    }
+
+    let (Some(p), Some(q)) = (p, q) else {
+        return false;
+    };
+    let (first, second) = (missing[0], missing[1]);
+    let (first_chunk, second_chunk) = rebuild_two(
+        buffer,
+        scheme,
+        data_count,
+        chunk_len,
+        group,
+        *present,
+        first,
+        second,
+        &p[..chunk_len],
+        &q[..chunk_len],
+    );
+    let first_index = group_chunk_index(scheme, group, first);
+    let second_index = group_chunk_index(scheme, group, second);
+    write_chunk(buffer, chunk_len, first_index, &first_chunk, present);
+    write_chunk(buffer, chunk_len, second_index, &second_chunk, present);
+    true
+}
+
+/// Try to recover every missing data chunk of the burst in `buffer`
+/// from the parity slots at hand. `buffer` holds every data chunk
+/// padded to the full chunk length. Returns whether the burst is now
+/// complete; on success every data bit of `present` is set and the
+/// sealed bytes sit at the front of `buffer`.
+pub(crate) fn recover(
+    facts: &BurstFacts,
+    buffer: &mut [u8],
+    present: &mut u64,
+    parities: &[Option<Vec<u8>>],
+) -> bool {
+    let Some(layout) = facts.layout() else {
+        return false;
+    };
+    let chunk_len = layout.chunk_len();
+    if buffer.len() < layout.data_count * chunk_len || parities.len() < layout.parity_count() {
+        return false;
+    }
+    let mut complete = true;
+    for group in 0..group_count(layout.scheme) {
+        let p = parity_slot(layout.scheme, group, 0)
+            .and_then(|slot| parities.get(slot))
+            .and_then(|parity| parity.as_deref());
+        let q = parity_slot(layout.scheme, group, 1)
+            .and_then(|slot| parities.get(slot))
+            .and_then(|parity| parity.as_deref());
+        if !recover_group(
+            layout.scheme,
+            layout.data_count,
+            chunk_len,
+            group,
+            buffer,
+            present,
+            p,
+            q,
+        ) {
+            complete = false;
+        }
+    }
+    let mask = (1u64 << layout.data_count) - 1;
+    complete && (*present & mask) == mask
+}
+
+/// Write one rebuilt full chunk into the padded reassembly buffer.
+fn write_chunk(buffer: &mut [u8], chunk_len: usize, index: usize, chunk: &[u8], present: &mut u64) {
+    let offset = index * chunk_len;
+    buffer[offset..offset + chunk_len].copy_from_slice(chunk);
+    *present |= 1u64 << index;
+}
+
+/// Rebuild one missing data chunk of an EVENODD group from `Q` alone,
+/// when the row parity `P` was lost. The diagonal array has enough
+/// structure to recover the column without `P`: the adjuster ties the
+/// missing column's block on the missing diagonal to the known
+/// blocks, and one diagonal yields that block directly.
+#[allow(clippy::too_many_arguments)]
+fn rebuild_one_from_q(
+    buffer: &[u8],
+    scheme: u8,
+    data_count: usize,
+    chunk_len: usize,
+    group: usize,
+    present: u64,
+    missing_local: usize,
+    q: &[u8],
+) -> Vec<u8> {
+    let group_data = group_data_count(scheme, data_count, group);
+    let prime = prime_for_columns(group_data);
+    let rows = prime - 1;
+    let block = chunk_len / rows;
+    let logical = block * rows;
+    let tail = chunk_len - logical;
+    let mut out = vec![0u8; chunk_len];
+
+    if block > 0 {
+        // The XOR of the present blocks on each diagonal.
+        let mut diagonals = vec![0u8; prime * block];
+        for local in 0..group_data {
+            if local == missing_local {
+                continue;
+            }
+            let index = group_chunk_index(scheme, group, local);
+            if present & (1u64 << index) == 0 {
+                continue;
+            }
+            let chunk = padded_chunk(buffer, chunk_len, index);
+            for row in 0..rows {
+                let diagonal = (row + local) % prime;
+                let source = row * block;
+                let target = diagonal * block;
+                xor_into(
+                    &mut diagonals[target..target + block],
+                    &chunk[source..source + block],
+                );
+            }
+        }
+        let missing_diagonal = &diagonals[rows * block..prime * block];
+        if missing_local == 0 {
+            // Column zero has no block on the missing diagonal, so
+            // the present blocks there give the full adjuster and
+            // every row follows from its own diagonal.
+            for row in 0..rows {
+                let diagonal = row * block;
+                for x in 0..block {
+                    out[row * block + x] =
+                        q[diagonal + x] ^ diagonals[diagonal + x] ^ missing_diagonal[x];
+                }
+            }
+        } else {
+            let missing_row = prime - 1 - missing_local;
+            let special = missing_local - 1;
+            let mut missing_block = vec![0u8; block];
+            for x in 0..block {
+                missing_block[x] =
+                    q[special * block + x] ^ diagonals[special * block + x] ^ missing_diagonal[x];
+            }
+            out[missing_row * block..(missing_row + 1) * block].copy_from_slice(&missing_block);
+            for diagonal in 0..rows {
+                let row = (diagonal + prime - missing_local) % prime;
+                if row >= rows {
+                    continue;
+                }
+                let diagonal_start = diagonal * block;
+                for x in 0..block {
+                    out[row * block + x] = q[diagonal_start + x]
+                        ^ diagonals[diagonal_start + x]
+                        ^ missing_diagonal[x]
+                        ^ missing_block[x];
+                }
+            }
+        }
+    }
+
+    if tail > 0 {
+        let weight =
+            u8::try_from(missing_local + 1).expect("a group column weight fits a nonzero byte");
+        let inverse = gf_inv(weight);
+        let mut known = q[logical..chunk_len].to_vec();
+        for local in 0..group_data {
+            if local == missing_local {
+                continue;
+            }
+            let index = group_chunk_index(scheme, group, local);
+            if present & (1u64 << index) == 0 {
+                continue;
+            }
+            let chunk = padded_chunk(buffer, chunk_len, index);
+            let local_weight =
+                u8::try_from(local + 1).expect("a group column weight fits a nonzero byte");
+            for x in 0..tail {
+                known[x] ^= gf_mul(local_weight, chunk[logical + x]);
+            }
+        }
+        for x in 0..tail {
+            out[logical + x] = gf_mul(inverse, known[x]);
+        }
+    }
+    out
+}
+
+/// Rebuild two missing data chunks of an EVENODD group from both `P`
+/// and `Q`: peel the row and diagonal equations along the diagonal
+/// chain, then solve the two GF(256) tail symbols at each byte position.
+#[allow(clippy::too_many_arguments)]
+fn rebuild_two(
+    buffer: &[u8],
+    scheme: u8,
+    data_count: usize,
+    chunk_len: usize,
+    group: usize,
+    present: u64,
+    first: usize,
+    second: usize,
+    p: &[u8],
+    q: &[u8],
+) -> (Vec<u8>, Vec<u8>) {
+    let group_data = group_data_count(scheme, data_count, group);
+    let prime = prime_for_columns(group_data);
+    let rows = prime - 1;
+    let block = chunk_len / rows;
+    let logical = block * rows;
+    let tail = chunk_len - logical;
+    let mut first_chunk = vec![0u8; chunk_len];
+    let mut second_chunk = vec![0u8; chunk_len];
+
+    if block > 0 {
+        // The adjuster is the XOR of every stored row of P and Q:
+        // the row parities cover every block once, and the diagonal
+        // parities cover every block off the missing diagonal once,
+        // leaving the missing diagonal's blocks.
+        let mut adjuster = vec![0u8; block];
+        for row in 0..rows {
+            let start = row * block;
+            for x in 0..block {
+                adjuster[x] ^= p[start + x] ^ q[start + x];
+            }
+        }
+
+        // Row syndromes: X[row] XOR Y[row].
+        let mut row_rhs = p[..logical].to_vec();
+        for local in 0..group_data {
+            if local == first || local == second {
+                continue;
+            }
+            let index = group_chunk_index(scheme, group, local);
+            if present & (1u64 << index) == 0 {
+                continue;
+            }
+            let chunk = padded_chunk(buffer, chunk_len, index);
+            for row in 0..rows {
+                let start = row * block;
+                xor_into(
+                    &mut row_rhs[start..start + block],
+                    &chunk[start..start + block],
+                );
+            }
+        }
+
+        // Diagonal syndromes `T[d]`: the missing columns' contribution
+        // to every diagonal, including the missing diagonal `p - 1`.
+        let mut diagonals = vec![0u8; prime * block];
+        for diagonal in 0..rows {
+            let start = diagonal * block;
+            for x in 0..block {
+                diagonals[start + x] = q[start + x] ^ adjuster[x];
+            }
+        }
+        diagonals[rows * block..prime * block].copy_from_slice(&adjuster);
+        for local in 0..group_data {
+            if local == first || local == second {
+                continue;
+            }
+            let index = group_chunk_index(scheme, group, local);
+            if present & (1u64 << index) == 0 {
+                continue;
+            }
+            let chunk = padded_chunk(buffer, chunk_len, index);
+            for row in 0..rows {
+                let diagonal = (row + local) % prime;
+                let source = row * block;
+                let target = diagonal * block;
+                xor_into(
+                    &mut diagonals[target..target + block],
+                    &chunk[source..source + block],
+                );
+            }
+        }
+
+        // Walk the diagonal cycle. Start from the diagonal whose X
+        // row is the imaginary row `p - 1`, which solves one Y row
+        // directly; then each row parity solves the matching X row
+        // and each diagonal solves the next Y row.
+        let start_diagonal = (prime - 1 + first) % prime;
+        let start_block = start_diagonal * block;
+        let mut y_current = diagonals[start_block..start_block + block].to_vec();
+        let mut row = (start_diagonal + prime - second) % prime;
+        second_chunk[row * block..(row + 1) * block].copy_from_slice(&y_current);
+        let mut x_current = vec![0u8; block];
+        for _ in 0..rows {
+            let row_start = row * block;
+            for x in 0..block {
+                x_current[x] = y_current[x] ^ row_rhs[row_start + x];
+            }
+            first_chunk[row_start..row_start + block].copy_from_slice(&x_current);
+            let diagonal = (row + first) % prime;
+            let diagonal_start = diagonal * block;
+            for x in 0..block {
+                diagonals[diagonal_start + x] ^= x_current[x];
+            }
+            let next = (diagonal + prime - second) % prime;
+            if next == prime - 1 {
+                break;
+            }
+            y_current.copy_from_slice(&diagonals[diagonal_start..diagonal_start + block]);
+            second_chunk[next * block..(next + 1) * block].copy_from_slice(&y_current);
+            row = next;
+        }
+    }
+
+    if tail > 0 {
+        let first_weight =
+            u8::try_from(first + 1).expect("a group column weight fits a nonzero byte");
+        let second_weight =
+            u8::try_from(second + 1).expect("a group column weight fits a nonzero byte");
+        let mut sum = p[logical..chunk_len].to_vec();
+        let mut weighted = q[logical..chunk_len].to_vec();
+        for local in 0..group_data {
+            if local == first || local == second {
+                continue;
+            }
+            let index = group_chunk_index(scheme, group, local);
+            if present & (1u64 << index) == 0 {
+                continue;
+            }
+            let chunk = padded_chunk(buffer, chunk_len, index);
+            let weight =
+                u8::try_from(local + 1).expect("a group column weight fits a nonzero byte");
+            for x in 0..tail {
+                let byte = chunk[logical + x];
+                sum[x] ^= byte;
+                weighted[x] ^= gf_mul(weight, byte);
+            }
+        }
+        let inverse = gf_inv(first_weight ^ second_weight);
+        for x in 0..tail {
+            let first_tail = gf_mul(inverse, weighted[x] ^ gf_mul(second_weight, sum[x]));
+            first_chunk[logical + x] = first_tail;
+            second_chunk[logical + x] = sum[x] ^ first_tail;
+        }
+    }
+    (first_chunk, second_chunk)
+}
+
+/// Walk one run of a burst at the front of `bytes` — the segments a
+/// receive offload merged, or one segment the loss left alone —
+/// verify every header's tag, and hand each chunk to `absorb` with
+/// its chunk index. Returns the facts the verified headers agree on
+/// and how many bytes of `bytes` the run spans, or `None` when the
+/// first header fails its tag or its fields.
+///
+/// A receive offload merges packets by flow and size alone, so one
+/// datagram can carry the end of one burst and the beginning of the
+/// next, and segments of one burst in arrival order rather than wire
+/// order. A verified header of another burst ends the run before it:
+/// the caller walks the rest of the datagram from there. Each verified
+/// header names its own wire length — the last data chunk may be
+/// shorter by its tail, every other segment fills the stride — so the
+/// walk takes segments in whatever order they arrived. A header that
+/// fails its tag or fields costs the wire position it sits at alone:
+/// the walk advances by the expected wire length and continues, so the
+/// chunks around a corrupted segment still reassemble and the parities
+/// cover the hole. A short trailing segment holds the tail — the last
+/// data chunk — and nothing else; the walk accepts it as such and no
 /// further.
 pub fn absorb_run(
     bytes: &[u8],
     key: &crate::crypto::SegmentKey,
     mut absorb: impl FnMut(&BurstFacts, u8, &[u8]),
-) -> Option<BurstFacts> {
+) -> Option<(BurstFacts, usize)> {
     let (scheme, stride, index, count, sealed_len, id) = take_header(bytes, key)?;
-    if scheme != SCHEME_XOR {
-        return None;
-    }
+    let parities = parity_segments(scheme)?;
     let facts = BurstFacts {
         stride,
+        scheme,
         data_count: count,
         sealed_len,
         id,
     };
     let layout = facts.layout()?;
+    let data_count = usize::from(count);
+    let total_segments = data_count + parities;
+    if usize::from(index) >= total_segments {
+        return None;
+    }
+    let stride_len = usize::from(stride);
     let tail_len = layout.tail_len(usize::from(sealed_len));
+    let wire_len = |index: u8| {
+        if usize::from(index) + 1 == data_count {
+            HEADER_LEN + tail_len
+        } else {
+            stride_len
+        }
+    };
 
     let mut offset = 0;
     let mut expected = index;
     loop {
         let remaining = bytes.len() - offset;
-        let stride_len = usize::from(stride);
-        if remaining >= stride_len {
-            // A full segment. Its header must carry the tag, the
-            // facts, and the index the wire order places here; one
-            // that fails any of them skips its segment alone.
-            match take_header_at(bytes, offset, key) {
-                Some((_, stride_i, index_i, count_i, sealed_i, id_i))
-                    if (stride_i, count_i, sealed_i, id_i) == (stride, count, sealed_len, id)
-                        && index_i == expected =>
-                {
+        if remaining < HEADER_LEN {
+            return Some((facts, bytes.len()));
+        }
+        let (skip_len, next) = match take_header_at(bytes, offset, key) {
+            Some((scheme_i, stride_i, index_i, count_i, sealed_i, id_i)) => {
+                let header = BurstFacts {
+                    stride: stride_i,
+                    scheme: scheme_i,
+                    data_count: count_i,
+                    sealed_len: sealed_i,
+                    id: id_i,
+                };
+                if header != facts {
+                    // A verified header of another burst begins here.
+                    // The current burst ended before it or lost its
+                    // remaining segments; the caller walks it next.
+                    return Some((facts, offset));
+                }
+                if usize::from(index_i) < total_segments {
+                    let wire_len = wire_len(index_i);
+                    if remaining < wire_len {
+                        // The datagram ends inside this segment.
+                        return Some((facts, bytes.len()));
+                    }
                     absorb(
                         &facts,
                         index_i,
-                        &bytes[offset + HEADER_LEN..offset + stride_len],
+                        &bytes[offset + HEADER_LEN..offset + wire_len],
                     );
-                }
-                _ => {}
-            }
-            let Some(next) = facts.successor(expected) else {
-                return Some(facts);
-            };
-            expected = next;
-            offset += stride_len;
-        } else if remaining > HEADER_LEN {
-            // The short tail: only the last data chunk may fall short
-            // of the stride, and by exactly its own length.
-            if let Some((_, _, index_i, _, _, _)) = take_header_at(bytes, offset, key) {
-                if usize::from(index_i) + 1 == layout.data_count
-                    && index_i == expected
-                    && remaining == HEADER_LEN + tail_len
-                {
-                    absorb(&facts, index_i, &bytes[offset + HEADER_LEN..]);
+                    (wire_len, facts.successor(index_i).unwrap_or(index_i))
+                } else {
+                    // A header whose index names no segment of the
+                    // burst fails like a corrupted one.
+                    (
+                        wire_len(expected),
+                        facts.successor(expected).unwrap_or(expected),
+                    )
                 }
             }
-            return Some(facts);
-        } else {
-            // A remainder too short for a header ends the walk.
-            return Some(facts);
+            // A header that fails its tag or fields costs the segment
+            // at this wire position alone; the walk advances past it.
+            None => (
+                wire_len(expected),
+                facts.successor(expected).unwrap_or(expected),
+            ),
+        };
+        if remaining < skip_len {
+            // The datagram ends inside the segment at this position.
+            return Some((facts, bytes.len()));
         }
+        offset += skip_len;
+        expected = next;
     }
 }
 
@@ -389,9 +1231,11 @@ fn take_header_at(
 }
 
 /// Write one segment header: the fields, then the tag over them.
+#[allow(clippy::too_many_arguments)]
 fn put_header(
     out: &mut [u8],
     key: &crate::crypto::SegmentKey,
+    scheme: u8,
     stride: u16,
     index: u8,
     count: u8,
@@ -401,7 +1245,7 @@ fn put_header(
     let sealed_len = u16::try_from(sealed_len).expect("the sealed length fits the field");
     let mut fields = [0u8; FIELDS_LEN];
     fields[0] = MAGIC;
-    fields[1] = SCHEME_XOR;
+    fields[1] = scheme;
     fields[2..4].copy_from_slice(&stride.to_be_bytes());
     fields[4] = index;
     fields[5] = count;
@@ -425,19 +1269,106 @@ mod tests {
         SegmentKey::new(&[0x24u8; 32])
     }
 
-    /// A sealed packet of 60000 bytes: the frame size the giant path
-    /// exists for, 42 data chunks of a 1472-byte stride.
-    fn sealed() -> Vec<u8> {
-        let mut sealed = Vec::with_capacity(60_000);
+    /// A deterministic sealed packet of `len` bytes.
+    fn pattern(len: usize) -> Vec<u8> {
+        let mut sealed = Vec::with_capacity(len);
         let mut state = 0x1234_5678u32;
-        for _ in 0..60_000 {
+        for _ in 0..len {
             state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             sealed.push(u8::try_from(state >> 24).expect("the byte fits"));
         }
         sealed
     }
 
+    /// The 60 KB sealed packet the giant path exists for.
+    fn sealed() -> Vec<u8> {
+        pattern(60_000)
+    }
+
     const STRIDE: u16 = 1472;
+
+    /// The segments of a burst, split at the stride.
+    fn segments(burst: &[u8], stride: u16) -> Vec<&[u8]> {
+        burst.chunks(usize::from(stride)).collect()
+    }
+
+    /// The layout facts of one burst.
+    fn facts_of(layout: Layout, sealed_len: usize, id: u32) -> BurstFacts {
+        BurstFacts {
+            stride: layout.stride,
+            scheme: layout.scheme,
+            data_count: u8::try_from(layout.data_count).expect("the count fits a byte"),
+            sealed_len: u16::try_from(sealed_len).expect("the length fits the field"),
+            id,
+        }
+    }
+
+    /// Reassemble a burst the way the engine's assembly does, with the
+    /// data chunks in `missing` and the parity slots in
+    /// `lost_parities` absent. Returns the rebuilt sealed packet when
+    /// every group recovers.
+    fn rebuilt_with(
+        sealed: &[u8],
+        stride: u16,
+        missing: &[usize],
+        lost_parities: &[usize],
+    ) -> Option<Vec<u8>> {
+        let layout = layout(sealed.len(), stride)?;
+        let chunk_len = layout.chunk_len();
+        let parities = layout.parity_count();
+        let burst = build(&key(), sealed, stride, 7)?;
+        let segs = segments(&burst, stride);
+        let mut buffer = vec![0u8; layout.data_count * chunk_len];
+        let mut present = 0u64;
+        for index in 0..layout.data_count {
+            if missing.contains(&index) {
+                continue;
+            }
+            let offset = index * chunk_len;
+            let end = (offset + chunk_len).min(sealed.len());
+            buffer[offset..offset + end - offset].copy_from_slice(&sealed[offset..end]);
+            present |= 1u64 << index;
+        }
+        let mut parity: Vec<Option<Vec<u8>>> = (0..parities)
+            .map(|slot| {
+                if lost_parities.contains(&slot) {
+                    None
+                } else {
+                    Some(segs[slot][HEADER_LEN..HEADER_LEN + chunk_len].to_vec())
+                }
+            })
+            .collect();
+        for group in 0..group_count(layout.scheme) {
+            let p = parity_slot(layout.scheme, group, 0).and_then(|slot| parity[slot].take());
+            let q = parity_slot(layout.scheme, group, 1).and_then(|slot| parity[slot].take());
+            if !recover_group(
+                layout.scheme,
+                layout.data_count,
+                chunk_len,
+                group,
+                &mut buffer,
+                &mut present,
+                p.as_deref(),
+                q.as_deref(),
+            ) {
+                return None;
+            }
+        }
+        let mask = (1u64 << layout.data_count) - 1;
+        if present != mask {
+            return None;
+        }
+        Some(buffer[..sealed.len()].to_vec())
+    }
+
+    fn rebuilt(
+        sealed: &[u8],
+        stride: u16,
+        missing: &[usize],
+        lost_parities: &[usize],
+    ) -> Option<Vec<u8>> {
+        rebuilt_with(sealed, stride, missing, lost_parities)
+    }
 
     #[test]
     fn the_layout_splits_the_packet_into_budget_sized_segments() {
@@ -445,37 +1376,101 @@ mod tests {
         let layout = layout(sealed.len(), STRIDE).expect("the layout");
         let chunk_len = usize::from(STRIDE) - HEADER_LEN;
         assert_eq!(layout.data_count, sealed.len().div_ceil(chunk_len));
+        assert_eq!(layout.scheme, SCHEME_EVENODD);
+        assert_eq!(layout.parity_count(), 2);
         // All but the last segment fill the stride; the tail carries
         // the remainder and closes the burst.
         let tail = layout.tail_len(sealed.len());
         assert!(tail <= chunk_len);
         assert_eq!(
             layout.burst_len,
-            (layout.data_count + PARITY_SEGMENTS - 1) * usize::from(STRIDE) + HEADER_LEN + tail
+            (layout.data_count + layout.parity_count() - 1) * usize::from(STRIDE)
+                + HEADER_LEN
+                + tail
         );
         assert!(layout.burst_len > sealed.len());
+    }
+
+    #[test]
+    fn the_scheme_adapts_to_the_chunk_count() {
+        // A short burst up to fourteen data chunks takes one XOR
+        // parity; the next chunk takes two EVENODD parities; the
+        // forty-third takes the four-parity striped form; the
+        // sixty-first is refused.
+        let stride = 100u16;
+        let chunk_len = usize::from(stride) - HEADER_LEN;
+        let xor_max = chunk_len * XOR_MAX_DATA_CHUNKS;
+        let xor_layout = layout(xor_max, stride).expect("the XOR layout");
+        assert_eq!(xor_layout.data_count, XOR_MAX_DATA_CHUNKS);
+        assert_eq!(xor_layout.scheme, SCHEME_XOR);
+        assert_eq!(xor_layout.parity_count(), 1);
+
+        let evenodd_layout = layout(xor_max + 1, stride).expect("the EVENODD layout");
+        assert_eq!(evenodd_layout.data_count, XOR_MAX_DATA_CHUNKS + 1);
+        assert_eq!(evenodd_layout.scheme, SCHEME_EVENODD);
+        assert_eq!(evenodd_layout.parity_count(), 2);
+
+        let evenodd_max = chunk_len * EVENODD_MAX_DATA_CHUNKS;
+        let striped_layout = layout(evenodd_max + 1, stride).expect("the striped layout");
+        assert_eq!(striped_layout.data_count, EVENODD_MAX_DATA_CHUNKS + 1);
+        assert_eq!(striped_layout.scheme, SCHEME_STRIPED_EVENODD);
+        assert_eq!(striped_layout.parity_count(), 4);
+
+        let max = chunk_len * MAX_DATA_CHUNKS;
+        assert!(layout(max, stride).is_some());
+        assert!(layout(max + 1, stride).is_none());
+    }
+
+    #[test]
+    fn the_longest_striped_burst_uses_all_sixty_four_segments() {
+        // A one-byte chunk admits sixty data chunks plus four parity
+        // segments, the kernel's UDP-GSO limit exactly.
+        let longest = layout(60, 21).expect("sixty chunks fit");
+        assert_eq!(longest.data_count, 60);
+        assert_eq!(longest.scheme, SCHEME_STRIPED_EVENODD);
+        assert_eq!(longest.parity_count(), 4);
+        assert_eq!(longest.data_count + longest.parity_count(), MAX_SEGMENTS);
+        assert!(layout(61, 21).is_none());
+        // The striped form also serves the largest sealed length that
+        // fits the 16-bit header field when the stride is large.
+        assert!(layout(u16::MAX as usize, 1472).is_some());
+        assert!(layout(u16::MAX as usize + 1, 1472).is_none());
     }
 
     #[test]
     fn a_stride_without_room_for_a_header_builds_nothing() {
         let stride = u16::try_from(HEADER_LEN).expect("the header fits the field");
         assert!(layout(60_000, stride).is_none());
-        // One chunk byte is enough for a packet the segment count
-        // holds.
+        // A short packet at a stride that leaves a chunk byte still
+        // builds: a count in the XOR range uses the single parity, and
+        // a longer one puts its whole tiny chunk under the tail code.
         let room = stride + 1;
-        assert!(layout(40, room).is_some());
+        assert_eq!(
+            layout(MIN_SEALED_LEN, stride + 2).map(|layout| layout.scheme),
+            Some(SCHEME_XOR)
+        );
+        assert_eq!(
+            layout(40, room).map(|layout| layout.scheme),
+            Some(SCHEME_EVENODD)
+        );
+        assert_eq!(
+            rebuilt(&pattern(40), room, &[3, 17], &[]),
+            Some(pattern(40))
+        );
         // A packet too short to be a sealed data packet builds
         // nothing.
         assert!(layout(MIN_SEALED_LEN - 1, STRIDE).is_none());
     }
 
     #[test]
-    fn more_segments_than_the_kernel_accepts_builds_nothing() {
-        // A stride of 21 bytes holds one chunk byte, so a packet of
-        // 64 chunks spans more segments than the kernel's UDP-GSO
-        // send accepts.
+    fn more_segments_than_the_kernel_limit_builds_nothing() {
+        // One chunk byte means one segment per data chunk; sixty-one
+        // data chunks plus four parities cross the 64-segment limit.
+        assert!(layout(61, 21).is_none());
         assert!(layout(64, 21).is_none());
-        assert!(layout(63, 21).is_some());
+        // The longest single EVENODD column builds at a normal
+        // stride.
+        assert!(layout(42 * 1452, STRIDE).is_some());
     }
 
     #[test]
@@ -489,38 +1484,264 @@ mod tests {
         // The whole burst as one datagram — the merge the receive
         // offload builds — hands over every chunk in wire order.
         let mut absorbed: Vec<(u8, Vec<u8>)> = Vec::new();
-        let facts = absorb_run(&burst, &key, |_, index, chunk| {
+        let (facts, consumed) = absorb_run(&burst, &key, |_, index, chunk| {
             absorbed.push((index, chunk.to_vec()));
         })
         .expect("the run parses");
-        assert_eq!(
-            facts,
-            BurstFacts {
-                stride: STRIDE,
-                data_count: u8::try_from(layout.data_count).expect("the count fits a byte"),
-                sealed_len: u16::try_from(sealed.len()).expect("the length fits the field"),
-                id: 0x0dd0_bee5,
-            }
-        );
-        // The parity segment comes first, then the data chunks.
-        assert_eq!(absorbed.len(), layout.data_count + PARITY_SEGMENTS);
+        assert_eq!(facts, facts_of(layout, sealed.len(), 0x0dd0_bee5));
+        assert_eq!(consumed, burst.len());
+        // The parity segments come first, then the data chunks.
+        assert_eq!(absorbed.len(), layout.data_count + layout.parity_count());
         let count = u8::try_from(layout.data_count).expect("the count fits a byte");
-        assert_eq!(absorbed[0].0, count);
-        for (position, (index, chunk)) in absorbed.iter().enumerate().skip(1) {
-            let i = position - 1;
-            assert_eq!(*index as usize, i);
-            let start = i * layout.chunk_len();
-            let end = (start + layout.chunk_len()).min(sealed.len());
-            assert_eq!(chunk.as_slice(), &sealed[start..end]);
+        for (position, (index, chunk)) in absorbed.iter().enumerate() {
+            if position < layout.parity_count() {
+                assert_eq!(*index, count + u8::try_from(position).unwrap());
+            } else {
+                let i = position - layout.parity_count();
+                assert_eq!(*index as usize, i);
+                let start = i * layout.chunk_len();
+                let end = (start + layout.chunk_len()).min(sealed.len());
+                assert_eq!(chunk.as_slice(), &sealed[start..end]);
+            }
         }
-        // The parity chunk is the XOR of the padded data chunks.
-        let mut parity = vec![0u8; layout.chunk_len()];
-        for (_, chunk) in &absorbed[1..] {
+    }
+
+    #[test]
+    fn the_striped_burst_round_trips_and_alternates_groups() {
+        // Forty-six data chunks at a smaller stride cross into the
+        // striped scheme while fitting the header's length field.
+        let stride = 1000u16;
+        let chunk_len = usize::from(stride) - HEADER_LEN;
+        let sealed = pattern(46 * chunk_len);
+        let layout = layout(sealed.len(), stride).expect("the layout");
+        assert_eq!(layout.data_count, 46);
+        assert_eq!(layout.scheme, SCHEME_STRIPED_EVENODD);
+        let burst = build(&key(), &sealed, stride, 9).expect("the burst");
+        let mut indices = Vec::new();
+        let (facts, consumed) =
+            absorb_run(&burst, &key(), |_, index, _| indices.push(index)).expect("the run parses");
+        assert_eq!(facts, facts_of(layout, sealed.len(), 9));
+        assert_eq!(consumed, burst.len());
+        let count = u8::try_from(layout.data_count).expect("the count fits a byte");
+        assert_eq!(&indices[..4], &[count, count + 1, count + 2, count + 3]);
+        for (position, index) in indices.iter().enumerate().skip(4) {
+            assert_eq!(usize::from(*index), position - 4);
+        }
+        // A contiguous block of four lost segments leaves at most two
+        // missing in either group, and the burst rebuilds.
+        let segments = segments(&burst, stride);
+        for start in 0..=segments.len() - 4 {
+            let missing_data: Vec<usize> = (start..start + 4)
+                .filter(|&position| position >= 4)
+                .map(|position| position - 4)
+                .collect();
+            let lost_parities: Vec<usize> = (start..start + 4)
+                .filter(|position| *position < 4)
+                .collect();
+            assert_eq!(
+                rebuilt_with(&sealed, stride, &missing_data, &lost_parities).as_deref(),
+                Some(sealed.as_slice()),
+                "contiguous loss at wire position {start}"
+            );
+        }
+    }
+
+    #[test]
+    fn evenodd_rebuilds_any_single_or_double_lost_chunk() {
+        // The whole 42-chunk array, all leading rows and the GF tail,
+        // over every single data chunk with every parity combination
+        // and every pair of data chunks.
+        let sealed = sealed();
+        let layout = layout(sealed.len(), STRIDE).expect("the layout");
+        assert_eq!(layout.data_count, 42);
+        assert_eq!(layout.scheme, SCHEME_EVENODD);
+        for first in 0..layout.data_count {
+            assert_eq!(
+                rebuilt(&sealed, STRIDE, &[first], &[]).as_deref(),
+                Some(sealed.as_slice())
+            );
+            // Without P, Q alone still rebuilds one missing chunk;
+            // without Q, P does.
+            assert_eq!(
+                rebuilt(&sealed, STRIDE, &[first], &[0]).as_deref(),
+                Some(sealed.as_slice()),
+                "Q-only recovery of chunk {first}"
+            );
+            assert_eq!(
+                rebuilt(&sealed, STRIDE, &[first], &[1]).as_deref(),
+                Some(sealed.as_slice()),
+                "P-only recovery of chunk {first}"
+            );
+            for second in (first + 1)..layout.data_count {
+                assert_eq!(
+                    rebuilt(&sealed, STRIDE, &[first, second], &[]).as_deref(),
+                    Some(sealed.as_slice()),
+                    "lost data chunks {first} and {second}"
+                );
+                assert!(rebuilt(&sealed, STRIDE, &[first, second], &[0]).is_none());
+                assert!(rebuilt(&sealed, STRIDE, &[first, second], &[1]).is_none());
+            }
+        }
+        // Losing both parities alone costs nothing; a whole chunk of
+        // three missing data chunks is beyond two parities.
+        assert_eq!(
+            rebuilt(&sealed, STRIDE, &[], &[0, 1]).as_deref(),
+            Some(sealed.as_slice())
+        );
+        assert!(rebuilt(&sealed, STRIDE, &[0, 1, 2], &[]).is_none());
+    }
+
+    #[test]
+    fn evenodd_tail_only_chunks_rebuild_through_gf() {
+        // A stride whose chunk is shorter than the EVENODD row count
+        // puts every byte under the GF tail code; the array's bulk
+        // path has zero rows.
+        let stride = 40u16;
+        let chunk_len = usize::from(stride) - HEADER_LEN;
+        assert!(chunk_len < 30);
+        let sealed = pattern(chunk_len * 20 + 5);
+        let layout = layout(sealed.len(), stride).expect("the layout");
+        assert_eq!(layout.scheme, SCHEME_EVENODD);
+        for first in 0..layout.data_count {
+            assert_eq!(
+                rebuilt(&sealed, stride, &[first], &[0]).as_deref(),
+                Some(sealed.as_slice())
+            );
+            for second in (first + 1)..layout.data_count {
+                assert_eq!(
+                    rebuilt(&sealed, stride, &[first, second], &[]).as_deref(),
+                    Some(sealed.as_slice())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn striped_groups_rebuild_any_two_in_one_group_and_four_in_a_block() {
+        // A 60-chunk burst at a stride where its chunks fit the header
+        // length field: two groups of thirty data chunks each, with a
+        // non-empty bulk and a short GF tail.
+        let stride = 1000u16;
+        let chunk_len = usize::from(stride) - HEADER_LEN;
+        let sealed = pattern(59 * chunk_len + 500);
+        let layout = layout(sealed.len(), stride).expect("the layout");
+        assert_eq!(layout.data_count, 60);
+        assert_eq!(layout.scheme, SCHEME_STRIPED_EVENODD);
+        // Every group rebuilds a single missing chunk through P, and
+        // through Q alone; any two missing chunks in one group need
+        // both of that group's parities.
+        for first in 0..layout.data_count {
+            assert_eq!(
+                rebuilt(&sealed, stride, &[first], &[]).as_deref(),
+                Some(sealed.as_slice())
+            );
+            let p_slot = first % 2;
+            assert_eq!(
+                rebuilt(&sealed, stride, &[first], &[p_slot]).as_deref(),
+                Some(sealed.as_slice())
+            );
+            for second in ((first + 2)..layout.data_count).step_by(2) {
+                assert_eq!(
+                    rebuilt(&sealed, stride, &[first, second], &[]).as_deref(),
+                    Some(sealed.as_slice()),
+                    "lost chunks {first} and {second}"
+                );
+                assert!(rebuilt(&sealed, stride, &[first, second], &[p_slot]).is_none());
+            }
+        }
+        // Loss of both data and parity across groups stays within the
+        // group capacity: one missing chunk in each group needs one
+        // surviving parity of each.
+        assert_eq!(
+            rebuilt(&sealed, stride, &[0, 1], &[1, 2]).as_deref(),
+            Some(sealed.as_slice())
+        );
+    }
+
+    #[test]
+    fn the_xor_form_rebuilds_one_lost_chunk() {
+        let sealed = pattern(1800);
+        let layout = layout(sealed.len(), STRIDE).expect("the layout");
+        assert_eq!(layout.scheme, SCHEME_XOR);
+        assert_eq!(layout.parity_count(), 1);
+        let burst = build(&key(), &sealed, STRIDE, 7).expect("the burst");
+        let key = key();
+        let mut absorbed = Vec::new();
+        let (_, consumed) = absorb_run(&burst, &key, |_, index, chunk| {
+            absorbed.push((index, chunk.to_vec()));
+        })
+        .expect("the run parses");
+        assert_eq!(consumed, burst.len());
+        assert_eq!(absorbed.len(), layout.data_count + 1);
+        assert_eq!(
+            absorbed[0].0,
+            u8::try_from(layout.data_count).expect("the count fits a byte")
+        );
+        // The parity is the XOR of the padded data chunks.
+        let chunk_len = layout.chunk_len();
+        let mut parity = vec![0u8; chunk_len];
+        for (index, chunk) in &absorbed[1..] {
+            assert!(usize::from(*index) < layout.data_count);
             for (p, byte) in parity.iter_mut().zip(chunk) {
                 *p ^= *byte;
             }
         }
         assert_eq!(absorbed[0].1, parity);
+    }
+
+    #[test]
+    fn the_reliability_bound_holds_for_every_scheme_range() {
+        // Probability of more than `parity` erasures among `segments`
+        // at a one-percent per-segment loss rate.
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_possible_wrap,
+            clippy::cast_precision_loss
+        )]
+        fn binomial_tail(segments: usize, parity: usize, p: f64) -> f64 {
+            let mut fail = 0.0;
+            let mut choose = 1.0;
+            for losses in 0..=segments {
+                let probability =
+                    choose * p.powi(losses as i32) * (1.0 - p).powi((segments - losses) as i32);
+                if losses > parity {
+                    fail += probability;
+                }
+                choose *= (segments - losses) as f64 / (losses + 1) as f64;
+            }
+            fail
+        }
+        let p = 0.01;
+        for data in 1..=XOR_MAX_DATA_CHUNKS {
+            assert!(
+                binomial_tail(data + 1, 1, p) <= p,
+                "{data} data chunks with XOR parity"
+            );
+        }
+        for data in (XOR_MAX_DATA_CHUNKS + 1)..=EVENODD_MAX_DATA_CHUNKS {
+            assert!(
+                binomial_tail(data + 2, 2, p) <= p,
+                "{data} data chunks with EVENODD parity"
+            );
+        }
+        for data in (EVENODD_MAX_DATA_CHUNKS + 1)..=MAX_DATA_CHUNKS {
+            let group0 = data.div_ceil(2);
+            let group1 = data / 2;
+            let fail0 = binomial_tail(group0 + 2, 2, p);
+            let fail1 = binomial_tail(group1 + 2, 2, p);
+            let fail = 1.0 - (1.0 - fail0) * (1.0 - fail1);
+            assert!(fail <= p, "{data} data chunks with striped EVENODD parity");
+        }
+        // The XOR and single-group boundaries are tight: one more data
+        // chunk crosses the one-percent bound. The striped form stops
+        // at the kernel's 64-segment cap before its group bound binds;
+        // its per-group limit is thirty data chunks and two parities.
+        assert!(binomial_tail(16, 1, p) > p);
+        assert!(binomial_tail(45, 2, p) > p);
+        let group_limit = binomial_tail(32, 2, p);
+        assert!(1.0 - (1.0 - group_limit).powi(2) <= p);
+        let beyond_group = 1.0 - (1.0 - binomial_tail(35, 2, p)).powi(2);
+        assert!(beyond_group > p);
     }
 
     #[test]
@@ -532,15 +1753,146 @@ mod tests {
         let sealed = sealed();
         let layout = layout(sealed.len(), STRIDE).expect("the layout");
         let burst = build(&key, &sealed, STRIDE, 7).expect("the burst");
-        let start = 3 * usize::from(STRIDE);
+        let parities = layout.parity_count();
+        let start = (parities + 2) * usize::from(STRIDE);
         let mut absorbed = Vec::new();
-        absorb_run(&burst[start..], &key, |_, index, chunk| {
+        let (facts, consumed) = absorb_run(&burst[start..], &key, |_, index, chunk| {
             absorbed.push((index, chunk.to_vec()));
         })
         .expect("the run parses");
-        // The wire position 3 is the data chunk 2.
+        assert_eq!(facts, facts_of(layout, sealed.len(), 7));
+        assert_eq!(consumed, burst.len() - start);
+        // The wire position after the parities and two data chunks
+        // starts at data chunk 2.
         assert_eq!(absorbed.first().map(|(i, _)| *i), Some(2));
-        assert_eq!(absorbed.len(), layout.data_count + PARITY_SEGMENTS - 3);
+        assert_eq!(
+            absorbed.len(),
+            layout.data_count + layout.parity_count() - parities - 2
+        );
+    }
+
+    #[test]
+    fn a_datagram_walks_each_burst_it_carries() {
+        // A receive offload merges packets by flow and size alone, so
+        // one datagram can carry the end of one burst and the head of
+        // the next. A run stops at its own wire end, even when its
+        // last data chunk is shorter than the stride, and the next run
+        // starts at the next burst's leading header.
+        let key = key();
+        let first = pattern(1800);
+        let first_layout = layout(first.len(), STRIDE).expect("the layout");
+        assert_eq!(first_layout.scheme, SCHEME_XOR);
+        let first_tail = first_layout.tail_len(first.len());
+        assert!(first_tail < first_layout.chunk_len());
+        let first_burst = build(&key, &first, STRIDE, 11).expect("the burst");
+        let second = sealed();
+        let second_layout = layout(second.len(), STRIDE).expect("the layout");
+        let second_burst = build(&key, &second, STRIDE, 12).expect("the burst");
+        let mut datagram = first_burst.clone();
+        datagram.extend_from_slice(&second_burst);
+
+        let mut chunks = Vec::new();
+        let (facts, consumed) = absorb_run(&datagram, &key, |_, index, chunk| {
+            chunks.push((index, chunk.to_vec()));
+        })
+        .expect("the first run parses");
+        assert_eq!(facts, facts_of(first_layout, first.len(), 11));
+        assert_eq!(consumed, first_burst.len());
+        assert_eq!(chunks.len(), first_layout.data_count + 1);
+        // The short tail is the last chunk of the run and keeps its
+        // own length; the next burst's header is not part of it.
+        let count = u8::try_from(first_layout.data_count).expect("the count fits a byte");
+        let (index, tail) = chunks.last().expect("the tail chunk");
+        assert_eq!(*index, count - 1);
+        assert_eq!(tail.len(), first_tail);
+        let tail_start = (first_layout.data_count - 1) * first_layout.chunk_len();
+        assert_eq!(tail.as_slice(), &first[tail_start..]);
+
+        let mut second_chunks = 0;
+        let (second_facts, second_consumed) =
+            absorb_run(&datagram[consumed..], &key, |_, _, _| second_chunks += 1)
+                .expect("the second run parses");
+        assert_eq!(second_facts, facts_of(second_layout, second.len(), 12));
+        assert_eq!(second_consumed, second_burst.len());
+        assert_eq!(consumed + second_consumed, datagram.len());
+        assert_eq!(
+            second_chunks,
+            second_layout.data_count + second_layout.parity_count()
+        );
+    }
+
+    #[test]
+    fn a_merged_run_accepts_segments_in_arrival_order() {
+        // The receive offload merges by flow and size with no transport
+        // sequence to sort by, so equal-sized segments that arrive
+        // swapped still merge into one datagram. Every header names its
+        // own chunk and wire length, so the walk absorbs the run in
+        // arrival order.
+        let key = key();
+        let sealed = sealed();
+        let layout = layout(sealed.len(), STRIDE).expect("the layout");
+        let burst = build(&key, &sealed, STRIDE, 7).expect("the burst");
+        let pieces = segments(&burst, STRIDE);
+        let mut order: Vec<usize> = (0..pieces.len()).collect();
+        order.swap(0, 1);
+        order.swap(2, 3);
+        let mut merged = Vec::new();
+        for position in order {
+            merged.extend_from_slice(pieces[position]);
+        }
+        let mut indices = Vec::new();
+        let (facts, consumed) = absorb_run(&merged, &key, |_, index, chunk| {
+            indices.push((index, chunk.len()));
+        })
+        .expect("the reordered run parses");
+        assert_eq!(facts, facts_of(layout, sealed.len(), 7));
+        assert_eq!(consumed, merged.len());
+        assert_eq!(indices.len(), layout.data_count + layout.parity_count());
+        let count = u8::try_from(layout.data_count).expect("the count fits a byte");
+        // The first four segments arrived as Q, P, data 1, data 0.
+        assert_eq!(
+            indices[..4],
+            [(count + 1, 1452), (count, 1452), (1, 1452), (0, 1452)]
+        );
+        let tail = indices.last().expect("the tail segment");
+        assert_eq!(*tail, (count - 1, layout.tail_len(sealed.len())));
+    }
+
+    #[test]
+    fn a_lost_tail_ends_a_run_at_the_next_bursts_header() {
+        // When the end of a burst is lost, the next burst's verified
+        // header sits at the wire position the walk still expects.
+        // The walk ends the run before that header instead of consuming
+        // it as a missing segment, and the next run starts there.
+        let key = key();
+        let sealed = sealed();
+        let first_layout = layout(sealed.len(), STRIDE).expect("the layout");
+        let burst = build(&key, &sealed, STRIDE, 7).expect("the burst");
+        let pieces = segments(&burst, STRIDE);
+        let next = pattern(1800);
+        let next_layout = layout(next.len(), STRIDE).expect("the next layout");
+        let next_burst = build(&key, &next, STRIDE, 8).expect("the next burst");
+        for dropped in [1usize, 2] {
+            let kept = pieces.len() - dropped;
+            let mut prefix = Vec::new();
+            for piece in &pieces[..kept] {
+                prefix.extend_from_slice(piece);
+            }
+            let mut datagram = prefix.clone();
+            datagram.extend_from_slice(&next_burst);
+            let mut indices = Vec::new();
+            let (facts, consumed) = absorb_run(&datagram, &key, |_, index, _| {
+                indices.push(index);
+            })
+            .expect("the first run parses");
+            assert_eq!(facts, facts_of(first_layout, sealed.len(), 7));
+            assert_eq!(consumed, prefix.len());
+            assert_eq!(indices.len(), kept);
+            let (next_facts, next_consumed) =
+                absorb_run(&datagram[consumed..], &key, |_, _, _| {}).expect("the next run parses");
+            assert_eq!(next_facts, facts_of(next_layout, next.len(), 8));
+            assert_eq!(next_consumed, next_burst.len());
+        }
     }
 
     #[test]
@@ -557,28 +1909,25 @@ mod tests {
         let sealed = sealed();
         let layout = layout(sealed.len(), STRIDE).expect("the layout");
         let mut burst = build(&key, &sealed, STRIDE, 7).expect("the burst");
-        // Flip the chunk index of the second segment: the tag no
-        // longer covers the fields it carries, so the walk skips that
-        // segment and continues with the next, whose index the wire
-        // order still names.
-        burst[usize::from(STRIDE) + 4] ^= 1;
+        // Flip the chunk index of the third segment (the first data
+        // segment): the tag no longer covers the fields it carries,
+        // so the walk skips that segment and continues with the next,
+        // whose index the wire order still names.
+        burst[2 * usize::from(STRIDE) + 4] ^= 1;
         let mut absorbed = Vec::new();
-        let facts = absorb_run(&burst, &key, |_, index, chunk| {
+        let run = absorb_run(&burst, &key, |_, index, chunk| {
             absorbed.push((index, chunk.to_vec()));
         });
-        // The first header still verifies, so the facts come back.
-        assert!(facts.is_some());
-        assert_eq!(absorbed.len(), layout.data_count + PARITY_SEGMENTS - 1);
-        assert!(
-            !absorbed.iter().any(|(index, _)| *index == 0),
-            "the tampered chunk is skipped"
+        let (_, consumed) = run.expect("a tampered header skips its own segment");
+        assert_eq!(consumed, burst.len());
+        assert_eq!(
+            absorbed.len(),
+            layout.data_count + layout.parity_count() - 1
         );
-        // Every other chunk is there, so the parity covers the hole.
         let count = u8::try_from(layout.data_count).expect("the count fits a byte");
-        for index in 1..count {
-            assert!(absorbed.iter().any(|(i, _)| *i == index));
-        }
-        assert!(absorbed.iter().any(|(i, _)| *i == count));
+        assert!(!absorbed.iter().any(|(index, _)| *index == 0));
+        assert!(absorbed.iter().any(|(index, _)| *index == count));
+        assert!(absorbed.iter().any(|(index, _)| *index == count + 1));
     }
 
     #[test]
@@ -614,8 +1963,12 @@ mod tests {
         let largest = sealed_budget(STRIDE, budget);
         let fits = layout(largest, STRIDE).expect("the largest bursts");
         assert!(fits.burst_len <= budget);
-        let beyond = layout(largest + 1, STRIDE).expect("one more byte bursts too");
+        // The next byte starts the striped scheme, whose extra two
+        // parity segments cross the datagram budget.
+        let beyond = layout(largest + 1, STRIDE).expect("the next burst is lawful");
         assert!(beyond.burst_len > budget);
+        assert_eq!(fits.data_count, EVENODD_MAX_DATA_CHUNKS);
+        assert_eq!(fits.scheme, SCHEME_EVENODD);
         // A stride no lawful burst uses yields nothing.
         let stride = u16::try_from(HEADER_LEN).expect("the header fits the field");
         assert_eq!(sealed_budget(stride, budget), 0);
@@ -631,7 +1984,7 @@ mod tests {
         let mut burst = build(&key, &sealed, STRIDE, 7).expect("the burst");
         // Tamper the count of the first header and rebuild its tag
         // with the same key: the facts themselves are unlawful.
-        burst[5] = 60;
+        burst[5] = 61;
         let mut fields = [0u8; FIELDS_LEN];
         fields.copy_from_slice(&burst[..FIELDS_LEN]);
         let tag = key.header_tag(&fields);
@@ -639,10 +1992,28 @@ mod tests {
         assert!(absorb_run(&burst, &key, |_, _, _| {}).is_none());
 
         // A lawful burst with the scheme byte rewritten fails the
-        // same way once its tag is rebuilt: only the XOR scheme is
-        // defined.
+        // same way once its tag is rebuilt: the scheme must be the
+        // one its data chunk count selects.
         let mut burst = build(&key, &sealed, STRIDE, 7).expect("the burst");
-        burst[1] = 0x02;
+        burst[1] = SCHEME_XOR;
+        let mut fields = [0u8; FIELDS_LEN];
+        fields.copy_from_slice(&burst[..FIELDS_LEN]);
+        let tag = key.header_tag(&fields);
+        burst[FIELDS_LEN..HEADER_LEN].copy_from_slice(&tag);
+        assert!(absorb_run(&burst, &key, |_, _, _| {}).is_none());
+
+        // A scheme byte no scheme uses fails too.
+        let mut burst = build(&key, &sealed, STRIDE, 7).expect("the burst");
+        burst[1] = 0x7f;
+        let mut fields = [0u8; FIELDS_LEN];
+        fields.copy_from_slice(&burst[..FIELDS_LEN]);
+        let tag = key.header_tag(&fields);
+        burst[FIELDS_LEN..HEADER_LEN].copy_from_slice(&tag);
+        assert!(absorb_run(&burst, &key, |_, _, _| {}).is_none());
+
+        // An index outside the data and parity range names no segment.
+        let mut burst = build(&key, &sealed, STRIDE, 7).expect("the burst");
+        burst[4] = 200;
         let mut fields = [0u8; FIELDS_LEN];
         fields.copy_from_slice(&burst[..FIELDS_LEN]);
         let tag = key.header_tag(&fields);

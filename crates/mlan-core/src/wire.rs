@@ -27,7 +27,7 @@ pub const MSG_COOKIE_REPLY: u8 = 0x03;
 /// omits Ethernet padding and the FCS from the compressed payload, and
 /// rebuilds the minimum frame size on arrival. Version 5 carries a
 /// giant data packet as a segmented burst with per-segment headers and
-/// one XOR parity segment. A handshake of one version refuses the
+/// adaptive parity segments. A handshake of one version refuses the
 /// other, so no session mixes them.
 pub const PROTOCOL_VERSION: u16 = 5;
 

@@ -87,7 +87,7 @@ pub async fn run(networks: Vec<Network>) -> anyhow::Result<()> {
             network.config.underlay.giant = true;
             info!(
                 "the giant path seals each super-frame as one segmented burst; \
-                 one lost segment is recovered through the parity, two lose the frame"
+                 adaptive parity recovers contiguous lost blocks up to its parity count"
             );
         } else if wants_giant {
             warn!(
