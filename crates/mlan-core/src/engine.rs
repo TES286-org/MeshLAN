@@ -75,6 +75,35 @@ const DATA_FAILURES_BEFORE_PENALTY: u32 = 32;
 /// spoofed — and a re-handshake ends it at once.
 const DATA_PENALTY_PERIOD: Duration = Duration::from_secs(1);
 
+/// How many unfinished bursts one peer's decode windows hold at once.
+///
+/// The count aligns with the backward span of the session counter
+/// window (`session::RECV_WINDOW_BACKWARD`): a burst whose stragglers
+/// complete once the counter window slid further than that past its
+/// sealed packet fails every counter candidate anyway, so a larger
+/// ring would reassemble frames the session layer cannot open. The
+/// bound, not memory, is what loses the oldest bursts on a path whose
+/// reordering delay spans more concurrent bursts than this.
+pub const MAX_OPEN_BURSTS: usize = 16;
+
+/// How long one burst's decode window stays open, from the first
+/// segment of the burst that arrived. Within the grace a straggler of
+/// the burst fills its window; past it the window releases its memory
+/// and the burst's late segments die as stale. The bound covers the
+/// reordering delay paths show between the segments of one burst —
+/// load-balanced underlays and shaped links run it in the low
+/// milliseconds.
+pub const REASSEMBLY_GRACE: Duration = Duration::from_millis(5);
+
+/// The most bytes the open windows of one peer hold. Each window is
+/// accounted at its worst case — every data chunk and parity segment
+/// at the full chunk length — which the layout laws keep under two
+/// hundred kilobytes for every burst a lawful sender builds, so the
+/// count bound above binds first for real traffic and this budget
+/// stops a header that passes the segment tag but names an oversized
+/// layout from holding memory.
+const WINDOW_BYTE_BUDGET: usize = 2 * 1024 * 1024;
+
 /// Bytes the sealed unicast packet of one frame with `payload_len`
 /// bytes and `vnet` offload metadata spends on the wire: the
 /// `EtherType`, the tag, and — for a frame with metadata — the marker
@@ -419,7 +448,7 @@ impl Engine {
         // burst — a data packet whose ciphertext happens to start
         // with the magic byte — falls through to the data attempt.
         if burst::looks_like_segment(bytes) {
-            match self.on_burst_datagram(idx, bytes) {
+            match self.on_burst_datagram(idx, now, bytes) {
                 BurstOutcome::Delivered => {
                     self.clear_data_failures(idx);
                     return;
@@ -641,11 +670,13 @@ impl Engine {
     /// Advance timers: pending retries, retry expiry, and the periodic
     /// re-handshake. The tick also reclaims the state the return-routability
     /// machinery tracks: cookies an initiator has forgotten, allowance
-    /// entries of sources gone quiet, and the one-second budget window.
+    /// entries of sources gone quiet, the one-second budget window, and
+    /// burst decode windows whose reassembly grace elapsed.
     pub fn on_tick(&mut self, now: Instant) {
         for idx in 0..self.peers.len() {
             self.step_pending(idx, now);
             self.step_rekey(idx, now);
+            self.bursts[idx].prune_expired(now);
         }
         self.jar.prune(now);
         self.allowance
@@ -931,15 +962,19 @@ impl Engine {
     /// starts with the magic byte, most likely — and the caller falls
     /// back to the data attempt. A run that stores chunks but
     /// completes nothing stays pending: the window waits for the
-    /// other runs the loss split the burst into, and a newer burst
-    /// id closes it without a timer. A run of an older burst id is a
-    /// stale straggler; once the newest burst completed, duplicates
-    /// of it are ignored for the rest of the session.
-    fn on_burst_datagram(&mut self, idx: usize, bytes: &mut [u8]) -> BurstOutcome {
+    /// other runs the loss split the burst into, for the stragglers a
+    /// reordering path delivers late, and for the bounds or the grace
+    /// to retire it. A run of an older burst id fills the older
+    /// burst's window while it stays open; a burst id that names no
+    /// window and is not newer than the newest id seen — a duplicate
+    /// of a completed burst, or a straggler of a window the bounds or
+    /// the grace retired — stores nothing.
+    fn on_burst_datagram(&mut self, idx: usize, now: Instant, bytes: &mut [u8]) -> BurstOutcome {
         let Some(session) = self.peers[idx].session.as_ref() else {
             return BurstOutcome::NotABurst;
         };
         let key = session.recv_segment_key();
+        self.bursts[idx].prune_expired(now);
         let mut completed: Vec<BurstAssembly> = Vec::new();
         let mut parsed = false;
         let mut offset = 0;
@@ -947,7 +982,7 @@ impl Engine {
             let window = &mut self.bursts[idx];
             let Some((facts, consumed)) =
                 burst::absorb_run(&bytes[offset..], key, |facts, index, chunk| {
-                    window.ingest(facts, index, chunk);
+                    window.ingest(facts, index, chunk, now);
                 })
             else {
                 break;
@@ -1493,89 +1528,137 @@ enum BurstOutcome {
     NotABurst,
 }
 
-/// One peer's burst decode window: the newest burst id seen and, while
-/// it stays open, the assembly of that burst.
+/// One peer's burst decode windows: the assemblies of the newest
+/// unfinished bursts, keyed by burst id, bounded in count and bytes
+/// and released by the reassembly grace.
 ///
-/// A newer burst id closes the open window at once — the previous
-/// burst can no longer complete from chunks of a later burst, so the
-/// receiver drops it instead of waiting for a timeout. Reordering is
-/// settled by the burst id order: an older id is a stale straggler,
-/// and a duplicate of the newest burst after it completed matches no
-/// open assembly.
+/// A newer burst id opens a window without closing the older ones, so
+/// a straggler of an older burst — a segment the underlay delivered
+/// after the newer burst's first segment — fills the window it belongs
+/// to instead of dying at a burst boundary. The ring is bounded: the
+/// oldest window leaves when the count or the byte budget would
+/// overflow, and every window leaves once the grace elapses. A burst
+/// id that names no open window and is not newer than the newest id
+/// seen — a duplicate of a completed burst, or the straggler of an
+/// expired or evicted window — never opens one.
 #[derive(Debug, Default)]
 struct BurstWindow {
     /// The newest burst id of the session seen so far. It stays after
-    /// completion and remains even when the assembly is cleared.
+    /// its burst completed, so a duplicate cannot reopen a window.
     newest_id: Option<u32>,
-    /// The assembly of `newest_id` while its window is open; `None`
-    /// once the burst completed or before any burst arrived.
-    assembly: Option<BurstAssembly>,
+    /// The open windows, oldest burst first. Only a newer id opens a
+    /// window, so windows join the back in burst id order and the
+    /// front holds the oldest.
+    windows: VecDeque<OpenBurst>,
+    /// The bytes the open windows hold, each at its worst case.
+    bytes: usize,
+}
+
+/// One unfinished burst under reassembly, with the moment its window
+/// opened.
+#[derive(Debug)]
+struct OpenBurst {
+    opened: Instant,
+    assembly: BurstAssembly,
+}
+
+/// The bytes one burst's window holds at the most: every data chunk
+/// and parity segment at the full chunk length.
+fn window_bytes(facts: &burst::BurstFacts) -> usize {
+    let chunk_len = usize::from(facts.stride) - burst::HEADER_LEN;
+    let parities = facts.parity_count().unwrap_or(0);
+    (usize::from(facts.data_count) + parities) * chunk_len
 }
 
 impl BurstWindow {
-    /// Forget the window and the newest id: used when a fresh session
-    /// replaces the current one.
+    /// Forget every window and the newest id: used when a fresh
+    /// session replaces the current one.
     fn clear(&mut self) {
         self.newest_id = None;
-        self.assembly = None;
+        self.windows.clear();
+        self.bytes = 0;
     }
 
-    /// Observe the verified facts of a run's leading header and
-    /// report whether its chunks belong to the open window.
-    ///
-    /// The first burst opens the window; the same burst's later runs
-    /// join it; a newer burst closes the previous window (dropping it
-    /// when incomplete) and opens a fresh one. An older burst id and a
-    /// duplicate of a completed newest burst are both ignored.
-    fn observe(&mut self, facts: &burst::BurstFacts) -> bool {
-        match self.newest_id {
-            None => {
-                self.newest_id = Some(facts.id);
-                self.assembly = Some(BurstAssembly::new(*facts));
-                true
+    /// Release the windows whose grace elapsed. The front holds the
+    /// oldest burst, so the scan stops at the first window still
+    /// young.
+    fn prune_expired(&mut self, now: Instant) {
+        while let Some(&OpenBurst { opened, .. }) = self.windows.front() {
+            if now.duration_since(opened) <= REASSEMBLY_GRACE {
+                return;
             }
-            Some(newest) if facts.id == newest => self
-                .assembly
-                .as_ref()
-                .is_some_and(|assembly| assembly.facts == *facts),
-            Some(newest) if burst_id_is_newer(facts.id, newest) => {
-                if let Some(old) = self.assembly.take() {
-                    debug!(
-                        id = old.facts.id,
-                        "drop: incomplete burst closed by newer burst"
-                    );
-                }
-                self.newest_id = Some(facts.id);
-                self.assembly = Some(BurstAssembly::new(*facts));
-                true
+            let expired = self.windows.pop_front().expect("the front was checked");
+            self.bytes -= window_bytes(&expired.assembly.facts);
+            debug!(
+                id = expired.assembly.facts.id,
+                "drop: reassembly grace elapsed on an incomplete burst"
+            );
+        }
+    }
+
+    /// Open the window of `facts`, evicting the oldest windows until
+    /// the ring holds the count and byte bounds. One window always
+    /// fits — the layout laws keep a single window far below the byte
+    /// budget — so opening never fails.
+    fn open(&mut self, facts: &burst::BurstFacts, now: Instant) {
+        let budget = window_bytes(facts);
+        while !self.windows.is_empty()
+            && (self.windows.len() >= MAX_OPEN_BURSTS || self.bytes + budget > WINDOW_BYTE_BUDGET)
+        {
+            let evicted = self.windows.pop_front().expect("the ring holds a window");
+            self.bytes -= window_bytes(&evicted.assembly.facts);
+            debug!(
+                id = evicted.assembly.facts.id,
+                "drop: incomplete burst evicted by the window bounds"
+            );
+        }
+        self.bytes += budget;
+        self.windows.push_back(OpenBurst {
+            opened: now,
+            assembly: BurstAssembly::new(*facts),
+        });
+    }
+
+    /// Store one verified chunk of a run. A run of a burst an open
+    /// window holds joins it; a run of a newer burst id opens a fresh
+    /// window; anything else — an older id, or the id of a burst that
+    /// completed, expired, or was evicted — is a stale straggler and
+    /// stores nothing.
+    fn ingest(&mut self, facts: &burst::BurstFacts, index: u8, chunk: &[u8], now: Instant) {
+        let window = if let Some(window) = self
+            .windows
+            .iter_mut()
+            .find(|window| window.assembly.facts == *facts)
+        {
+            window
+        } else {
+            let newer = self
+                .newest_id
+                .is_none_or(|newest| burst_id_is_newer(facts.id, newest));
+            if !newer {
+                return;
             }
-            Some(_) => false,
-        }
+            self.newest_id = Some(facts.id);
+            self.open(facts, now);
+            self.windows.back_mut().expect("the window just opened")
+        };
+        window.assembly.store(index, chunk);
     }
 
-    /// Observe one verified chunk of a run and store it when the run
-    /// belongs to the open window.
-    fn ingest(&mut self, facts: &burst::BurstFacts, index: u8, chunk: &[u8]) {
-        if !self.observe(facts) {
-            return;
-        }
-        if let Some(assembly) = self.assembly.as_mut() {
-            assembly.store(index, chunk);
-        }
-    }
-
-    /// Take the open assembly when `facts` names its burst and the
-    /// stored chunks now complete the sealed packet. A stale burst,
-    /// a duplicate, or a burst still missing chunks returns nothing.
+    /// Take the window `facts` names when its stored chunks now
+    /// complete the sealed packet. A burst that names no window, or
+    /// one still missing chunks, returns nothing.
     fn take_complete(&mut self, facts: &burst::BurstFacts) -> Option<BurstAssembly> {
-        if !self.observe(facts) {
+        let position = self
+            .windows
+            .iter()
+            .position(|window| window.assembly.facts == *facts)?;
+        if !self.windows[position].assembly.complete() {
             return None;
         }
-        let assembly = self.assembly.as_mut()?;
-        if assembly.facts != *facts || !assembly.complete() {
-            return None;
-        }
-        self.assembly.take()
+        let window = self.windows.remove(position)?;
+        self.bytes -= window_bytes(&window.assembly.facts);
+        Some(window.assembly)
     }
 }
 
@@ -1712,7 +1795,13 @@ fn is_control_discriminator(bytes: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::burst_id_is_newer;
+    use std::time::{Duration, Instant};
+
+    use super::{
+        burst_id_is_newer, window_bytes, BurstWindow, MAX_OPEN_BURSTS, REASSEMBLY_GRACE,
+        WINDOW_BYTE_BUDGET,
+    };
+    use crate::burst::{self, BurstFacts};
 
     #[test]
     fn burst_ids_order_by_serial_arithmetic() {
@@ -1726,5 +1815,217 @@ mod tests {
         assert!(burst_id_is_newer((1 << 31) - 1, 0));
         assert!(!burst_id_is_newer(1 << 31, 0));
         assert!(!burst_id_is_newer((1 << 31) + 1, 0));
+    }
+
+    /// The lawful facts of a burst of `sealed_len` bytes at `stride`,
+    /// with the id `id`.
+    fn facts_of(sealed_len: usize, stride: u16, id: u32) -> BurstFacts {
+        let layout = burst::layout(sealed_len, stride).expect("lawful facts");
+        BurstFacts {
+            stride: layout.stride,
+            scheme: layout.scheme,
+            data_count: u8::try_from(layout.data_count).expect("the count fits a byte"),
+            sealed_len: u16::try_from(sealed_len).expect("the length fits the field"),
+            id,
+        }
+    }
+
+    /// The bytes chunk `index` of `facts` holds.
+    fn chunk_len_of(facts: &BurstFacts, index: u8) -> usize {
+        let chunk_len = usize::from(facts.stride) - burst::HEADER_LEN;
+        let sealed = usize::from(facts.sealed_len);
+        let offset = usize::from(index) * chunk_len;
+        (offset + chunk_len).min(sealed) - offset
+    }
+
+    /// Ingest one chunk of `index` into the window at `now`.
+    fn ingest(window: &mut BurstWindow, facts: &BurstFacts, index: u8, now: Instant) {
+        let chunk = vec![0xa5u8; chunk_len_of(facts, index)];
+        window.ingest(facts, index, &chunk, now);
+    }
+
+    /// Ingest every chunk of `facts` into the window at `now`.
+    fn ingest_all(window: &mut BurstWindow, facts: &BurstFacts, now: Instant) {
+        for index in 0..facts.data_count {
+            ingest(window, facts, index, now);
+        }
+    }
+
+    /// The burst ids of the open windows, oldest first.
+    fn open_ids(window: &BurstWindow) -> Vec<u32> {
+        window
+            .windows
+            .iter()
+            .map(|open| open.assembly.facts.id)
+            .collect()
+    }
+
+    #[test]
+    fn stragglers_of_an_older_burst_complete_their_own_window() {
+        // Three bursts open windows; the oldest completes from the
+        // stragglers that arrive after the newer ones opened.
+        let now = Instant::now();
+        let mut window = BurstWindow::default();
+        let first = facts_of(400, 100, 7);
+        let second = facts_of(400, 100, 8);
+        let third = facts_of(400, 100, 9);
+        ingest(&mut window, &first, 0, now);
+        ingest(&mut window, &second, 0, now);
+        ingest(&mut window, &third, 0, now);
+        assert_eq!(open_ids(&window), vec![7, 8, 9]);
+        for index in 1..first.data_count {
+            ingest(&mut window, &first, index, now);
+        }
+        let completed = window.take_complete(&first).expect("the oldest completes");
+        assert_eq!(completed.facts, first);
+        assert_eq!(open_ids(&window), vec![8, 9]);
+    }
+
+    #[test]
+    fn the_count_bound_evicts_the_oldest_window() {
+        // One window more than the bound opens; the oldest burst
+        // leaves, and its stragglers can no longer complete it.
+        let now = Instant::now();
+        let mut window = BurstWindow::default();
+        for id in 1..=u32::try_from(MAX_OPEN_BURSTS).expect("the bound fits an id") + 1 {
+            let facts = facts_of(400, 100, id);
+            ingest(&mut window, &facts, 0, now);
+        }
+        assert_eq!(window.windows.len(), MAX_OPEN_BURSTS);
+        assert_eq!(
+            open_ids(&window).first(),
+            Some(&2),
+            "the oldest burst left the ring"
+        );
+        let evicted = facts_of(400, 100, 1);
+        ingest_all(&mut window, &evicted, now);
+        assert!(window.take_complete(&evicted).is_none());
+        assert_eq!(window.windows.len(), MAX_OPEN_BURSTS);
+        // The newest window still completes from its stragglers.
+        let newest = facts_of(
+            400,
+            100,
+            u32::try_from(MAX_OPEN_BURSTS).expect("the bound fits") + 1,
+        );
+        ingest_all(&mut window, &newest, now);
+        assert!(window.take_complete(&newest).is_some());
+    }
+
+    #[test]
+    fn the_byte_bound_evicts_before_the_count_bound() {
+        // A stride near the header field's top makes one window hold
+        // about 192 KB — the budget holds ten of those, far below the
+        // count bound — so the bytes evict the oldest window first.
+        let now = Instant::now();
+        let mut window = BurstWindow::default();
+        let stride = u16::MAX;
+        let sealed_len = usize::from(stride) - burst::HEADER_LEN + 1;
+        for id in 1..=11 {
+            let facts = facts_of(sealed_len, stride, id);
+            ingest(&mut window, &facts, 0, now);
+        }
+        assert_eq!(window.windows.len(), 10, "the byte budget bound the ring");
+        assert_eq!(open_ids(&window).first(), Some(&2));
+        let evicted = facts_of(sealed_len, stride, 1);
+        ingest_all(&mut window, &evicted, now);
+        assert!(window.take_complete(&evicted).is_none());
+    }
+
+    #[test]
+    fn the_grace_releases_expired_windows_and_their_bytes() {
+        let now = Instant::now();
+        let mut window = BurstWindow::default();
+        let first = facts_of(400, 100, 7);
+        let second = facts_of(400, 100, 8);
+        ingest(&mut window, &first, 0, now);
+        ingest(&mut window, &second, 0, now);
+        let held = window.bytes;
+        assert!(held > 0);
+        // At the grace edge the windows stay; one moment past it,
+        // every window releases.
+        window.prune_expired(now + REASSEMBLY_GRACE);
+        assert_eq!(window.windows.len(), 2);
+        window.prune_expired(now + REASSEMBLY_GRACE + Duration::from_millis(1));
+        assert!(window.windows.is_empty());
+        assert_eq!(window.bytes, 0);
+        // The newest id stays, so the straggler of a released window
+        // still opens nothing.
+        ingest(
+            &mut window,
+            &first,
+            1,
+            now + REASSEMBLY_GRACE + Duration::from_millis(1),
+        );
+        assert!(window.windows.is_empty());
+        assert_eq!(window.newest_id, Some(8));
+    }
+
+    #[test]
+    fn a_completed_burst_does_not_reopen_for_duplicates() {
+        let now = Instant::now();
+        let mut window = BurstWindow::default();
+        let first = facts_of(400, 100, 7);
+        ingest_all(&mut window, &first, now);
+        assert!(window.take_complete(&first).is_some());
+        assert!(window.windows.is_empty());
+        assert_eq!(window.bytes, 0);
+        for index in 0..first.data_count {
+            ingest(&mut window, &first, index, now);
+        }
+        assert!(window.windows.is_empty(), "the duplicate reopened nothing");
+        assert_eq!(window.bytes, 0);
+    }
+
+    #[test]
+    fn the_open_windows_account_their_worst_case_bytes() {
+        // The accounting holds the worst case — every data chunk and
+        // parity at the full chunk length — so a window that stored
+        // nothing yet already holds its whole budget.
+        let now = Instant::now();
+        let mut window = BurstWindow::default();
+        let first = facts_of(400, 100, 7);
+        ingest(&mut window, &first, 0, now);
+        assert_eq!(window.bytes, window_bytes(&first));
+        ingest_all(&mut window, &first, now);
+        assert_eq!(window.bytes, window_bytes(&first));
+        assert!(window.take_complete(&first).is_some());
+        assert_eq!(window.bytes, 0);
+    }
+
+    #[test]
+    fn a_session_replacement_clears_the_windows() {
+        let now = Instant::now();
+        let mut window = BurstWindow::default();
+        let first = facts_of(400, 100, 7);
+        ingest(&mut window, &first, 0, now);
+        window.clear();
+        assert!(window.windows.is_empty());
+        assert_eq!(window.bytes, 0);
+        assert_eq!(window.newest_id, None);
+        // The cleared ring accepts an older id as the first burst of
+        // a fresh session.
+        let older = facts_of(400, 100, 3);
+        ingest(&mut window, &older, 0, now);
+        assert_eq!(open_ids(&window), vec![3]);
+    }
+
+    /// The layout laws keep one window far below the byte budget, so
+    /// opening a window never fails: the widest burst the header
+    /// fields can name — two data chunks and one XOR parity at the
+    /// widest stride — holds about 192 KB, and no other lawful shape
+    /// holds more, because a third chunk needs a sealed length the
+    /// 16-bit field cannot carry at that stride.
+    #[test]
+    fn one_window_always_fits_the_byte_budget() {
+        let stride = u16::MAX;
+        let chunk_len = usize::from(stride) - burst::HEADER_LEN;
+        let widest = facts_of(chunk_len + 1, stride, 7);
+        assert_eq!(usize::from(widest.data_count), 2, "two chunks at the top");
+        assert!(window_bytes(&widest) < WINDOW_BYTE_BUDGET);
+        // A window of the most data chunks at a normal stride —
+        // forty-five plus four striped parities — holds less still.
+        let many = facts_of(45 * 1452, 1472, 7);
+        assert_eq!(usize::from(many.data_count), 45);
+        assert!(window_bytes(&many) < window_bytes(&widest));
     }
 }

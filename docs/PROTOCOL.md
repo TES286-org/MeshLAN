@@ -612,32 +612,56 @@ the head of the next, or equal-sized segments of one burst in arrival
 order rather than wire order. Each verified header names its burst,
 chunk, and wire length, so the receiver walks every run a datagram
 carries in order, ends a run at a verified header of another burst,
-takes segments in the order they arrived, and completes a burst before
-walking the next; one datagram can deliver one burst and leave the
-next pending. Each run pays one tag check per segment and stores its
-chunks in the burst decode window; the walk knows where every header
-sits, so a segment whose header fails its tag skips that segment alone
-and the chunks around it still reassemble, with the parity covering
-the hole. Once the data chunks and surviving parities complete every
-group, the sealed packet opens as any data packet, through the same
-counter-window guess. A re-delivered segment changes nothing: a chunk
-the assembly holds keeps its first copy.
+takes segments in the order they arrived, and checks the window the
+run filled for completion before walking the next; one datagram can
+deliver one burst and leave the next pending. Each run pays one tag
+check per segment and stores its chunks in the burst decode window;
+the walk knows where every header sits, so a segment whose header
+fails its tag skips that segment alone and the chunks around it still
+reassemble, with the parity covering the hole. Once the data chunks
+and surviving parities complete every group, the sealed packet opens
+as any data packet, through the same counter-window guess. A
+re-delivered segment changes nothing: a chunk the assembly holds
+keeps its first copy.
 
-The state is bounded to one open decode window per peer per session.
-The window remembers the newest burst id it has seen. A segment of
-that id stores into its assembly; a segment of a newer id — ordered
-by the burst id modulo 2^32, with the halfway distance treated as
-stale — closes the previous window immediately, dropping an
-incomplete burst without waiting for a timer, and opens a window for
-the newer burst; a segment of an older id is a stale straggler and is
-ignored. The newest id stays after its burst completes, so a
+The state is bounded to a ring of decode windows per peer: at most
+sixteen unfinished bursts, one window each, accounted at the worst
+case a window can hold and capped at two megabytes across the ring.
+The ring remembers the newest burst id it has seen. A segment of a
+burst an open window holds stores into that window; a segment of a
+newer id — ordered by the burst id modulo 2^32, with the halfway
+distance treated as stale — opens a window for the newer burst
+without closing the older ones, so a straggler of an older burst — a
+segment the underlay delivered after the newer burst's first segment
+— fills the window it belongs to and the burst completes as if it
+had arrived in order. Opening past either bound evicts the oldest
+window, and every window releases five milliseconds after the first
+segment of its burst arrived, checked as each datagram enters and on
+the timer tick. The count bound matches the backward span of the
+counter window (`W_b`): a burst whose stragglers complete further
+behind than that fails every counter candidate anyway, so a larger
+ring would reassemble frames the session layer cannot open. A burst
+id that names no open window and is not newer than the remembered
+newest — a duplicate of a completed burst, or the straggler of a
+window the bounds or the grace retired — is ignored without opening
+a window. The newest id stays after its burst completes, so a
 duplicate segment cannot reopen a closed window, and a session
-replacement clears both the assembly and the remembered id. A burst
+replacement clears both the ring and the remembered id. A burst
 whose assembly completes but whose sealed packet fails every counter
 candidate — content nobody authenticated, two segments swapped for
 forgeries — counts one failure of the endpoint's data-failure
 penalty, the same as any unopenable datagram; a verified stale or
 duplicate segment is ignored without counting a failure.
+
+An older burst may complete and deliver after a newer one already
+did. Its sealed packet still opens — a late burst is a reordered
+arrival below the highest, which the backward walk covers — but a
+burst completing more than `W_b` counters behind the highest opens
+as nothing, and mixed plain and giant traffic reaches that sooner
+than sixteen bursts behind, because every plain packet advances the
+highest too. The ring holds no delivery order: frames reach the
+interface in completion order, and the protocols above IP absorb
+the inversion.
 
 ### Sizes
 

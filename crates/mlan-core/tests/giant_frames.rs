@@ -9,13 +9,17 @@
 //! surviving segments arrive merged into one datagram each, the loss
 //! splitting the burst into a prefix run and a suffix run, and a
 //! path that merges nothing delivers every segment as its own
-//! datagram. A newer burst id closes the previous burst's decode
-//! window without a timer; an older id is a stale straggler.
+//! datagram. The decode windows form a bounded ring: a straggler of
+//! an older burst fills its own window even after newer bursts
+//! opened theirs, the oldest window leaves when the count bound
+//! overflows, and every window releases once the reassembly grace
+//! elapses.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use mlan_core::crypto::NodeSecrets;
+use mlan_core::engine::{MAX_OPEN_BURSTS, REASSEMBLY_GRACE};
 use mlan_core::frame::{self, VnetHeader, ETHERTYPE_IPV4};
 use mlan_core::{
     Action, Engine, InterfaceConfig, IpNet, Mac, NodeConfig, PeerConfig, SessionConfig,
@@ -447,13 +451,14 @@ fn the_short_burst_uses_one_parity_and_recovers_one_loss() {
 }
 
 #[test]
-fn three_lost_segments_lose_the_frame_and_a_newer_burst_closes_it() {
+fn three_lost_segments_lose_the_frame_and_not_the_next_burst() {
     let now = Instant::now();
     let (mut a, mut b) = warm_pair(now);
     let burst = seal_giant(&mut a, now, 0x5a);
     let segment_count = segments_of(&burst).len();
-    // Three lost data chunks exceed the two EVENODD parities. The
-    // newer burst arrives without any tick and closes the old window.
+    // Three lost data chunks exceed the two EVENODD parities, so the
+    // frame is lost. The incomplete window stays open for its grace,
+    // and the next burst opens its own window and delivers.
     let start = segment_count / 2;
     assert_eq!(
         deliver_dropping_range(&mut b, now, &burst, start, 3),
@@ -465,7 +470,7 @@ fn three_lost_segments_lose_the_frame_and_a_newer_burst_closes_it() {
 }
 
 #[test]
-fn a_newer_burst_header_closes_the_previous_window_without_a_tick() {
+fn a_straggler_tail_completes_the_burst_a_newer_burst_started() {
     let now = Instant::now();
     let (mut a, mut b) = warm_pair(now);
     let old = seal_giant(&mut a, now, 0x5a);
@@ -479,16 +484,19 @@ fn a_newer_burst_header_closes_the_previous_window_without_a_tick() {
 
     let new = seal_giant(&mut a, now, 0x5b);
     let new_segments = segments_of(&new);
-    // The newer burst's first segment carries its header and closes the
-    // older burst's decode window.
+    // The newer burst's first segment opens the newer window without
+    // closing the older one: a reordering path delivers the older
+    // burst's tail after the newer burst's head.
     assert_eq!(deliver(&mut b, now, new_segments[0]), 0);
-    // The older burst's missing tail arrives as a straggler: the
-    // closed window ignores it instead of reviving the old burst.
     let mut old_suffix = Vec::new();
     for segment in &old_segments[cut..] {
         old_suffix.extend_from_slice(segment);
     }
-    assert_eq!(deliver(&mut b, now, &old_suffix), 0);
+    assert_eq!(
+        deliver(&mut b, now, &old_suffix),
+        1,
+        "the older burst completes from its straggler tail"
+    );
 
     let mut new_rest = Vec::new();
     for segment in &new_segments[1..] {
@@ -526,7 +534,7 @@ fn stragglers_complete_a_burst_across_datagrams() {
 }
 
 #[test]
-fn only_the_newest_bursts_window_stays_open() {
+fn each_concurrent_burst_keeps_its_own_window() {
     let now = Instant::now();
     let (mut a, mut b) = warm_pair(now);
     let burst_1 = seal_giant(&mut a, now, 0x5a);
@@ -562,15 +570,86 @@ fn only_the_newest_bursts_window_stays_open() {
     for segment in &segments_3[half_3..] {
         suffix_3.extend_from_slice(segment);
     }
+    // Three prefixes arrive; each burst holds its own window.
     assert_eq!(deliver(&mut b, now, &prefix_1), 0);
     assert_eq!(deliver(&mut b, now, &prefix_2), 0);
-    // Burst 1's suffix is an old straggler already closed by burst 2.
-    assert_eq!(deliver(&mut b, now, &suffix_1), 0);
     assert_eq!(deliver(&mut b, now, &prefix_3), 0);
-    // Burst 2's suffix is an old straggler closed by burst 3.
-    assert_eq!(deliver(&mut b, now, &suffix_2), 0);
-    // Burst 3 is the newest window and completes.
+    // The straggler tails arrive after newer bursts opened: each
+    // completes its own window, so all three frames deliver.
+    assert_eq!(deliver(&mut b, now, &suffix_1), 1);
+    assert_eq!(deliver(&mut b, now, &suffix_2), 1);
     assert_eq!(deliver(&mut b, now, &suffix_3), 1);
+}
+
+#[test]
+fn a_straggler_past_the_reassembly_grace_is_dropped() {
+    let now = Instant::now();
+    let (mut a, mut b) = warm_pair(now);
+    let old = seal_giant(&mut a, now, 0x5a);
+    let old_segments = segments_of(&old);
+    let cut = old_segments.len() - 3;
+    let mut prefix = Vec::new();
+    for segment in &old_segments[..cut] {
+        prefix.extend_from_slice(segment);
+    }
+    assert_eq!(deliver(&mut b, now, &prefix), 0);
+
+    // The window releases once the grace elapses, so the straggler
+    // tail of the retired burst stores nothing.
+    let later = now + REASSEMBLY_GRACE + Duration::from_millis(1);
+    let mut suffix = Vec::new();
+    for segment in &old_segments[cut..] {
+        suffix.extend_from_slice(segment);
+    }
+    assert_eq!(deliver(&mut b, later, &suffix), 0);
+
+    // A fresh burst opens its own window and delivers as before.
+    let fresh = seal_giant(&mut a, later, 0x5b);
+    assert_eq!(deliver(&mut b, later, &fresh), 1);
+}
+
+#[test]
+fn the_window_count_bound_evicts_the_oldest_burst() {
+    let now = Instant::now();
+    let (mut a, mut b) = warm_pair(now);
+    // One partial burst more than the ring holds: opening the newest
+    // evicts the oldest window, and the bound — not memory — decides
+    // which stragglers still complete.
+    let count = MAX_OPEN_BURSTS + 1;
+    let mut prefixes = Vec::new();
+    let mut suffixes = Vec::new();
+    for index in 0..count {
+        let burst = seal_giant(
+            &mut a,
+            now,
+            u8::try_from(0x50 + index).expect("a fill fits"),
+        );
+        let segments = segments_of(&burst);
+        let half = segments.len() / 2;
+        let mut prefix = Vec::new();
+        for segment in &segments[..half] {
+            prefix.extend_from_slice(segment);
+        }
+        let mut suffix = Vec::new();
+        for segment in &segments[half..] {
+            suffix.extend_from_slice(segment);
+        }
+        prefixes.push(prefix);
+        suffixes.push(suffix);
+    }
+    for prefix in &prefixes {
+        assert_eq!(deliver(&mut b, now, prefix), 0);
+    }
+    // The first burst left the ring when the last one opened: its
+    // straggler tail names no window.
+    assert_eq!(
+        deliver(&mut b, now, &suffixes[0]),
+        0,
+        "the evicted burst no longer reassembles"
+    );
+    // Every window the ring still holds completes from its tail.
+    assert_eq!(deliver(&mut b, now, &suffixes[1]), 1);
+    assert_eq!(deliver(&mut b, now, &suffixes[count - 1]), 1);
 }
 
 #[test]

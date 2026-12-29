@@ -17,10 +17,13 @@ versioning.
   EVENODD parities, and a long one four striped EVENODD parities over
   two interleaved groups, so any contiguous lost block up to the
   parity count recovers and the expected frame loss stays below the
-  single-segment loss rate at ordinary loss rates. One decode window
-  per peer orders bursts by burst id: a newer id closes the previous
-  burst immediately without a timeout, while older ids and duplicates
-  are ignored; a session replacement clears the window. A merged
+  single-segment loss rate at ordinary loss rates. A bounded ring of
+  decode windows per peer reorders bursts by burst id: at most sixteen
+  unfinished bursts within a two-megabyte budget stay open for a
+  five-millisecond grace, so a straggler of an older burst completes
+  its own window instead of dying at a newer burst's boundary, while
+  ids without a window — older stragglers, duplicates — stay ignored;
+  a session replacement clears the ring. A merged
   datagram may carry the tail of one burst and the head of the next,
   or equal-sized segments in arrival order; the receiver walks every
   run it carries in order and the next burst starts at its verified
