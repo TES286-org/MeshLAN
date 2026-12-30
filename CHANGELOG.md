@@ -194,6 +194,35 @@ versioning.
 
 ### Fixed
 
+- The single-pass EVENODD encode built a slice backwards on a tail
+  chunk that ends before the row its column places on the missing
+  diagonal — the stride the giant path uses at a 1500-byte underlay
+  meets the shape just past forty-five kilobytes — and the panic cost
+  the frame and a daemon worker. The chunk holds the sealed packet's
+  implicit zero padding at that row, and a zero block changes neither
+  parity, so the encode skips it; two sweeps of every EVENODD and
+  striped data count with the short tails now build, rebuild the lost
+  tail through the row parity, and rebuild an interior chunk through
+  the diagonal parity alone.
+- The reassembly grace ran from a window's first arriving segment, so
+  a path that spread one burst over more than the grace — reorder at
+  a five-millisecond delay sat exactly on the five-millisecond grace
+  — released the window while its stragglers were still in flight and
+  lost the frame whole. The grace now runs from each arriving
+  segment, so a spread burst reassembles while the gaps between its
+  arrivals stay inside the grace, and a span bound of one second
+  retires a window that arrivals keep renewing forever.
+- A burst whose every segment arrived behind a newer burst lost the
+  frame silently: its id was never the newest when its first segment
+  landed, so no window ever opened and every segment stored nothing.
+  An id within the stale reopen distance behind the newest now
+  reopens a window of its own — bounded by the same count and byte
+  budget as any opening — and the ids of reassembled bursts sit in a
+  direct-mapped memory one slot deeper than the reopen distance, so
+  the duplicate of a completed burst stays ignored for exactly as
+  long as its segments may still reopen one, whatever else completes
+  around it. Every drop the reassembly ring makes now names its
+  reason in the log.
 - The GSO split of a super-frame on a path without the merge built
   sub-frames no receiver accepted: each carried the IP length and the
   partial transport checksum of the whole super-frame, and repeated
