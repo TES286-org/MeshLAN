@@ -1,6 +1,7 @@
 //! Throughput benchmark of the whole daemon path minus the interface:
 //! two `daemon::drive` loops over real loopback UDP sockets and mock
-//! interfaces, with a full-MTU frame stream in one direction. Run with
+//! interfaces, with a full-MTU frame stream in one direction and a
+//! giant-frame stream under each parity profile. Run with
 //! `cargo bench` — see `docs/BENCHMARKS.md`.
 
 use std::hint::black_box;
@@ -12,6 +13,7 @@ use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 use mlan::daemon;
 use mlan::platform::{self, MockKernel};
 use mlan::transport::SocketSet;
+use mlan_core::burst::ParityProfile;
 use mlan_core::crypto::NodeSecrets;
 use mlan_core::frame::{self, VnetHeader};
 use mlan_core::{
@@ -28,6 +30,39 @@ const MAC_B: Mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
 /// Ethernet and IPv4 headers.
 const PAYLOAD: usize = 1454 - 14 - 20;
 
+/// The payload of one giant frame: it fits the narrowest giant cap of
+/// the three parity profiles at an underlay MTU of 1500, so the
+/// profiles move the same payload bytes and the numbers read the
+/// parity cost alone.
+const GIANT_PAYLOAD: usize = 55_000;
+
+/// The interface MTU the giant benchmarks ask for: the daemon clamps
+/// it to the giant cap of the profile under measurement.
+const GIANT_INTERFACE_MTU: u16 = 65_350;
+
+/// The underlay path a benchmark runs: the interface MTU its frames
+/// need, whether the giant path is forced on, and the parity profile
+/// its bursts carry.
+struct Path {
+    /// The interface MTU of the configuration: `0` derives the plain
+    /// one, a value above it asks for the giant path.
+    interface_mtu: u16,
+    /// Whether the configuration names the giant path outright. The
+    /// daemon's probe only ever turns the path on, never off, so a
+    /// benchmark names it itself and measures the giant form on a
+    /// loopback that may refuse the segment merge — the receiver
+    /// reassembles from one datagram per segment there.
+    giant: bool,
+    /// The parity profile of the underlay configuration.
+    parity: ParityProfile,
+    /// The frames the measurement keeps in flight. The plain path
+    /// floods — no window, the interface channel's own capacity paces
+    /// it — and a giant path paces itself, because a flood of whole
+    /// bursts would lose them to the receiving kernel buffer and the
+    /// numbers would report the drop boundary instead of the path.
+    in_flight: Option<usize>,
+}
+
 /// One node of the benchmark: the drive task, its handle, and the
 /// mock kernel on its other end.
 struct Node {
@@ -43,6 +78,7 @@ fn start_node(
     mac: Mac,
     secrets: NodeSecrets,
     peer: PeerConfig,
+    path: &Path,
 ) -> anyhow::Result<Node> {
     let (mut io, kernel) = platform::mock();
     io.mac = mac;
@@ -51,7 +87,7 @@ fn start_node(
         interface: InterfaceConfig {
             name: "bench0".into(),
             mac: None,
-            mtu: 0,
+            mtu: path.interface_mtu,
             offload: false,
             addresses: vec![IpNet {
                 addr: IpAddr::V4(address),
@@ -62,8 +98,8 @@ fn start_node(
             bind: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
             port,
             mtu: 1500,
-            giant: false,
-            parity: mlan_core::burst::ParityProfile::Adaptive,
+            giant: path.giant,
+            parity: path.parity,
         },
         session: SessionConfig {
             handshake_period: Duration::from_secs(3600),
@@ -82,9 +118,14 @@ fn start_node(
 /// that crossed instead of waiting out the watchdog on the rest.
 const IDLE_GRACE: Duration = Duration::from_millis(500);
 
+/// The frames a giant measurement keeps in flight: enough to keep
+/// the path busy, few enough that the receiving kernel buffer holds
+/// the bursts whole.
+const GIANT_IN_FLIGHT: usize = 16;
+
 /// The measurement: `frames` full-MTU frames from A's kernel to
 /// B's, and the payload bytes per second the path delivered.
-async fn run_once(port_a: u16, port_b: u16, frames: usize, frame: &[u8]) -> f64 {
+async fn run_once(port_a: u16, port_b: u16, frames: usize, frame: &[u8], path: &Path) -> f64 {
     let secrets_a = NodeSecrets::generate();
     let secrets_b = NodeSecrets::generate();
     let peer_of_b = PeerConfig {
@@ -97,8 +138,8 @@ async fn run_once(port_a: u16, port_b: u16, frames: usize, frame: &[u8]) -> f64 
         kem: secrets_a.kem_public().to_vec(),
         endpoint: None,
     };
-    let a = start_node(port_a, V4_A, MAC_A, secrets_a, peer_of_b).expect("node A starts");
-    let mut b = start_node(port_b, V4_B, MAC_B, secrets_b, peer_of_a).expect("node B starts");
+    let a = start_node(port_a, V4_A, MAC_A, secrets_a, peer_of_b, path).expect("node A starts");
+    let mut b = start_node(port_b, V4_B, MAC_B, secrets_b, peer_of_a, path).expect("node B starts");
 
     // Bring the lazy session up with unicast traffic.
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -118,30 +159,37 @@ async fn run_once(port_a: u16, port_b: u16, frames: usize, frame: &[u8]) -> f64 
         }
     }
 
-    // The measurement: a feeder task pushes the frames as fast as the
-    // channel takes them, and the measurement counts the frames that
+    // The measurement feeds the frames and counts the ones that
     // arrive at B's interface — a plain receive per frame, so the
-    // harness adds no per-frame timer of its own. A silence longer
-    // than the grace period ends the count: the frames still missing
-    // crossed into a receive buffer that had no room, and waiting
-    // them out reports the delivery, not the stall.
+    // harness adds no per-frame timer of its own. A path that paces
+    // itself bounds the frames in flight — a flood of whole bursts
+    // would lose them to the receiving kernel buffer and report the
+    // drop boundary instead of the path — so the refill tops the
+    // credit of frames the path names, counts every frame it fed
+    // against every frame delivered, and never blocks on a full
+    // channel: the receiving loop has to keep draining while the
+    // frames cross. A silence longer than the grace period ends the
+    // count: the frames still missing crossed into a receive buffer
+    // that had no room, and waiting them out reports the delivery,
+    // not the stall.
     let start = Instant::now();
-    let feeder = {
-        let frames_tx = a.kernel.frames_tx.clone();
-        let frame = frame.to_vec();
-        tokio::spawn(async move {
-            for _ in 0..frames {
-                frames_tx
-                    .send(vec![(frame.clone(), VnetHeader::ZERO)])
-                    .await
-                    .expect("feed A's interface");
-            }
-        })
-    };
+    let mut fed = 0;
     let mut delivered = 0;
     let mut last_delivery = Instant::now();
     let watchdog = last_delivery + Duration::from_secs(20);
+    let one_frame = vec![(frame.to_vec(), VnetHeader::ZERO)];
     while delivered < frames && last_delivery < watchdog {
+        while fed < frames
+            && fed.saturating_sub(delivered) < path.in_flight.unwrap_or(usize::MAX).min(frames)
+        {
+            match a.kernel.frames_tx.try_send(one_frame.clone()) {
+                Ok(()) => fed += 1,
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => break,
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    panic!("the interface channel closed")
+                }
+            }
+        }
         match tokio::time::timeout_at(
             tokio::time::Instant::from_std(last_delivery) + IDLE_GRACE,
             b.kernel.written.recv(),
@@ -155,7 +203,6 @@ async fn run_once(port_a: u16, port_b: u16, frames: usize, frame: &[u8]) -> f64 
             Ok(None) | Err(_) => break,
         }
     }
-    feeder.abort();
     let elapsed = last_delivery.duration_since(start);
     a.handle.abort();
     b.handle.abort();
@@ -174,6 +221,12 @@ fn bench_daemon(c: &mut Criterion) {
     group.throughput(Throughput::Bytes(PAYLOAD as u64));
     group.sample_size(10);
     group.measurement_time(Duration::from_secs(10));
+    let path = Path {
+        interface_mtu: 0,
+        giant: false,
+        parity: ParityProfile::Adaptive,
+        in_flight: None,
+    };
     let frame = frame::build(MAC_B, MAC_A, frame::ETHERTYPE_IPV4, &vec![0x5au8; PAYLOAD]);
     group.bench_function("loopback-udp", |b| {
         // The bench mirrors the daemon runtime: one worker carries
@@ -191,7 +244,7 @@ fn bench_daemon(c: &mut Criterion) {
                 let port_b = port_a + 1;
                 let frame = frame.clone();
                 let start = Instant::now();
-                let rate = rt.block_on(run_once(port_a, port_b, 2000, &frame));
+                let rate = rt.block_on(run_once(port_a, port_b, 2000, &frame, &path));
                 total += start.elapsed();
                 println!("daemon path: {:.3} Gbit/s of payload", rate * 8.0 / 1e9);
                 black_box(rate);
@@ -202,5 +255,70 @@ fn bench_daemon(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_daemon);
+/// The giant-path benchmark: the same drive loops carry one giant
+/// frame stream under each parity profile, so the daily numbers read
+/// the wire and encode cost the profile spends.
+fn bench_daemon_giant(c: &mut Criterion) {
+    let mut group = c.benchmark_group("daemon-giant");
+    group.throughput(Throughput::Bytes(GIANT_PAYLOAD as u64));
+    group.sample_size(10);
+    group.measurement_time(Duration::from_secs(10));
+    for (index, (name, parity)) in [
+        ("adaptive", ParityProfile::Adaptive),
+        ("none", ParityProfile::None),
+        ("resilient", ParityProfile::Resilient),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = Path {
+            interface_mtu: GIANT_INTERFACE_MTU,
+            giant: true,
+            parity,
+            in_flight: Some(GIANT_IN_FLIGHT),
+        };
+        let frame = frame::build(
+            MAC_B,
+            MAC_A,
+            frame::ETHERTYPE_IPV4,
+            &vec![0x5au8; GIANT_PAYLOAD],
+        );
+        group.bench_function(format!("giant-{name}"), |b| {
+            // One worker carries both drive loops, the way the daemon
+            // runs them; each profile picks its own port range.
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .expect("the benchmark runtime");
+            let offset = 100 * u16::try_from(index).expect("three profiles fit");
+            let mut ports = (26_900u16 + offset..).step_by(2);
+            b.iter_custom(|iters| {
+                let mut total = Duration::ZERO;
+                for _ in 0..iters {
+                    let port_a = ports.next().expect("ports remain");
+                    let port_b = port_a + 1;
+                    let frame = frame.clone();
+                    let start = Instant::now();
+                    let rate = rt.block_on(run_once(port_a, port_b, 2000, &frame, &path));
+                    total += start.elapsed();
+                    println!(
+                        "giant path ({name}): {:.3} Gbit/s of payload",
+                        rate * 8.0 / 1e9
+                    );
+                    assert!(
+                        rate > 0.0,
+                        "the giant path delivered nothing: the frames the daemon \
+                         dropped never reached the interface"
+                    );
+                    black_box(rate);
+                }
+                total
+            });
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, bench_daemon, bench_daemon_giant);
 criterion_main!(benches);

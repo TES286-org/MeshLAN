@@ -27,6 +27,18 @@ Three kinds of measurement exist:
   silence instead of a stall, and the rate covers the frames that
   crossed, so loss reads as a lower rate rather than as a
   twenty-second wait.
+- The giant variant of the daemon-path benchmark: the same drive loops
+  carry a 55 KB frame stream — a payload every parity profile's giant
+  cap serves — once under each profile, so the daily numbers read the
+  wire and encode cost a profile spends next to the plain path. The
+  benchmark names the giant path outright, because the loopback of a
+  hosted runner may refuse the segment merge and the daemon's probe
+  only ever turns the path on; the receiver then takes one datagram
+  per segment, the form the reassembly carries on a path without the
+  merge. The measurement paces itself — a credit of frames in flight,
+  replenished per delivered frame — because a flood of whole bursts
+  would lose them to the receiving kernel buffer and the rate would
+  report the drop boundary instead of the path.
 - The overlay throughput of `scripts/bench.sh`: one TCP stream for a
   fixed time across the overlay, against the alternatives a tunnel
   competes with:
