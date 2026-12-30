@@ -52,6 +52,7 @@ fn node_config(
             port,
             mtu: 1500,
             giant: false,
+            parity: mlan_core::burst::ParityProfile::Adaptive,
         },
         session: SessionConfig {
             handshake_period: Duration::from_secs(30),

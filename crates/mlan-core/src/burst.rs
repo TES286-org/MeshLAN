@@ -23,6 +23,13 @@
 //!   contiguous erasure block of up to four segments puts at most two
 //!   erasures in either group.
 //!
+//! A network's configuration picks the profile that maps the chunk
+//! count to a scheme: the adaptive mapping above, no parity at all for
+//! a path whose loss rate never spends it, or the striped form at
+//! every count it covers for a lossy one. The receiver accepts the
+//! schemes every profile may pick, so peers of different profiles
+//! exchange bursts without a handshake word about it.
+//!
 //! Each EVENODD group recovers any two erased segments, data or parity,
 //! with XOR-only decoding over the bulk of each chunk. The short tail
 //! of a chunk below the array's row boundary is covered by a
@@ -63,6 +70,11 @@
 /// sends; the header tag settles the rest.
 pub const MAGIC: u8 = 0x00;
 
+/// No parity segments: the burst carries the data chunks alone. A
+/// path whose loss rate never spends the parity prefers it — every
+/// parity segment costs wire bytes and encode time.
+pub const SCHEME_NONE: u8 = 0x00;
+
 /// One XOR parity segment: the XOR of every data chunk, padded to the
 /// chunk length, which recovers any single lost segment.
 pub const SCHEME_XOR: u8 = 0x01;
@@ -91,9 +103,10 @@ pub const XOR_MAX_DATA_CHUNKS: usize = 14;
 /// bound: 42 data chunks and two parity segments.
 pub const EVENODD_MAX_DATA_CHUNKS: usize = 42;
 
-/// The longest data chunk count any scheme carries. Two striped EVENODD
-/// groups keep every group at 30 data chunks and the whole burst at 64
-/// segments, the kernel's UDP-GSO cap.
+/// The longest data chunk count any parity scheme carries. Two striped
+/// EVENODD groups keep every group at 30 data chunks and the whole
+/// burst at 64 segments, the kernel's UDP-GSO cap. The scheme without
+/// parity carries up to `MAX_SEGMENTS` data chunks alone.
 pub const MAX_DATA_CHUNKS: usize = 60;
 
 /// The length of one segment header: the fields the tag covers, then
@@ -109,9 +122,10 @@ pub const FIELDS_LEN: usize = 12;
 pub const TAG_LEN: usize = 8;
 
 /// The most segments one burst may span. The kernel's UDP-GSO send
-/// refuses more: `UDP_MAX_SEGMENTS` in `net/ipv4/udp.c`. The adaptive
-/// scheme caps data chunks at 60 and parity segments at four, so every
-/// lawful burst stays within this limit.
+/// refuses more: `UDP_MAX_SEGMENTS` in `net/ipv4/udp.c`. The
+/// parity-carrying schemes cap data chunks at 60 and parity segments
+/// at four; the scheme without parity spans up to this limit in data
+/// chunks alone.
 pub const MAX_SEGMENTS: usize = 64;
 
 /// The shortest packet the burst form carries: an `EtherType` and an
@@ -122,6 +136,7 @@ const MIN_SEALED_LEN: usize = 2 + crate::sizes::AES_TAG;
 /// scheme byte names no scheme this implementation defines.
 pub fn parity_segments(scheme: u8) -> Option<usize> {
     match scheme {
+        SCHEME_NONE => Some(0),
         SCHEME_XOR => Some(1),
         SCHEME_EVENODD => Some(2),
         SCHEME_STRIPED_EVENODD => Some(4),
@@ -129,19 +144,70 @@ pub fn parity_segments(scheme: u8) -> Option<usize> {
     }
 }
 
-/// The scheme a burst of `data_count` chunks carries, or `None` when
-/// the count exceeds what any scheme covers.
-fn scheme_for(data_count: usize) -> Option<u8> {
-    if data_count == 0 {
-        None
-    } else if data_count <= XOR_MAX_DATA_CHUNKS {
-        Some(SCHEME_XOR)
-    } else if data_count <= EVENODD_MAX_DATA_CHUNKS {
-        Some(SCHEME_EVENODD)
-    } else if data_count <= MAX_DATA_CHUNKS {
-        Some(SCHEME_STRIPED_EVENODD)
-    } else {
-        None
+/// The parity a network's bursts carry, from its configuration. The
+/// profile picks the scheme a data chunk count maps to; the receiver
+/// accepts the schemes every profile may pick, so peers of different
+/// profiles exchange bursts without a handshake word about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParityProfile {
+    /// One XOR parity for a short burst, two EVENODD parities for a
+    /// medium one, four striped parities for a long one.
+    Adaptive,
+    /// No parity at all: the burst spends the wire the plain packet
+    /// pays, and the largest sealed packet the kernel's segment limit
+    /// carries rides with the widest wire budget any profile serves.
+    None,
+    /// Four striped EVENODD parities for every burst they cover: a
+    /// lossy path trades the wire for the stronger erasure cover at
+    /// every size the striped form reaches.
+    Resilient,
+}
+
+impl ParityProfile {
+    /// The scheme a burst of `data_count` chunks carries under this
+    /// profile, or `None` when the count exceeds what the profile
+    /// covers.
+    fn scheme_for(self, data_count: usize) -> Option<u8> {
+        if data_count == 0 || data_count > MAX_SEGMENTS {
+            return None;
+        }
+        match self {
+            ParityProfile::Adaptive => {
+                if data_count <= XOR_MAX_DATA_CHUNKS {
+                    Some(SCHEME_XOR)
+                } else if data_count <= EVENODD_MAX_DATA_CHUNKS {
+                    Some(SCHEME_EVENODD)
+                } else if data_count <= MAX_DATA_CHUNKS {
+                    Some(SCHEME_STRIPED_EVENODD)
+                } else {
+                    None
+                }
+            }
+            ParityProfile::None => Some(SCHEME_NONE),
+            ParityProfile::Resilient => {
+                if data_count <= MAX_DATA_CHUNKS {
+                    Some(SCHEME_STRIPED_EVENODD)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Whether a scheme byte names a burst some profile builds for
+/// `data_count`: the receiver takes the union the profiles pick, and a
+/// header outside them all is not a burst any sender built.
+fn scheme_lawful(scheme: u8, data_count: usize) -> bool {
+    if data_count == 0 || data_count > MAX_SEGMENTS {
+        return false;
+    }
+    match scheme {
+        SCHEME_NONE => true,
+        SCHEME_XOR => data_count <= XOR_MAX_DATA_CHUNKS,
+        SCHEME_EVENODD => XOR_MAX_DATA_CHUNKS < data_count && data_count <= EVENODD_MAX_DATA_CHUNKS,
+        SCHEME_STRIPED_EVENODD => data_count <= MAX_DATA_CHUNKS,
+        _ => false,
     }
 }
 
@@ -219,12 +285,13 @@ impl Layout {
 }
 
 /// The layout of the burst that carries a sealed packet of
-/// `sealed_len` bytes in segments of `stride`, or `None` when no
-/// lawful burst holds it: the stride must leave room for a header and
-/// a chunk byte, the sealed length must fit the field that carries
-/// it, the chunk count must fit a scheme, and the segments — data
-/// plus parity — must stay within the kernel's UDP-GSO limit.
-pub fn layout(sealed_len: usize, stride: u16) -> Option<Layout> {
+/// `sealed_len` bytes in segments of `stride` under `profile`, or
+/// `None` when no lawful burst holds it: the stride must leave room
+/// for a header and a chunk byte, the sealed length must fit the field
+/// that carries it, the chunk count must fit the profile's scheme,
+/// and the segments — data plus parity — must stay within the
+/// kernel's UDP-GSO limit.
+pub fn layout(sealed_len: usize, stride: u16, profile: ParityProfile) -> Option<Layout> {
     let stride_len = usize::from(stride);
     if stride_len <= HEADER_LEN {
         return None;
@@ -234,7 +301,7 @@ pub fn layout(sealed_len: usize, stride: u16) -> Option<Layout> {
     }
     let chunk_len = stride_len - HEADER_LEN;
     let data_count = sealed_len.div_ceil(chunk_len);
-    let scheme = scheme_for(data_count)?;
+    let scheme = profile.scheme_for(data_count)?;
     let parities = parity_segments(scheme)?;
     if data_count + parities > MAX_SEGMENTS {
         return None;
@@ -249,21 +316,21 @@ pub fn layout(sealed_len: usize, stride: u16) -> Option<Layout> {
     })
 }
 
-/// The largest sealed packet whose burst, in segments of `stride`,
-/// fits `datagram_budget` bytes — the budget the underlay may spend
-/// on one whole merged datagram, IP and UDP headers excluded. The
-/// burst length grows with the sealed length, so the answer is the
-/// highest point a binary search finds; a stride no lawful burst
-/// uses returns zero.
-pub fn sealed_budget(stride: u16, datagram_budget: usize) -> usize {
+/// The largest sealed packet whose burst, in segments of `stride`
+/// under `profile`, fits `datagram_budget` bytes — the budget the
+/// underlay may spend on one whole merged datagram, IP and UDP
+/// headers excluded. The burst length grows with the sealed length,
+/// so the answer is the highest point a binary search finds; a stride
+/// no lawful burst uses returns zero.
+pub fn sealed_budget(stride: u16, datagram_budget: usize, profile: ParityProfile) -> usize {
     let mut low = MIN_SEALED_LEN;
     let mut high = u16::MAX as usize;
-    if layout(low, stride).is_none_or(|layout| layout.burst_len > datagram_budget) {
+    if layout(low, stride, profile).is_none_or(|layout| layout.burst_len > datagram_budget) {
         return 0;
     }
     while low < high {
         let mid = (low + high).div_ceil(2);
-        if layout(mid, stride).is_some_and(|layout| layout.burst_len <= datagram_budget) {
+        if layout(mid, stride, profile).is_some_and(|layout| layout.burst_len <= datagram_budget) {
             low = mid;
         } else {
             high = mid - 1;
@@ -303,10 +370,11 @@ impl BurstFacts {
         }
         let chunk_len = stride_len - HEADER_LEN;
         let data_count = usize::from(self.data_count);
-        // The scheme must be the one this chunk count selects: the
-        // sender never mixes schemes for one count, and a header whose
-        // scheme disagrees is not a burst any sender built.
-        if scheme_for(data_count) != Some(self.scheme) {
+        // The scheme must be one a profile picks for this chunk count:
+        // the sender never mixes schemes for one count under one
+        // profile, and a header outside every profile's choice is not
+        // a burst any sender built.
+        if !scheme_lawful(self.scheme, data_count) {
             return None;
         }
         let parities = self.parity_count()?;
@@ -362,23 +430,27 @@ pub fn looks_like_segment(bytes: &[u8]) -> bool {
     bytes.first() == Some(&MAGIC) && bytes.len() > HEADER_LEN
 }
 
-/// Build the burst of one sealed packet: the parity segments first,
-/// then the data segments, the tail last. Every segment carries its
-/// header with the tag over the fields. Returns `None` when no lawful
-/// burst holds the packet; `layout` states the laws.
+/// Build the burst of one sealed packet under `profile`: the parity
+/// segments first, then the data segments, the tail last. Every
+/// segment carries its header with the tag over the fields. Returns
+/// `None` when no lawful burst holds the packet; `layout` states the
+/// laws.
 pub fn build(
     key: &crate::crypto::SegmentKey,
     sealed: &[u8],
     stride: u16,
     id: u32,
+    profile: ParityProfile,
 ) -> Option<Vec<u8>> {
-    let layout = layout(sealed.len(), stride)?;
+    let layout = layout(sealed.len(), stride, profile)?;
     let parities = layout.parity_count();
     let chunk_len = layout.chunk_len();
     let stride_len = usize::from(stride);
     let mut out = vec![0u8; layout.burst_len];
 
     match layout.scheme {
+        // The form without parity carries the data segments alone.
+        SCHEME_NONE => {}
         SCHEME_XOR => {
             // The parity chunk: the XOR of every data chunk, the tail
             // padded with the zeros the buffer began as.
@@ -1374,13 +1446,14 @@ mod tests {
     fn rebuilt_with(
         sealed: &[u8],
         stride: u16,
+        profile: ParityProfile,
         missing: &[usize],
         lost_parities: &[usize],
     ) -> Option<Vec<u8>> {
-        let layout = layout(sealed.len(), stride)?;
+        let layout = layout(sealed.len(), stride, profile)?;
         let chunk_len = layout.chunk_len();
         let parities = layout.parity_count();
-        let burst = build(&key(), sealed, stride, 7)?;
+        let burst = build(&key(), sealed, stride, 7, profile)?;
         let segs = segments(&burst, stride);
         let mut buffer = vec![0u8; layout.data_count * chunk_len];
         let mut present = 0u64;
@@ -1431,13 +1504,19 @@ mod tests {
         missing: &[usize],
         lost_parities: &[usize],
     ) -> Option<Vec<u8>> {
-        rebuilt_with(sealed, stride, missing, lost_parities)
+        rebuilt_with(
+            sealed,
+            stride,
+            ParityProfile::Adaptive,
+            missing,
+            lost_parities,
+        )
     }
 
     #[test]
     fn the_layout_splits_the_packet_into_budget_sized_segments() {
         let sealed = sealed();
-        let layout = layout(sealed.len(), STRIDE).expect("the layout");
+        let layout = layout(sealed.len(), STRIDE, ParityProfile::Adaptive).expect("the layout");
         let chunk_len = usize::from(STRIDE) - HEADER_LEN;
         assert_eq!(layout.data_count, sealed.len().div_ceil(chunk_len));
         assert_eq!(layout.scheme, SCHEME_EVENODD);
@@ -1464,57 +1543,252 @@ mod tests {
         let stride = 100u16;
         let chunk_len = usize::from(stride) - HEADER_LEN;
         let xor_max = chunk_len * XOR_MAX_DATA_CHUNKS;
-        let xor_layout = layout(xor_max, stride).expect("the XOR layout");
+        let xor_layout = layout(xor_max, stride, ParityProfile::Adaptive).expect("the XOR layout");
         assert_eq!(xor_layout.data_count, XOR_MAX_DATA_CHUNKS);
         assert_eq!(xor_layout.scheme, SCHEME_XOR);
         assert_eq!(xor_layout.parity_count(), 1);
 
-        let evenodd_layout = layout(xor_max + 1, stride).expect("the EVENODD layout");
+        let evenodd_layout =
+            layout(xor_max + 1, stride, ParityProfile::Adaptive).expect("the EVENODD layout");
         assert_eq!(evenodd_layout.data_count, XOR_MAX_DATA_CHUNKS + 1);
         assert_eq!(evenodd_layout.scheme, SCHEME_EVENODD);
         assert_eq!(evenodd_layout.parity_count(), 2);
 
         let evenodd_max = chunk_len * EVENODD_MAX_DATA_CHUNKS;
-        let striped_layout = layout(evenodd_max + 1, stride).expect("the striped layout");
+        let striped_layout =
+            layout(evenodd_max + 1, stride, ParityProfile::Adaptive).expect("the striped layout");
         assert_eq!(striped_layout.data_count, EVENODD_MAX_DATA_CHUNKS + 1);
         assert_eq!(striped_layout.scheme, SCHEME_STRIPED_EVENODD);
         assert_eq!(striped_layout.parity_count(), 4);
 
         let max = chunk_len * MAX_DATA_CHUNKS;
-        assert!(layout(max, stride).is_some());
-        assert!(layout(max + 1, stride).is_none());
+        assert!(layout(max, stride, ParityProfile::Adaptive).is_some());
+        assert!(layout(max + 1, stride, ParityProfile::Adaptive).is_none());
+    }
+
+    #[test]
+    fn the_profiles_pick_their_own_schemes() {
+        // The profile owns the mapping: none carries the data chunks
+        // alone up to the kernel's segment limit, resilient takes the
+        // striped form at every count it covers, and both refuse what
+        // lies past their reach.
+        let stride = 100u16;
+        let chunk_len = usize::from(stride) - HEADER_LEN;
+        let small = chunk_len * 4;
+        let small_none = layout(small, stride, ParityProfile::None).expect("the none layout");
+        assert_eq!(small_none.scheme, SCHEME_NONE);
+        assert_eq!(small_none.parity_count(), 0);
+        assert_eq!(small_none.burst_len, small + 4 * HEADER_LEN);
+
+        let small_resilient =
+            layout(small, stride, ParityProfile::Resilient).expect("the resilient layout");
+        assert_eq!(small_resilient.scheme, SCHEME_STRIPED_EVENODD);
+        assert_eq!(small_resilient.parity_count(), 4);
+
+        // The none profile reaches the sixty-fourth data chunk alone;
+        // the resilient and adaptive ones refuse the sixty-first.
+        let none_max = chunk_len * MAX_SEGMENTS;
+        let none_max_layout =
+            layout(none_max, stride, ParityProfile::None).expect("the longest none burst");
+        assert_eq!(none_max_layout.data_count, MAX_SEGMENTS);
+        assert_eq!(
+            none_max_layout.burst_len,
+            none_max + MAX_SEGMENTS * HEADER_LEN
+        );
+        assert!(layout(none_max + 1, stride, ParityProfile::None).is_none());
+        let past_adaptive = chunk_len * (MAX_DATA_CHUNKS + 1);
+        assert!(layout(past_adaptive, stride, ParityProfile::Adaptive).is_none());
+        assert!(layout(past_adaptive, stride, ParityProfile::Resilient).is_none());
+    }
+
+    #[test]
+    fn the_none_profile_round_trips_and_recovers_nothing() {
+        // A path without parity spends the wire the plain packet pays:
+        // the burst carries the data segments alone, the walk reads
+        // every one, and no parity rebuilds a lost chunk — the sealed
+        // packet opens only when every segment arrives.
+        let key = key();
+        let sealed = sealed();
+        let layout = layout(sealed.len(), STRIDE, ParityProfile::None).expect("the layout");
+        assert_eq!(layout.scheme, SCHEME_NONE);
+        assert_eq!(layout.parity_count(), 0);
+        assert_eq!(
+            layout.burst_len,
+            sealed.len() + layout.data_count * HEADER_LEN
+        );
+        let burst = build(&key, &sealed, STRIDE, 0x0dd0_bee5, ParityProfile::None)
+            .expect("the burst builds");
+        let mut indices = Vec::new();
+        let (facts, consumed) =
+            absorb_run(&burst, &key, |_, index, _| indices.push(index)).expect("the run parses");
+        assert_eq!(facts, facts_of(layout, sealed.len(), 0x0dd0_bee5));
+        assert_eq!(consumed, burst.len());
+        assert_eq!(indices.len(), layout.data_count);
+
+        // One lost chunk costs the whole frame: no parity exists to
+        // rebuild it from.
+        let mut present = 0u64;
+        let mut buffer = vec![0u8; layout.data_count * layout.chunk_len()];
+        let chunk_len = layout.chunk_len();
+        for index in 0..layout.data_count {
+            if index == 3 {
+                continue;
+            }
+            let offset = index * chunk_len;
+            let end = (offset + chunk_len).min(sealed.len());
+            buffer[offset..end].copy_from_slice(&sealed[offset..end]);
+            present |= 1u64 << index;
+        }
+        assert!(!recover(&facts, &mut buffer, &mut present, &[]));
+    }
+
+    #[test]
+    fn the_resilient_profile_covers_small_bursts_with_four_parities() {
+        // Twenty data chunks take the striped form under the resilient
+        // profile — a mapping the adaptive one reserves for counts
+        // past forty-two — and a contiguous block of four lost
+        // segments still recovers through the two interleaved groups.
+        let stride = 1000u16;
+        let chunk_len = usize::from(stride) - HEADER_LEN;
+        let sealed = pattern(20 * chunk_len);
+        let layout = layout(sealed.len(), stride, ParityProfile::Resilient).expect("the layout");
+        assert_eq!(layout.data_count, 20);
+        assert_eq!(layout.scheme, SCHEME_STRIPED_EVENODD);
+        for start in 0..=20 {
+            let missing_data: Vec<usize> = (start..start + 4)
+                .filter(|&position| position >= 4)
+                .map(|position| position - 4)
+                .collect();
+            let lost_parities: Vec<usize> = (start..start + 4)
+                .filter(|&position| position < 4)
+                .collect();
+            assert_eq!(
+                rebuilt_with(
+                    &sealed,
+                    stride,
+                    ParityProfile::Resilient,
+                    &missing_data,
+                    &lost_parities
+                )
+                .as_deref(),
+                Some(sealed.as_slice()),
+                "contiguous loss at wire position {start}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_facts_take_the_union_of_the_profiles() {
+        // The receiver accepts the scheme any profile may pick for the
+        // count: none everywhere it fits, the striped form at every
+        // count up to sixty, and the adaptive mapping in between. A
+        // scheme no profile picks for the count parses nothing.
+        let key = key();
+        let stride = 1000u16;
+        let chunk_len = usize::from(stride) - HEADER_LEN;
+        let sealed = pattern(20 * chunk_len);
+        for (profile, scheme) in [
+            (ParityProfile::Adaptive, SCHEME_EVENODD),
+            (ParityProfile::None, SCHEME_NONE),
+            (ParityProfile::Resilient, SCHEME_STRIPED_EVENODD),
+        ] {
+            let burst = build(&key, &sealed, stride, 7, profile).expect("the burst builds");
+            let (facts, consumed) = absorb_run(&burst, &key, |_, _, _| {}).expect("the run parses");
+            assert_eq!(facts.scheme, scheme, "profile {profile:?}");
+            assert_eq!(consumed, burst.len());
+        }
+
+        // A burst of the none form lawfully carries the sixty-four
+        // data chunks the segment limit admits.
+        let longest = pattern(MAX_SEGMENTS * chunk_len);
+        let longest_burst =
+            build(&key, &longest, stride, 7, ParityProfile::None).expect("the longest burst");
+        assert_eq!(
+            absorb_run(&longest_burst, &key, |_, _, _| {})
+                .expect("the run parses")
+                .0
+                .data_count,
+            u8::try_from(MAX_SEGMENTS).expect("the count fits a byte")
+        );
+
+        // The striped form beyond sixty and the XOR parity beyond
+        // fourteen name no burst any sender built.
+        for (scheme, len, note) in [
+            (
+                SCHEME_STRIPED_EVENODD,
+                61 * chunk_len,
+                "striped past its reach",
+            ),
+            (
+                SCHEME_XOR,
+                20 * chunk_len,
+                "the XOR form past fourteen chunks",
+            ),
+            (SCHEME_NONE, 65 * chunk_len, "none past the segment limit"),
+        ] {
+            let mut burst =
+                build(&key, &sealed, stride, 7, ParityProfile::None).expect("the burst builds");
+            let count = u8::try_from(len.div_ceil(chunk_len)).expect("the count fits a byte");
+            burst[1] = scheme;
+            burst[5] = count;
+            let mut fields = [0u8; FIELDS_LEN];
+            fields.copy_from_slice(&burst[..FIELDS_LEN]);
+            let tag = key.header_tag(&fields);
+            burst[FIELDS_LEN..HEADER_LEN].copy_from_slice(&tag);
+            assert!(
+                absorb_run(&burst, &key, |_, _, _| {}).is_none(),
+                "{note} parses nothing"
+            );
+        }
+    }
+
+    #[test]
+    fn the_profiles_move_the_sealed_budget() {
+        // The wire the parity spends bounds the sealed packet: no
+        // parity serves the most, four parities the least, and the
+        // adaptive mapping sits between them.
+        let budget = usize::from(crate::MAX_IP_DATAGRAM - crate::GIANT_PATH_HEADROOM) - 28;
+        let none = sealed_budget(STRIDE, budget, ParityProfile::None);
+        let adaptive = sealed_budget(STRIDE, budget, ParityProfile::Adaptive);
+        let resilient = sealed_budget(STRIDE, budget, ParityProfile::Resilient);
+        assert!(none > adaptive);
+        assert!(adaptive > resilient);
+        let fits = layout(none, STRIDE, ParityProfile::None).expect("the largest none burst");
+        assert!(fits.burst_len <= budget);
+        let beyond = layout(none + 1, STRIDE, ParityProfile::None).expect("the next burst");
+        assert!(beyond.burst_len > budget);
     }
 
     #[test]
     fn the_longest_striped_burst_uses_all_sixty_four_segments() {
         // A one-byte chunk admits sixty data chunks plus four parity
         // segments, the kernel's UDP-GSO limit exactly.
-        let longest = layout(60, 21).expect("sixty chunks fit");
+        let longest = layout(60, 21, ParityProfile::Adaptive).expect("sixty chunks fit");
         assert_eq!(longest.data_count, 60);
         assert_eq!(longest.scheme, SCHEME_STRIPED_EVENODD);
         assert_eq!(longest.parity_count(), 4);
         assert_eq!(longest.data_count + longest.parity_count(), MAX_SEGMENTS);
-        assert!(layout(61, 21).is_none());
+        assert!(layout(61, 21, ParityProfile::Adaptive).is_none());
         // The striped form also serves the largest sealed length that
         // fits the 16-bit header field when the stride is large.
-        assert!(layout(u16::MAX as usize, 1472).is_some());
-        assert!(layout(u16::MAX as usize + 1, 1472).is_none());
+        assert!(layout(u16::MAX as usize, 1472, ParityProfile::Adaptive).is_some());
+        assert!(layout(u16::MAX as usize + 1, 1472, ParityProfile::Adaptive).is_none());
     }
 
     #[test]
     fn a_stride_without_room_for_a_header_builds_nothing() {
         let stride = u16::try_from(HEADER_LEN).expect("the header fits the field");
-        assert!(layout(60_000, stride).is_none());
+        assert!(layout(60_000, stride, ParityProfile::Adaptive).is_none());
         // A short packet at a stride that leaves a chunk byte still
         // builds: a count in the XOR range uses the single parity, and
         // a longer one puts its whole tiny chunk under the tail code.
         let room = stride + 1;
         assert_eq!(
-            layout(MIN_SEALED_LEN, stride + 2).map(|layout| layout.scheme),
+            layout(MIN_SEALED_LEN, stride + 2, ParityProfile::Adaptive).map(|layout| layout.scheme),
             Some(SCHEME_XOR)
         );
         assert_eq!(
-            layout(40, room).map(|layout| layout.scheme),
+            layout(40, room, ParityProfile::Adaptive).map(|layout| layout.scheme),
             Some(SCHEME_EVENODD)
         );
         assert_eq!(
@@ -1523,26 +1797,27 @@ mod tests {
         );
         // A packet too short to be a sealed data packet builds
         // nothing.
-        assert!(layout(MIN_SEALED_LEN - 1, STRIDE).is_none());
+        assert!(layout(MIN_SEALED_LEN - 1, STRIDE, ParityProfile::Adaptive).is_none());
     }
 
     #[test]
     fn more_segments_than_the_kernel_limit_builds_nothing() {
         // One chunk byte means one segment per data chunk; sixty-one
         // data chunks plus four parities cross the 64-segment limit.
-        assert!(layout(61, 21).is_none());
-        assert!(layout(64, 21).is_none());
+        assert!(layout(61, 21, ParityProfile::Adaptive).is_none());
+        assert!(layout(64, 21, ParityProfile::Adaptive).is_none());
         // The longest single EVENODD column builds at a normal
         // stride.
-        assert!(layout(42 * 1452, STRIDE).is_some());
+        assert!(layout(42 * 1452, STRIDE, ParityProfile::Adaptive).is_some());
     }
 
     #[test]
     fn the_burst_round_trips_through_whole_runs() {
         let key = key();
         let sealed = sealed();
-        let layout = layout(sealed.len(), STRIDE).expect("the layout");
-        let burst = build(&key, &sealed, STRIDE, 0x0dd0_bee5).expect("the burst");
+        let layout = layout(sealed.len(), STRIDE, ParityProfile::Adaptive).expect("the layout");
+        let burst =
+            build(&key, &sealed, STRIDE, 0x0dd0_bee5, ParityProfile::Adaptive).expect("the burst");
         assert_eq!(burst.len(), layout.burst_len);
 
         // The whole burst as one datagram — the merge the receive
@@ -1577,10 +1852,10 @@ mod tests {
         let stride = 1000u16;
         let chunk_len = usize::from(stride) - HEADER_LEN;
         let sealed = pattern(46 * chunk_len);
-        let layout = layout(sealed.len(), stride).expect("the layout");
+        let layout = layout(sealed.len(), stride, ParityProfile::Adaptive).expect("the layout");
         assert_eq!(layout.data_count, 46);
         assert_eq!(layout.scheme, SCHEME_STRIPED_EVENODD);
-        let burst = build(&key(), &sealed, stride, 9).expect("the burst");
+        let burst = build(&key(), &sealed, stride, 9, ParityProfile::Adaptive).expect("the burst");
         let mut indices = Vec::new();
         let (facts, consumed) =
             absorb_run(&burst, &key(), |_, index, _| indices.push(index)).expect("the run parses");
@@ -1603,7 +1878,14 @@ mod tests {
                 .filter(|position| *position < 4)
                 .collect();
             assert_eq!(
-                rebuilt_with(&sealed, stride, &missing_data, &lost_parities).as_deref(),
+                rebuilt_with(
+                    &sealed,
+                    stride,
+                    ParityProfile::Adaptive,
+                    &missing_data,
+                    &lost_parities
+                )
+                .as_deref(),
                 Some(sealed.as_slice()),
                 "contiguous loss at wire position {start}"
             );
@@ -1636,8 +1918,9 @@ mod tests {
         let chunk_len = usize::from(stride) - HEADER_LEN;
         for len in [46 * chunk_len, 30 * chunk_len + 7] {
             let sealed = pattern(len);
-            let layout = layout(len, stride).expect("the layout");
-            let burst = build(&key(), &sealed, stride, 5).expect("the burst");
+            let layout = layout(len, stride, ParityProfile::Adaptive).expect("the layout");
+            let burst =
+                build(&key(), &sealed, stride, 5, ParityProfile::Adaptive).expect("the burst");
             let stride_len = usize::from(stride);
             for group in 0..group_count(layout.scheme) {
                 let group_data = group_data_count(layout.scheme, layout.data_count, group);
@@ -1741,7 +2024,7 @@ mod tests {
         // over every single data chunk with every parity combination
         // and every pair of data chunks.
         let sealed = sealed();
-        let layout = layout(sealed.len(), STRIDE).expect("the layout");
+        let layout = layout(sealed.len(), STRIDE, ParityProfile::Adaptive).expect("the layout");
         assert_eq!(layout.data_count, 42);
         assert_eq!(layout.scheme, SCHEME_EVENODD);
         for first in 0..layout.data_count {
@@ -1789,7 +2072,7 @@ mod tests {
         let chunk_len = usize::from(stride) - HEADER_LEN;
         assert!(chunk_len < 30);
         let sealed = pattern(chunk_len * 20 + 5);
-        let layout = layout(sealed.len(), stride).expect("the layout");
+        let layout = layout(sealed.len(), stride, ParityProfile::Adaptive).expect("the layout");
         assert_eq!(layout.scheme, SCHEME_EVENODD);
         for first in 0..layout.data_count {
             assert_eq!(
@@ -1813,7 +2096,7 @@ mod tests {
         let stride = 1000u16;
         let chunk_len = usize::from(stride) - HEADER_LEN;
         let sealed = pattern(59 * chunk_len + 500);
-        let layout = layout(sealed.len(), stride).expect("the layout");
+        let layout = layout(sealed.len(), stride, ParityProfile::Adaptive).expect("the layout");
         assert_eq!(layout.data_count, 60);
         assert_eq!(layout.scheme, SCHEME_STRIPED_EVENODD);
         // Every group rebuilds a single missing chunk through P, and
@@ -1850,10 +2133,10 @@ mod tests {
     #[test]
     fn the_xor_form_rebuilds_one_lost_chunk() {
         let sealed = pattern(1800);
-        let layout = layout(sealed.len(), STRIDE).expect("the layout");
+        let layout = layout(sealed.len(), STRIDE, ParityProfile::Adaptive).expect("the layout");
         assert_eq!(layout.scheme, SCHEME_XOR);
         assert_eq!(layout.parity_count(), 1);
-        let burst = build(&key(), &sealed, STRIDE, 7).expect("the burst");
+        let burst = build(&key(), &sealed, STRIDE, 7, ParityProfile::Adaptive).expect("the burst");
         let key = key();
         let mut absorbed = Vec::new();
         let (_, consumed) = absorb_run(&burst, &key, |_, index, chunk| {
@@ -1940,8 +2223,8 @@ mod tests {
         // whichever header leads it.
         let key = key();
         let sealed = sealed();
-        let layout = layout(sealed.len(), STRIDE).expect("the layout");
-        let burst = build(&key, &sealed, STRIDE, 7).expect("the burst");
+        let layout = layout(sealed.len(), STRIDE, ParityProfile::Adaptive).expect("the layout");
+        let burst = build(&key, &sealed, STRIDE, 7, ParityProfile::Adaptive).expect("the burst");
         let parities = layout.parity_count();
         let start = (parities + 2) * usize::from(STRIDE);
         let mut absorbed = Vec::new();
@@ -1969,14 +2252,18 @@ mod tests {
         // starts at the next burst's leading header.
         let key = key();
         let first = pattern(1800);
-        let first_layout = layout(first.len(), STRIDE).expect("the layout");
+        let first_layout =
+            layout(first.len(), STRIDE, ParityProfile::Adaptive).expect("the layout");
         assert_eq!(first_layout.scheme, SCHEME_XOR);
         let first_tail = first_layout.tail_len(first.len());
         assert!(first_tail < first_layout.chunk_len());
-        let first_burst = build(&key, &first, STRIDE, 11).expect("the burst");
+        let first_burst =
+            build(&key, &first, STRIDE, 11, ParityProfile::Adaptive).expect("the burst");
         let second = sealed();
-        let second_layout = layout(second.len(), STRIDE).expect("the layout");
-        let second_burst = build(&key, &second, STRIDE, 12).expect("the burst");
+        let second_layout =
+            layout(second.len(), STRIDE, ParityProfile::Adaptive).expect("the layout");
+        let second_burst =
+            build(&key, &second, STRIDE, 12, ParityProfile::Adaptive).expect("the burst");
         let mut datagram = first_burst.clone();
         datagram.extend_from_slice(&second_burst);
 
@@ -2019,8 +2306,8 @@ mod tests {
         // arrival order.
         let key = key();
         let sealed = sealed();
-        let layout = layout(sealed.len(), STRIDE).expect("the layout");
-        let burst = build(&key, &sealed, STRIDE, 7).expect("the burst");
+        let layout = layout(sealed.len(), STRIDE, ParityProfile::Adaptive).expect("the layout");
+        let burst = build(&key, &sealed, STRIDE, 7, ParityProfile::Adaptive).expect("the burst");
         let pieces = segments(&burst, STRIDE);
         let mut order: Vec<usize> = (0..pieces.len()).collect();
         order.swap(0, 1);
@@ -2055,12 +2342,15 @@ mod tests {
         // it as a missing segment, and the next run starts there.
         let key = key();
         let sealed = sealed();
-        let first_layout = layout(sealed.len(), STRIDE).expect("the layout");
-        let burst = build(&key, &sealed, STRIDE, 7).expect("the burst");
+        let first_layout =
+            layout(sealed.len(), STRIDE, ParityProfile::Adaptive).expect("the layout");
+        let burst = build(&key, &sealed, STRIDE, 7, ParityProfile::Adaptive).expect("the burst");
         let pieces = segments(&burst, STRIDE);
         let next = pattern(1800);
-        let next_layout = layout(next.len(), STRIDE).expect("the next layout");
-        let next_burst = build(&key, &next, STRIDE, 8).expect("the next burst");
+        let next_layout =
+            layout(next.len(), STRIDE, ParityProfile::Adaptive).expect("the next layout");
+        let next_burst =
+            build(&key, &next, STRIDE, 8, ParityProfile::Adaptive).expect("the next burst");
         for dropped in [1usize, 2] {
             let kept = pieces.len() - dropped;
             let mut prefix = Vec::new();
@@ -2088,7 +2378,7 @@ mod tests {
     fn a_foreign_key_parses_nothing() {
         let key = key();
         let sealed = sealed();
-        let burst = build(&key, &sealed, STRIDE, 7).expect("the burst");
+        let burst = build(&key, &sealed, STRIDE, 7, ParityProfile::Adaptive).expect("the burst");
         assert!(absorb_run(&burst, &other_key(), |_, _, _| {}).is_none());
     }
 
@@ -2096,8 +2386,9 @@ mod tests {
     fn a_tampered_header_skips_its_segment_alone() {
         let key = key();
         let sealed = sealed();
-        let layout = layout(sealed.len(), STRIDE).expect("the layout");
-        let mut burst = build(&key, &sealed, STRIDE, 7).expect("the burst");
+        let layout = layout(sealed.len(), STRIDE, ParityProfile::Adaptive).expect("the layout");
+        let mut burst =
+            build(&key, &sealed, STRIDE, 7, ParityProfile::Adaptive).expect("the burst");
         // Flip the chunk index of the third segment (the first data
         // segment): the tag no longer covers the fields it carries,
         // so the walk skips that segment and continues with the next,
@@ -2123,7 +2414,8 @@ mod tests {
     fn a_tampered_first_header_parses_nothing() {
         let key = key();
         let sealed = sealed();
-        let mut burst = build(&key, &sealed, STRIDE, 7).expect("the burst");
+        let mut burst =
+            build(&key, &sealed, STRIDE, 7, ParityProfile::Adaptive).expect("the burst");
         burst[4] ^= 1;
         assert!(absorb_run(&burst, &key, |_, _, _| {}).is_none());
     }
@@ -2149,18 +2441,19 @@ mod tests {
         // The IPv4 datagram budget of a 1500-byte underlay: the IP
         // length boundary minus the giant headroom and the headers.
         let budget = usize::from(crate::MAX_IP_DATAGRAM - crate::GIANT_PATH_HEADROOM) - 28;
-        let largest = sealed_budget(STRIDE, budget);
-        let fits = layout(largest, STRIDE).expect("the largest bursts");
+        let largest = sealed_budget(STRIDE, budget, ParityProfile::Adaptive);
+        let fits = layout(largest, STRIDE, ParityProfile::Adaptive).expect("the largest bursts");
         assert!(fits.burst_len <= budget);
         // The next byte starts the striped scheme, whose extra two
         // parity segments cross the datagram budget.
-        let beyond = layout(largest + 1, STRIDE).expect("the next burst is lawful");
+        let beyond =
+            layout(largest + 1, STRIDE, ParityProfile::Adaptive).expect("the next burst is lawful");
         assert!(beyond.burst_len > budget);
         assert_eq!(fits.data_count, EVENODD_MAX_DATA_CHUNKS);
         assert_eq!(fits.scheme, SCHEME_EVENODD);
         // A stride no lawful burst uses yields nothing.
         let stride = u16::try_from(HEADER_LEN).expect("the header fits the field");
-        assert_eq!(sealed_budget(stride, budget), 0);
+        assert_eq!(sealed_budget(stride, budget, ParityProfile::Adaptive), 0);
     }
 
     #[test]
@@ -2170,7 +2463,8 @@ mod tests {
         // byte: none of these describe a burst any builder made.
         let key = key();
         let sealed = sealed();
-        let mut burst = build(&key, &sealed, STRIDE, 7).expect("the burst");
+        let mut burst =
+            build(&key, &sealed, STRIDE, 7, ParityProfile::Adaptive).expect("the burst");
         // Tamper the count of the first header and rebuild its tag
         // with the same key: the facts themselves are unlawful.
         burst[5] = 61;
@@ -2183,7 +2477,8 @@ mod tests {
         // A lawful burst with the scheme byte rewritten fails the
         // same way once its tag is rebuilt: the scheme must be the
         // one its data chunk count selects.
-        let mut burst = build(&key, &sealed, STRIDE, 7).expect("the burst");
+        let mut burst =
+            build(&key, &sealed, STRIDE, 7, ParityProfile::Adaptive).expect("the burst");
         burst[1] = SCHEME_XOR;
         let mut fields = [0u8; FIELDS_LEN];
         fields.copy_from_slice(&burst[..FIELDS_LEN]);
@@ -2192,7 +2487,8 @@ mod tests {
         assert!(absorb_run(&burst, &key, |_, _, _| {}).is_none());
 
         // A scheme byte no scheme uses fails too.
-        let mut burst = build(&key, &sealed, STRIDE, 7).expect("the burst");
+        let mut burst =
+            build(&key, &sealed, STRIDE, 7, ParityProfile::Adaptive).expect("the burst");
         burst[1] = 0x7f;
         let mut fields = [0u8; FIELDS_LEN];
         fields.copy_from_slice(&burst[..FIELDS_LEN]);
@@ -2201,7 +2497,8 @@ mod tests {
         assert!(absorb_run(&burst, &key, |_, _, _| {}).is_none());
 
         // An index outside the data and parity range names no segment.
-        let mut burst = build(&key, &sealed, STRIDE, 7).expect("the burst");
+        let mut burst =
+            build(&key, &sealed, STRIDE, 7, ParityProfile::Adaptive).expect("the burst");
         burst[4] = 200;
         let mut fields = [0u8; FIELDS_LEN];
         fields.copy_from_slice(&burst[..FIELDS_LEN]);

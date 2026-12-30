@@ -194,7 +194,8 @@ fn bench_burst(c: &mut Criterion) {
         let payload = vec![0x5au8; size];
         let (mut initiator, _) = session_pair();
         let sealed = initiator.seal_frame(0x0800, &payload, None);
-        let layout = burst::layout(sealed.len(), STRIDE).expect("the benchmark size bursts");
+        let layout = burst::layout(sealed.len(), STRIDE, burst::ParityProfile::Adaptive)
+            .expect("the benchmark size bursts");
         group.throughput(Throughput::Bytes(sealed.len() as u64));
 
         // The sender: one sealed packet in, the whole burst out.
@@ -202,14 +203,23 @@ fn bench_burst(c: &mut Criterion) {
             BenchmarkId::new("build", sealed.len()),
             &sealed,
             |b, sealed| {
-                b.iter(|| black_box(burst::build(black_box(&key), black_box(sealed), STRIDE, 7)));
+                b.iter(|| {
+                    black_box(burst::build(
+                        black_box(&key),
+                        black_box(sealed),
+                        STRIDE,
+                        7,
+                        burst::ParityProfile::Adaptive,
+                    ))
+                });
             },
         );
 
         // The receiver: one merged datagram in, every chunk stored the
         // way the reassembly stores it — a copy per chunk into the
         // padded sealed packet buffer.
-        let burst = burst::build(&key, &sealed, STRIDE, 7).expect("the burst builds");
+        let burst = burst::build(&key, &sealed, STRIDE, 7, burst::ParityProfile::Adaptive)
+            .expect("the burst builds");
         let chunk_len = layout.chunk_len();
         let padded_len = layout.data_count * chunk_len;
         group.bench_with_input(

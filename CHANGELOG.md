@@ -8,6 +8,19 @@ versioning.
 
 ### Added
 
+- Parity profiles: the `parity` setting of `[underlay]` picks what a
+  giant path spends on erasure cover — `adaptive` (the default) keeps
+  the size-to-parity mapping, `none` sends every burst without parity
+  for a clean path, and `resilient` sends the four-parity striped
+  form at every burst size it covers for a lossy one. No parity buys
+  the widest giant MTU — the burst spends nothing but a header per
+  segment, so the sixty-fourth data chunk of the kernel's segment
+  limit rides — and resilience halves the unrecoverable probability of
+  the adaptive mapping at the cost of a narrower one. The receiver
+  accepts the schemes every profile may pick, so peers of different
+  profiles exchange bursts without a handshake word about it. The
+  protocol version is 6, so peers on different versions complete no
+  handshake and no session mixes the forms.
 - Loss-resilient giant frames: a data packet beyond the underlay path
   budget travels as a segmented burst — a 20-byte header per segment
   that a per-direction session key authenticates with one AES block,

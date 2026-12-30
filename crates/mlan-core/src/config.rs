@@ -60,6 +60,11 @@ pub struct UnderlayConfig {
     /// datagram back into one, which the daemon's start-up probe
     /// decides. Giant frames travel only when it holds.
     pub giant: bool,
+    /// The parity profile the giant path seals its bursts under: the
+    /// adaptive mapping, no parity for a path whose loss rate never
+    /// spends it, or the four-parity striped form for a lossy one.
+    /// See `burst::ParityProfile` and `docs/CONFIGURATION.md`.
+    pub parity: crate::burst::ParityProfile,
 }
 
 impl NodeConfig {
@@ -82,10 +87,11 @@ impl NodeConfig {
     /// The largest overlay MTU the giant path serves: the largest
     /// sealed burst one underlay family in use accepts, minus what
     /// the frame's own header spends. A giant packet travels as a
-    /// segmented burst — see `burst` — whose adaptive parity segments
-    /// and per-segment headers shrink the budget the frame payload
-    /// fills; the stride the underlay MTU leaves sets how much they
-    /// cost.
+    /// segmented burst — see `burst` — whose parity segments under the
+    /// configured profile and per-segment headers shrink the budget
+    /// the frame payload fills; the stride the underlay MTU leaves
+    /// sets how much they cost. A path without parity serves the
+    /// widest cap; the four-parity profile the narrowest.
     /// The giant headroom keeps the largest merged datagram below the
     /// 16-bit length boundary, where aggregation layers between the
     /// two ends refuse datagrams silently. See `GIANT_PATH_HEADROOM`
@@ -102,6 +108,7 @@ impl NodeConfig {
             let budget = crate::burst::sealed_budget(
                 stride,
                 datagram_budget.saturating_sub(usize::from(headers)),
+                self.underlay.parity,
             );
             // The offload form spends the most over the frame payload:
             // the marker, the virtio net header, the `EtherType`, and
@@ -241,6 +248,7 @@ mod tests {
                 port: 4700,
                 mtu: 1500,
                 giant: false,
+                parity: crate::burst::ParityProfile::Adaptive,
             },
             session: SessionConfig {
                 handshake_period: Duration::from_secs(30),
@@ -341,13 +349,16 @@ mod tests {
         // header overhead, and the burst it travels as stays below
         // the 16-bit length boundary minus the giant headroom.
         let sealed = usize::from(cap) + 29;
-        let layout = crate::burst::layout(sealed, stride).expect("the cap bursts");
+        let layout = crate::burst::layout(sealed, stride, crate::burst::ParityProfile::Adaptive)
+            .expect("the cap bursts");
         assert!(
             layout.burst_len + 28
                 <= usize::from(crate::MAX_IP_DATAGRAM) - usize::from(crate::GIANT_PATH_HEADROOM)
         );
         // One byte more of MTU crosses the budget.
-        let beyond = crate::burst::layout(sealed + 1, stride).expect("one more bursts too");
+        let beyond =
+            crate::burst::layout(sealed + 1, stride, crate::burst::ParityProfile::Adaptive)
+                .expect("one more bursts too");
         assert!(
             beyond.burst_len + 28
                 > usize::from(crate::MAX_IP_DATAGRAM) - usize::from(crate::GIANT_PATH_HEADROOM)
@@ -365,7 +376,8 @@ mod tests {
         assert_eq!(cap, 60_115);
         let stride = 1500 - 48;
         let sealed = usize::from(cap) + 29;
-        let layout = crate::burst::layout(sealed, stride).expect("the cap bursts");
+        let layout = crate::burst::layout(sealed, stride, crate::burst::ParityProfile::Adaptive)
+            .expect("the cap bursts");
         assert!(
             layout.burst_len + 48
                 <= usize::from(crate::MAX_IP_DATAGRAM) - usize::from(crate::GIANT_PATH_HEADROOM)
@@ -378,5 +390,25 @@ mod tests {
         );
         v4.interface.offload = true;
         assert!(v6.giant_overlay_mtu() < v4.giant_overlay_mtu());
+    }
+
+    #[test]
+    fn the_parity_profile_moves_the_giant_cap() {
+        // The parity the profile spends bounds the sealed packet: no
+        // parity at all serves the widest cap, four parities the
+        // narrowest, and the adaptive mapping sits between them.
+        let mut none = config(
+            vec![IpAddr::V4(Ipv4Addr::UNSPECIFIED)],
+            vec![Some(v4_endpoint())],
+        );
+        none.interface.offload = true;
+        none.underlay.parity = crate::burst::ParityProfile::None;
+        let mut resilient = none.clone();
+        resilient.underlay.parity = crate::burst::ParityProfile::Resilient;
+        let mut adaptive = none.clone();
+        adaptive.underlay.parity = crate::burst::ParityProfile::Adaptive;
+        assert_eq!(adaptive.giant_overlay_mtu(), 60_955);
+        assert!(none.giant_overlay_mtu() > 60_955);
+        assert!(resilient.giant_overlay_mtu() < 60_955);
     }
 }
