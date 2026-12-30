@@ -24,6 +24,13 @@ versioning.
 
 ### Added
 
+- A reorder test on the real socket path: two daemons over the
+  loopback under `tc netem` at a delay past the old reassembly grace,
+  a stream of giant frames whose whole bursts arrive behind their
+  successors, reordered at a quarter and a half. The test needs the
+  rights `tc` needs and prints a line and returns without them, so
+  the unprivileged test job skips it; inside a user network namespace
+  it runs the whole kernel path and loses nothing.
 - A reorder measurement in the kernel end-to-end test: the giant-mode
   TCP transfer runs under a reordering netem on the underlay — the
   loopback holds each burst and releases a share early — and the
