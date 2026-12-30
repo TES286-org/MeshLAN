@@ -6,6 +6,22 @@ versioning.
 
 ## Unreleased
 
+### Changed
+
+- A reassembled burst opens at the counter its burst id names. The id
+  is the handshake token's first four bytes plus the counter of the
+  sealed packet the burst wraps, so the receiver derives the counter
+  from the authenticated id and opens the reassembled packet in one
+  attempt instead of the counter-window walk. A burst that completes
+  far behind the interleaved plain traffic of its session — further
+  than the backward window, which the walk would need to cover it —
+  now delivers instead of dropping despite complete reassembly, and
+  the re-delivery of a burst stays refused by the reassembly ring's
+  id memory rather than the window's bitmap. A plain packet keeps
+  the walk; the burst path no longer bounds how far behind a
+  straggled burst may complete, so the ring's count and byte bounds
+  size reassembly memory alone.
+
 ### Added
 
 - Parity profiles: the `parity` setting of `[underlay]` picks what a
