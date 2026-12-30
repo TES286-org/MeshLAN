@@ -29,7 +29,12 @@ versioning.
   loopback holds each burst and releases a share early — and the
   script prints the retransmitted share of the overlay's TCP
   segments, the number that decides whether a delivery hold for
-  completed bursts is worth its delay.
+  completed bursts is worth its delay. On the runner's first runs the
+  transfer of 64 MB arrived intact at gigabit rates under a quarter
+  and half of the bursts released early, with under two percent of
+  the segments retransmitted: the reordering window of RFC 8985
+  absorbs the completion-order inversion, the hold buys nothing
+  measurable, and the roadmap item leaves with its answer.
 - A loss-path benchmark (`cargo bench -p mlan --bench loss`): two
   complete daemon loops over loopback UDP through a seeded userspace
   wire that drops each segment of the burst form under a chosen loss

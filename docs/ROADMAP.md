@@ -65,20 +65,6 @@ not scheduled; `docs/STATUS.md` records what is implemented.
 
 ## Giant-path coding
 
-- **In-order delivery of completed bursts.** A reassembled burst
-  opens at the counter its burst id names, so no counter-window span
-  bounds how far behind a straggled burst completes. What remains is
-  delivery order alone: the ring hands frames to the interface in
-  completion order, so an older burst that completes late delivers
-  after a newer one, and the protocols above IP absorb the
-  inversion. A bounded hold that releases completed bursts in seal
-  order would restore it at the cost of the hold's delay; whether
-  the inversion measurably hurts a TCP stream — spurious
-  retransmissions past the reordering window of RFC 8985 — decides
-  the item. The kernel end-to-end test measures it: `scripts/e2e-tap.sh`
-  runs its giant-mode TCP transfer under a reordering netem on the
-  underlay and prints the retransmitted share of the overlay's
-  segments.
 - **Pacing a burst's segments.** One UDP-GSO send pushes up to
   sixty-four path-MTU datagrams back to back, and a shallow queue at
   a rate step-down — the home router of a wide-area path, the
