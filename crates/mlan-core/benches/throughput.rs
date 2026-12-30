@@ -53,7 +53,7 @@ fn bench_seal(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::from_parameter(size), &payload, |b, payload| {
             b.iter_batched(
                 || session_pair().0,
-                |mut session| black_box(session.seal_frame(0x0800, black_box(payload), vnet)),
+                |mut session| black_box(session.seal_frame(0x0800, black_box(payload), vnet).0),
                 criterion::BatchSize::SmallInput,
             );
         });
@@ -73,7 +73,7 @@ fn bench_open(c: &mut Criterion) {
             b.iter_batched(
                 || {
                     let (mut initiator, responder) = session_pair();
-                    let packet = initiator.seal_frame(0x0800, payload, None);
+                    let packet = initiator.seal_frame(0x0800, payload, None).0;
                     (responder, packet)
                 },
                 |(mut responder, mut packet)| {
@@ -111,7 +111,7 @@ fn bench_open_reordered(c: &mut Criterion) {
     fn sealed_burst(initiator: &mut Session) -> Vec<Vec<u8>> {
         let payload = [0x5au8; SIZE];
         (0..COUNT)
-            .map(|_| initiator.seal_frame(0x0800, &payload, None))
+            .map(|_| initiator.seal_frame(0x0800, &payload, None).0)
             .collect()
     }
 
@@ -193,7 +193,7 @@ fn bench_burst(c: &mut Criterion) {
     for size in SIZES {
         let payload = vec![0x5au8; size];
         let (mut initiator, _) = session_pair();
-        let sealed = initiator.seal_frame(0x0800, &payload, None);
+        let sealed = initiator.seal_frame(0x0800, &payload, None).0;
         let layout = burst::layout(sealed.len(), STRIDE, burst::ParityProfile::Adaptive)
             .expect("the benchmark size bursts");
         group.throughput(Throughput::Bytes(sealed.len() as u64));
