@@ -134,6 +134,71 @@ const COMPLETED_SLOTS: usize = 1 << 14;
 /// distance, which masks the id to the slot count.
 const COMPLETED_SLOT_MASK: u32 = STALE_REOPEN_DISTANCE;
 
+/// How often the engine states one peer's reassembly counters, when
+/// they moved since the last statement. A healthy overlay moves none
+/// of them, so the summary stays silent; a reordering or lossy path
+/// says what it cost once a minute.
+const REASSEMBLY_SUMMARY_PERIOD: Duration = Duration::from_secs(60);
+
+/// The reassembly counters one peer's windows keep: what the giant
+/// path of the session delivered and what it dropped, by cause. The
+/// counters state a session's whole life, outliving a session
+/// replacement — the windows clear, the diagnosis stays.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct BurstCounters {
+    /// The bursts a window completed and the sealed packet opened.
+    reassembled: u64,
+    /// The completed bursts that needed parity to rebuild a chunk.
+    recovered: u64,
+    /// The windows an id within the stale distance opened behind the
+    /// newest — each a burst the reordering delayed past its
+    /// successors or whose window the bounds retired early.
+    reopened: u64,
+    /// The windows the grace released, silent since their last
+    /// arriving segment.
+    grace_expired: u64,
+    /// The windows the span released, however chatty their
+    /// stragglers.
+    span_expired: u64,
+    /// The windows the count or byte bound evicted.
+    evicted: u64,
+    /// The segments of a burst too far behind the newest to open.
+    stale: u64,
+    /// The segments of a reassembled burst that arrived again.
+    duplicates: u64,
+}
+
+impl BurstCounters {
+    /// Whether any counter moved past `other`, the last statement.
+    fn moved_past(self, other: BurstCounters) -> bool {
+        self != other
+    }
+}
+
+/// The counters of one peer's windows and the moment of their last
+/// statement.
+#[derive(Debug, Default)]
+struct BurstStats {
+    counters: BurstCounters,
+    /// The counters as of the last statement: the summary waits for a
+    /// change between statements, not inside one.
+    stated: BurstCounters,
+    /// When the summary last spoke, `None` until the first tick.
+    stated_at: Option<Instant>,
+}
+
+/// Whether the reassembly summary of one peer is due at `now`: the
+/// period elapsed since the last statement and the counters moved
+/// since it. The first tick arms the clock; a peer whose counters
+/// never move stays silent.
+fn reassembly_summary_due(stats: &BurstStats, now: Instant) -> bool {
+    let Some(stated_at) = stats.stated_at else {
+        return false;
+    };
+    now.duration_since(stated_at) >= REASSEMBLY_SUMMARY_PERIOD
+        && stats.counters.moved_past(stats.stated)
+}
+
 /// The most bytes the open windows of one peer hold. Each window is
 /// accounted at its worst case — every data chunk and parity segment
 /// at the full chunk length — which the layout laws keep under two
@@ -710,12 +775,15 @@ impl Engine {
     /// re-handshake. The tick also reclaims the state the return-routability
     /// machinery tracks: cookies an initiator has forgotten, allowance
     /// entries of sources gone quiet, the one-second budget window, and
-    /// burst decode windows whose reassembly grace elapsed.
+    /// burst decode windows whose reassembly grace elapsed. When a
+    /// peer's reassembly counters moved since their last statement and
+    /// the statement's period elapsed, the tick states them.
     pub fn on_tick(&mut self, now: Instant) {
         for idx in 0..self.peers.len() {
             self.step_pending(idx, now);
             self.step_rekey(idx, now);
             self.bursts[idx].prune_expired(now);
+            self.step_reassembly_summary(idx, now);
         }
         self.jar.prune(now);
         self.allowance
@@ -727,6 +795,43 @@ impl Engine {
         {
             self.unverified.pop_front();
         }
+    }
+
+    /// State the reassembly counters of peer `idx` when their period
+    /// elapsed and they moved since the last statement. The first tick
+    /// arms the clock, so a summary lands at most one period after the
+    /// counters first moved, and a peer whose giant path stays clean
+    /// never speaks.
+    fn step_reassembly_summary(&mut self, idx: usize, now: Instant) {
+        let stats = &mut self.bursts[idx].stats;
+        let due = match stats.stated_at {
+            None => {
+                stats.stated_at = Some(now);
+                false
+            }
+            Some(_) => reassembly_summary_due(stats, now),
+        };
+        if !due {
+            return;
+        }
+        let counters = stats.counters;
+        stats.stated = counters;
+        stats.stated_at = Some(now);
+        let peer = hex::encode(self.peers[idx].keys.id);
+        let open = self.bursts[idx].windows.len();
+        info!(
+            peer,
+            reassembled = counters.reassembled,
+            recovered = counters.recovered,
+            reopened = counters.reopened,
+            grace = counters.grace_expired,
+            span = counters.span_expired,
+            evicted = counters.evicted,
+            stale = counters.stale,
+            duplicates = counters.duplicates,
+            open,
+            "burst reassembly counters"
+        );
     }
 
     /// Drain the actions the engine buffered, taking ownership of
@@ -1642,6 +1747,9 @@ struct BurstWindow {
     /// the mask keeps the index inside, and each slot holds the id
     /// plus one, so the zeroed slot holds none.
     completed: Box<[u32]>,
+    /// The counters of this peer's reassembly, kept across the
+    /// session replacement that clears the rest.
+    stats: BurstStats,
 }
 
 impl Default for BurstWindow {
@@ -1651,6 +1759,7 @@ impl Default for BurstWindow {
             windows: VecDeque::new(),
             bytes: 0,
             completed: vec![0; COMPLETED_SLOTS].into_boxed_slice(),
+            stats: BurstStats::default(),
         }
     }
 }
@@ -1684,7 +1793,8 @@ fn window_bytes(facts: &burst::BurstFacts) -> usize {
 
 impl BurstWindow {
     /// Forget every window, the newest id, and the completed memory:
-    /// used when a fresh session replaces the current one.
+    /// used when a fresh session replaces the current one. The
+    /// counters stay — the windows clear, the diagnosis holds.
     fn clear(&mut self) {
         self.newest_id = None;
         self.windows.clear();
@@ -1713,11 +1823,13 @@ impl BurstWindow {
             let gone = self.windows.remove(index).expect("the window was checked");
             self.bytes -= window_bytes(&gone.assembly.facts);
             if now.duration_since(gone.opened) > REASSEMBLY_SPAN {
+                self.stats.counters.span_expired += 1;
                 debug!(
                     id = gone.assembly.facts.id,
                     "drop: reassembly span elapsed on an incomplete burst"
                 );
             } else {
+                self.stats.counters.grace_expired += 1;
                 debug!(
                     id = gone.assembly.facts.id,
                     "drop: reassembly grace elapsed on an incomplete burst"
@@ -1737,6 +1849,7 @@ impl BurstWindow {
         {
             let evicted = self.windows.pop_front().expect("the ring holds a window");
             self.bytes -= window_bytes(&evicted.assembly.facts);
+            self.stats.counters.evicted += 1;
             debug!(
                 id = evicted.assembly.facts.id,
                 "drop: incomplete burst evicted by the window bounds"
@@ -1783,15 +1896,18 @@ impl BurstWindow {
             // completed around it.
             let slot = (facts.id & COMPLETED_SLOT_MASK) as usize;
             if self.completed[slot] == facts.id.wrapping_add(1) {
+                self.stats.counters.duplicates += 1;
                 debug!(
                     id = facts.id,
                     "drop: segment of an already reassembled burst"
                 );
                 return;
             }
+            self.stats.counters.reopened += 1;
             self.open(facts, now);
             self.windows.back_mut().expect("the window just opened")
         } else {
+            self.stats.counters.stale += 1;
             debug!(
                 id = facts.id,
                 "drop: segment of a burst too far behind the newest"
@@ -1817,6 +1933,10 @@ impl BurstWindow {
         self.bytes -= window_bytes(&window.assembly.facts);
         let slot = (window.assembly.facts.id & COMPLETED_SLOT_MASK) as usize;
         self.completed[slot] = window.assembly.facts.id.wrapping_add(1);
+        self.stats.counters.reassembled += 1;
+        if window.assembly.recovered {
+            self.stats.counters.recovered += 1;
+        }
         Some(window.assembly)
     }
 }
@@ -1957,8 +2077,9 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        burst_id_is_newer, window_bytes, BurstWindow, COMPLETED_SLOTS, MAX_OPEN_BURSTS,
-        REASSEMBLY_GRACE, REASSEMBLY_SPAN, STALE_REOPEN_DISTANCE, WINDOW_BYTE_BUDGET,
+        burst_id_is_newer, reassembly_summary_due, window_bytes, BurstStats, BurstWindow,
+        COMPLETED_SLOTS, MAX_OPEN_BURSTS, REASSEMBLY_GRACE, REASSEMBLY_SPAN,
+        REASSEMBLY_SUMMARY_PERIOD, STALE_REOPEN_DISTANCE, WINDOW_BYTE_BUDGET,
     };
     use crate::burst::{self, BurstFacts};
 
@@ -2068,6 +2189,7 @@ mod tests {
             Some(&2),
             "the oldest burst left the ring"
         );
+        assert_eq!(window.stats.counters.evicted, 1);
         let evicted = facts_of(400, 100, 1);
         ingest(&mut window, &evicted, 1, now);
         assert!(window.take_complete(&evicted).is_none());
@@ -2126,6 +2248,7 @@ mod tests {
         window.prune_expired(now + REASSEMBLY_GRACE + Duration::from_millis(1));
         assert!(window.windows.is_empty());
         assert_eq!(window.bytes, 0);
+        assert_eq!(window.stats.counters.grace_expired, 2);
         // The straggler of a released window reopens one — the burst
         // never reassembled, so a whole re-delivery would — and the
         // reopened window idles out by the grace like any other. The
@@ -2196,6 +2319,8 @@ mod tests {
         window.prune_expired(now + REASSEMBLY_SPAN + Duration::from_millis(1));
         assert!(window.windows.is_empty(), "the span released the window");
         assert_eq!(window.bytes, 0);
+        assert_eq!(window.stats.counters.span_expired, 1);
+        assert_eq!(window.stats.counters.grace_expired, 0);
     }
 
     #[test]
@@ -2292,6 +2417,87 @@ mod tests {
             window.newest_id,
             Some(newest),
             "the reopen moved no newest id"
+        );
+    }
+
+    #[test]
+    fn the_reassembly_counters_name_each_cause() {
+        let now = Instant::now();
+        let mut window = BurstWindow::default();
+        let first = facts_of(400, 100, 7);
+
+        // An ordinary reassembly counts alone.
+        ingest_all(&mut window, &first, now);
+        assert!(window.take_complete(&first).is_some());
+        assert_eq!(window.stats.counters.reassembled, 1);
+        assert_eq!(window.stats.counters.recovered, 0);
+
+        // A reassembly the parity rebuilt counts its recovery.
+        let parity = facts_of(400, 100, 8);
+        for index in 0..parity.data_count {
+            if index != 2 {
+                ingest(&mut window, &parity, index, now);
+            }
+        }
+        let chunk_len = usize::from(parity.stride) - burst::HEADER_LEN;
+        let parity_chunk = vec![0xa5; chunk_len];
+        window.ingest(&parity, parity.data_count, &parity_chunk, now);
+        assert!(window.take_complete(&parity).is_some());
+        assert_eq!(window.stats.counters.reassembled, 2);
+        assert_eq!(window.stats.counters.recovered, 1);
+
+        // A duplicate of a reassembled burst counts.
+        ingest(&mut window, &first, 0, now);
+        assert_eq!(window.stats.counters.duplicates, 1);
+
+        // A whole burst behind the newest reopens a window.
+        let older = facts_of(400, 100, 6);
+        ingest(&mut window, &older, 0, now);
+        assert_eq!(window.stats.counters.reopened, 1);
+
+        // A burst too far behind the newest counts as stale.
+        let fresh = facts_of(400, 100, 100_000);
+        ingest(&mut window, &fresh, 0, now);
+        let ancient = facts_of(400, 100, 1_000);
+        ingest(&mut window, &ancient, 0, now);
+        assert_eq!(window.stats.counters.stale, 1);
+
+        // The silent windows the grace releases count, two at once.
+        window.prune_expired(now + REASSEMBLY_GRACE + Duration::from_millis(1));
+        assert_eq!(window.stats.counters.grace_expired, 2);
+    }
+
+    #[test]
+    fn the_reassembly_summary_waits_for_the_period_and_a_change() {
+        // The summary states a peer's counters only once its period
+        // elapsed and the counters moved since the last statement, so
+        // a clean giant path stays silent and a reordering one speaks
+        // once a minute.
+        let now = Instant::now();
+        let mut stats = BurstStats::default();
+        assert!(!reassembly_summary_due(&stats, now));
+        stats.stated_at = Some(now);
+        assert!(!reassembly_summary_due(
+            &stats,
+            (now + REASSEMBLY_SUMMARY_PERIOD)
+                .checked_sub(Duration::from_millis(1))
+                .expect("the period holds more than a millisecond")
+        ));
+        assert!(
+            !reassembly_summary_due(&stats, now + REASSEMBLY_SUMMARY_PERIOD),
+            "the period elapsed but nothing moved"
+        );
+        stats.counters.reopened += 1;
+        assert!(reassembly_summary_due(
+            &stats,
+            now + REASSEMBLY_SUMMARY_PERIOD
+        ));
+        // A statement resets the comparison: the summary goes quiet
+        // until the counters move again.
+        stats.stated = stats.counters;
+        assert!(
+            !reassembly_summary_due(&stats, now + 2 * REASSEMBLY_SUMMARY_PERIOD),
+            "the counters stand since the statement"
         );
     }
 
