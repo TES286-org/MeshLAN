@@ -865,7 +865,8 @@ impl Engine {
         let datagram_budget = usize::from(crate::MAX_IP_DATAGRAM - crate::GIANT_PATH_HEADROOM)
             .saturating_sub(headers);
         let stride = u16::try_from(path_budget).expect("the wire budget fits the field");
-        burst::layout(packet_len, stride).is_some_and(|layout| layout.burst_len <= datagram_budget)
+        burst::layout(packet_len, stride, self.config.underlay.parity)
+            .is_some_and(|layout| layout.burst_len <= datagram_budget)
     }
 
     /// Queue one sealed data packet for `to`: a packet within the
@@ -888,7 +889,8 @@ impl Engine {
         let Some(session) = self.peers[idx].session.as_mut() else {
             return;
         };
-        let Some(burst_bytes) = session.wrap_burst(&sealed, stride) else {
+        let Some(burst_bytes) = session.wrap_burst(&sealed, stride, self.config.underlay.parity)
+        else {
             debug!(to = %to, "drop: no lawful burst holds the sealed packet");
             return;
         };
@@ -1820,7 +1822,8 @@ mod tests {
     /// The lawful facts of a burst of `sealed_len` bytes at `stride`,
     /// with the id `id`.
     fn facts_of(sealed_len: usize, stride: u16, id: u32) -> BurstFacts {
-        let layout = burst::layout(sealed_len, stride).expect("lawful facts");
+        let layout = burst::layout(sealed_len, stride, burst::ParityProfile::Adaptive)
+            .expect("lawful facts");
         BurstFacts {
             stride: layout.stride,
             scheme: layout.scheme,

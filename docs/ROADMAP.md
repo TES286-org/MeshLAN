@@ -39,20 +39,6 @@ not scheduled; `docs/STATUS.md` records what is implemented.
 
 ## Giant-path coding
 
-- **A single-pass, vectorised EVENODD encode.** The encode walks the
-  data chunks once for the row parity `P`, once for the adjuster, and
-  once per diagonal block for `Q`, so the send side pays several
-  passes over every byte. One pass that folds each chunk into both
-  parities, vectorised over the blocks, would cut the lossless cost
-  of the parity — the throughput a clean path gives up for
-  protection it cannot use.
-- **Parity profiles.** The scheme is fixed by the data chunk count —
-  the segment header validation rejects any other — so every burst
-  carries parity and every clean path pays for it. A profile knob
-  that selects no parity for a datacentre underlay, or four parities
-  for a lossy wide-area one, changes the scheme the header
-  validation ties to the chunk count and needs a protocol revision;
-  the default profile keeps the adaptive mapping.
 - **In-order delivery of completed bursts.** The reassembly ring
   delivers frames in completion order, and the counter window's
   backward span bounds how far behind a late burst still opens —

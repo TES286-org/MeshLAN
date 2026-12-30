@@ -87,7 +87,7 @@ configuration completes no handshake from either side.
  0                   1                   2                   3
  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
 +---------------+-----------------------------------------------+
-| type = 0x01   |              version = 5                     |
+| type = 0x01   |              version = 6                     |
 +---------------+-----------------------------------------------+
 |                                                               |
 |                 token (32 bytes, random)                      |
@@ -148,7 +148,7 @@ triggers resends the same signed bytes with the cookie tag filled.
  0                   1                   2                   3
  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
 +---------------+-----------------------------------------------+
-| type = 0x02   |              version = 5                      |
+| type = 0x02   |              version = 6                      |
 +---------------+-----------------------------------------------+
 |                 token (32 bytes, echoed from the initiation) |
 |                                                               |
@@ -248,7 +248,7 @@ and drops the initiation:
  0                   1                   2                   3
  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
 +---------------+-----------------------------------------------+
-| type = 0x03   |              version = 5                      |
+| type = 0x03   |              version = 6                      |
 +---------------+-----------------------------------------------+
 |                 token (32 bytes, echoed from the initiation) |
 |                                                               |
@@ -500,6 +500,7 @@ segment header holds:
                            with it and no EtherType's first byte
                            reaches it
 1   scheme                parity count and layout:
+                           0x00 no parity segments
                            0x01 one XOR parity
                            0x02 two EVENODD parities, one group
                            0x04 four EVENODD parities, two groups
@@ -513,11 +514,19 @@ segment header holds:
 20  chunk bytes           the payload of the segment
 ```
 
-All integers are big-endian. The scheme is fixed by the data chunk
-count: 1 to 14 chunks use one XOR parity (`r = 1`), 15 to 42 use two
-EVENODD parities (`r = 2`), and 43 to 60 use four EVENODD parities
-(`r = 4`); larger counts are refused. Every burst therefore spans at
-most 64 segments. A parity segment's slot is its wire position among
+All integers are big-endian. The parity profile of the sender's
+network fixes the scheme by the data chunk count. The adaptive
+profile — the default — maps 1 to 14 chunks to one XOR parity
+(`r = 1`), 15 to 42 to two EVENODD parities (`r = 2`), and 43 to 60
+to four EVENODD parities (`r = 4`). The `none` profile maps every
+count up to 64 to no parity segments (`r = 0`). The `resilient`
+profile maps every count up to 60 to the four-parity striped form.
+Larger counts are refused under every profile, so a burst spans at
+most 64 segments. The receiver accepts the union of the profiles: a
+burst of 1 to 64 chunks may carry no parity, one of 1 to 14 the XOR
+parity, one of 15 to 42 the two-parity form, and one of 1 to 60 the
+striped form; a scheme outside the union names no burst any sender
+built. A parity segment's slot is its wire position among
 the parity segments, and its header index is `k + slot`; data chunk
 `i` has wire position `r + i`.
 

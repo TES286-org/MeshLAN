@@ -1,9 +1,11 @@
 //! Giant-path loss behaviour: a sealed giant frame travels as one
 //! segmented burst, so the receiver reassembles it from whatever runs
 //! of segments arrive and recovers the lost blocks the burst's parity
-//! covers. A burst is adaptive: a short one carries one XOR parity, a
-//! medium one two EVENODD parities, and a long one four striped
-//! EVENODD parities over two interleaved groups.
+//! covers. The burst's parity follows the network's profile: adaptive
+//! — a short one carries one XOR parity, a medium one two EVENODD
+//! parities, and a long one four striped EVENODD parities over two
+//! interleaved groups — none at all, or the striped form at every
+//! count it covers.
 //!
 //! The tests simulate the receiver's UDP-GRO view: consecutive
 //! surviving segments arrive merged into one datagram each, the loss
@@ -40,7 +42,13 @@ const GIANT_MTU: u16 = 65350;
 /// four-parity scheme while still fitting under the datagram budget.
 const STRIPED_UNDERLAY_MTU: u16 = 1073;
 
-fn node_config(port: u16, address: Ipv4Addr, peer: PeerConfig, underlay_mtu: u16) -> NodeConfig {
+fn node_config(
+    port: u16,
+    address: Ipv4Addr,
+    peer: PeerConfig,
+    underlay_mtu: u16,
+    parity: mlan_core::burst::ParityProfile,
+) -> NodeConfig {
     NodeConfig {
         interface: InterfaceConfig {
             name: "mlan0".into(),
@@ -57,6 +65,7 @@ fn node_config(port: u16, address: Ipv4Addr, peer: PeerConfig, underlay_mtu: u16
             port,
             mtu: underlay_mtu,
             giant: true,
+            parity,
         },
         session: SessionConfig {
             handshake_period: Duration::from_secs(3600),
@@ -90,8 +99,12 @@ fn pump(a: &mut Engine, b: &mut Engine, now: Instant) {
 }
 
 /// Two engines with established sessions in both directions at the
-/// given underlay MTU.
-fn warm_pair_with_mtu(now: Instant, underlay_mtu: u16) -> (Engine, Engine) {
+/// given underlay MTU under the given parity profile.
+fn warm_pair_under(
+    now: Instant,
+    underlay_mtu: u16,
+    parity: mlan_core::burst::ParityProfile,
+) -> (Engine, Engine) {
     let secrets_a = NodeSecrets::generate();
     let secrets_b = NodeSecrets::generate();
     let peer_of_a = PeerConfig {
@@ -105,13 +118,13 @@ fn warm_pair_with_mtu(now: Instant, underlay_mtu: u16) -> (Engine, Engine) {
         endpoint: None,
     };
     let mut a = Engine::new(
-        node_config(ADDR_A.port(), V4_A, peer_of_a, underlay_mtu),
+        node_config(ADDR_A.port(), V4_A, peer_of_a, underlay_mtu, parity),
         secrets_a,
         MAC_A,
     )
     .expect("engine A");
     let mut b = Engine::new(
-        node_config(ADDR_B.port(), V4_B, peer_of_b, underlay_mtu),
+        node_config(ADDR_B.port(), V4_B, peer_of_b, underlay_mtu, parity),
         secrets_b,
         MAC_B,
     )
@@ -127,6 +140,12 @@ fn warm_pair_with_mtu(now: Instant, underlay_mtu: u16) -> (Engine, Engine) {
     for _ in a.drain_actions() {}
     for _ in b.drain_actions() {}
     (a, b)
+}
+
+/// Two engines with established sessions at the given underlay MTU
+/// under the adaptive profile.
+fn warm_pair_with_mtu(now: Instant, underlay_mtu: u16) -> (Engine, Engine) {
+    warm_pair_under(now, underlay_mtu, mlan_core::burst::ParityProfile::Adaptive)
 }
 
 /// Two engines with established sessions at the normal 1500-byte
@@ -766,4 +785,90 @@ fn forged_segments_hold_no_place_and_pay_the_failure_count() {
     b.on_tick(now + Duration::from_secs(2));
     let burst = seal_giant(&mut a, now + Duration::from_secs(2), 0x5a);
     assert!(delivers(&mut b, now + Duration::from_secs(2), &burst));
+}
+
+#[test]
+fn a_burst_without_parity_carries_the_frame_and_loses_to_one_segment() {
+    // The none profile spends the wire the plain packet pays: the
+    // sixty-kilobyte frame rides as forty-two data segments with no
+    // parity behind them, delivers whole merged and segment by
+    // segment, and one lost segment costs the frame outright.
+    let now = Instant::now();
+    let (mut a, mut b) = warm_pair_under(now, 1500, mlan_core::burst::ParityProfile::None);
+    let burst = seal_giant(&mut a, now, 0x5a);
+    assert_eq!(burst[1], 0, "the burst carries no parity scheme");
+    let segments = segments_of(&burst);
+    assert_eq!(segments.len(), 42, "the data chunks travel alone");
+    // One merged datagram, then every segment its own.
+    assert_eq!(deliver(&mut b, now, &burst), 1);
+    let burst = seal_giant(&mut a, now, 0x5b);
+    let mut delivered = 0;
+    for segment in segments_of(&burst) {
+        delivered += deliver(&mut b, now, segment);
+    }
+    assert_eq!(delivered, 1, "the segment-a-piece burst delivers its frame");
+
+    // No parity exists to rebuild a hole: one lost segment loses the
+    // frame, and the next burst delivers untouched.
+    let burst = seal_giant(&mut a, now, 0x5c);
+    assert_eq!(
+        deliver_dropping(&mut b, now, &burst, &[20]),
+        0,
+        "a single hole costs the frame without parity"
+    );
+    let intact = seal_giant(&mut a, now, 0x5d);
+    assert_eq!(deliver(&mut b, now, &intact), 1);
+}
+
+#[test]
+fn the_resilient_profile_takes_the_striped_form_at_every_size() {
+    // The resilient profile trades wire for cover: the same sixty-
+    // kilobyte frame that the adaptive mapping covers with two EVENODD
+    // parities travels with four striped ones, and a short frame —
+    // one the adaptive mapping gives a single XOR parity — takes the
+    // striped form too. A contiguous block of four lost segments
+    // recovers at either size; five exceed it.
+    let now = Instant::now();
+    let (mut a, mut b) = warm_pair_under(now, 1500, mlan_core::burst::ParityProfile::Resilient);
+    // Fifty kilobytes: the largest payload whose four-parity burst
+    // still fits the datagram budget at a 1500-byte underlay.
+    let burst = seal_payload(&mut a, now, 50_000, 0x5a);
+    assert_eq!(
+        burst[1], 4,
+        "the resilient burst carries the striped scheme"
+    );
+    let segment_count = segments_of(&burst).len();
+    assert!(
+        segment_count > 4,
+        "the burst spans its parity and data segments"
+    );
+    for start in [0, 1, 2, segment_count / 2, segment_count - 4] {
+        let burst = seal_payload(&mut a, now, 50_000, 0x5a);
+        assert_eq!(
+            deliver_dropping_range(&mut b, now, &burst, start, 4),
+            1,
+            "the resilient burst recovers the four-block at {start}"
+        );
+    }
+    let burst = seal_payload(&mut a, now, 50_000, 0x5a);
+    assert_eq!(
+        deliver_dropping_range(&mut b, now, &burst, segment_count / 2, 5),
+        0,
+        "five contiguous losses exceed the striped parity"
+    );
+    // The short frame takes the striped form as well.
+    let short = seal_payload(&mut a, now, 20_000, 0x5b);
+    assert_eq!(
+        short[1], 4,
+        "the resilient profile stripses the short burst too"
+    );
+    assert_eq!(deliver(&mut b, now, &short), 1);
+    let short = seal_payload(&mut a, now, 20_000, 0x5b);
+    assert_eq!(
+        deliver_dropping_range(&mut b, now, &short, 4, 4),
+        1,
+        "a four-block of the short resilient burst recovers"
+    );
+    let intact = seal_payload(&mut a, now, 50_000, 0x5c);
+    assert_eq!(deliver(&mut b, now, &intact), 1);
 }

@@ -173,16 +173,27 @@ impl Session {
     }
 
     /// Wrap one sealed packet into the segmented burst form of the
-    /// giant path, in segments of `stride` bytes. Returns `None` when
-    /// no lawful burst holds the packet; `burst::layout` states the
-    /// laws.
+    /// giant path, in segments of `stride` bytes under `profile`.
+    /// Returns `None` when no lawful burst holds the packet;
+    /// `burst::layout` states the laws.
     ///
     /// The burst id derives from the handshake token and the send
     /// counter, so every burst of the session names a different one
     /// and two sessions never meet on the same id.
-    pub fn wrap_burst(&mut self, sealed: &[u8], stride: u16) -> Option<Vec<u8>> {
+    pub fn wrap_burst(
+        &mut self,
+        sealed: &[u8],
+        stride: u16,
+        profile: crate::burst::ParityProfile,
+    ) -> Option<Vec<u8>> {
         let id = self.burst_id();
-        crate::burst::build(self.role.send_segment_key(&self.keys), sealed, stride, id)
+        crate::burst::build(
+            self.role.send_segment_key(&self.keys),
+            sealed,
+            stride,
+            id,
+            profile,
+        )
     }
 
     /// The id of the burst this session seals next: the handshake

@@ -27,6 +27,18 @@ Three kinds of measurement exist:
   silence instead of a stall, and the rate covers the frames that
   crossed, so loss reads as a lower rate rather than as a
   twenty-second wait.
+- The giant variant of the daemon-path benchmark: the same drive loops
+  carry a 55 KB frame stream — a payload every parity profile's giant
+  cap serves — once under each profile, so the daily numbers read the
+  wire and encode cost a profile spends next to the plain path. The
+  benchmark names the giant path outright, because the loopback of a
+  hosted runner may refuse the segment merge and the daemon's probe
+  only ever turns the path on; the receiver then takes one datagram
+  per segment, the form the reassembly carries on a path without the
+  merge. The measurement paces itself — a credit of frames in flight,
+  replenished per delivered frame — because a flood of whole bursts
+  would lose them to the receiving kernel buffer and the rate would
+  report the drop boundary instead of the path.
 - The overlay throughput of `scripts/bench.sh`: one TCP stream for a
   fixed time across the overlay, against the alternatives a tunnel
   competes with:
@@ -152,12 +164,13 @@ without the merge it splits into standalone frames.
 
 The `burst` group of `crates/mlan-core/benches/throughput.rs` measures
 the giant form's own cost apart from the cipher: `build` wraps one
-sealed packet into the segmented form — the adaptive parity pass, the
-chunk copies, and one AES block per segment header — and `absorb`
+sealed packet into the segmented form — the single-pass parity fold,
+the chunk copies, and one AES block per segment header — and `absorb`
 walks one merged datagram — a tag check per segment and a store per
 chunk into the padded sealed packet buffer. A 60 KB burst of a
-1500-byte underlay (two EVENODD parities) builds in about 8.3
-microseconds and absorbs in about 2.2, next to the roughly 40
+1500-byte underlay (two EVENODD parities) builds in about 4
+microseconds — half the time of the multi-pass encode it replaced —
+and absorbs in about 2.2, next to the roughly 40
 microseconds of AES-GCM work the sealed packet itself costs at that
 size, so the form stays a small fraction of the path it makes
 loss-resilient.

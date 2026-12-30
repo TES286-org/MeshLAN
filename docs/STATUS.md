@@ -41,10 +41,17 @@ plans.
   header, so checksum and GSO metadata reach the receiving kernel.
 - Giant frames: a data packet larger than the underlay path budget
   travels as a segmented burst through the UDP-GSO path — a header
-  per segment that a session key authenticates, and adaptive parity
-  that recovers a contiguous lost block: one XOR parity for a short
-  burst, two EVENODD parities for a medium one, and four EVENODD
-  parities over two interleaved groups for a long one. The receiver
+  per segment that a session key authenticates, and parity that
+  recovers a contiguous lost block under the network's profile: the
+  adaptive mapping by default — one XOR parity for a short burst, two
+  EVENODD parities for a medium one, and four EVENODD parities over
+  two interleaved groups for a long one — no parity at all for a
+  clean path, or the four-parity striped form at every burst size for
+  a lossy one, each group encoded in one pass over its data chunks
+  that folds every block into both parities and the adjuster at eight
+  bytes per step. The receiver takes the schemes every profile may
+  pick, so peers of different profiles exchange bursts. The
+  receiver
   reassembles from whatever runs of segments arrive, merged by the
   receive offload — including adjacent bursts in one datagram or
   segments in arrival order — or one datagram each, so the delivery

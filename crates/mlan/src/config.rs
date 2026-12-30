@@ -72,6 +72,35 @@ pub struct UnderlaySection {
     pub port: u16,
     /// The MTU of the underlay path.
     pub mtu: u16,
+    /// The parity profile the giant path seals its bursts under:
+    /// `adaptive` by default, `none` for a path whose loss rate never
+    /// spends the parity, `resilient` for a lossy one.
+    #[serde(default)]
+    pub parity: ParityInput,
+}
+
+/// The `parity` setting of `[underlay]`: the profile names the
+/// configuration file spells.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ParityInput {
+    /// The adaptive mapping: one, two, or four parities by burst size.
+    #[default]
+    Adaptive,
+    /// No parity at all.
+    None,
+    /// The four-parity striped form at every count it covers.
+    Resilient,
+}
+
+impl From<ParityInput> for mlan_core::burst::ParityProfile {
+    fn from(input: ParityInput) -> Self {
+        match input {
+            ParityInput::Adaptive => mlan_core::burst::ParityProfile::Adaptive,
+            ParityInput::None => mlan_core::burst::ParityProfile::None,
+            ParityInput::Resilient => mlan_core::burst::ParityProfile::Resilient,
+        }
+    }
 }
 
 /// The `bind` setting accepts one address or a list of them.
@@ -335,6 +364,7 @@ fn build(file: FileConfig, path: &Path) -> anyhow::Result<NodeConfig> {
             port: file.underlay.port,
             mtu: file.underlay.mtu,
             giant: false,
+            parity: file.underlay.parity.into(),
         },
         session: SessionConfig {
             handshake_period: Duration::from_secs(file.session.handshake_period_secs),
@@ -471,6 +501,49 @@ mod tests {
             ]
         );
         assert_eq!(config.overlay_mtu(), 1500 - 66);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_parity_profile_parses_and_defaults_to_adaptive() {
+        // The `[underlay]` parity setting spells the three profiles;
+        // a file without it seals under the adaptive mapping.
+        for (spelling, profile) in [
+            ("adaptive", ParityInput::Adaptive),
+            ("none", ParityInput::None),
+            ("resilient", ParityInput::Resilient),
+        ] {
+            let dir =
+                std::env::temp_dir().join(format!("mlan-parity-{spelling}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (config_path, _) = write_files(&dir);
+            let text = std::fs::read_to_string(&config_path).unwrap().replace(
+                "mtu = 1500",
+                &format!("mtu = 1500\nparity = \"{spelling}\""),
+            );
+            std::fs::write(&config_path, text).unwrap();
+            let loaded = load(&config_path).unwrap();
+            let config = &loaded.networks[0].config;
+            assert_eq!(
+                config.underlay.parity,
+                mlan_core::burst::ParityProfile::from(profile)
+            );
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        let dir = std::env::temp_dir().join(format!("mlan-parity-default-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (config_path, _) = write_files(&dir);
+        let loaded = load(&config_path).unwrap();
+        assert_eq!(
+            loaded.networks[0].config.underlay.parity,
+            mlan_core::burst::ParityProfile::Adaptive
+        );
+        let text = std::fs::read_to_string(&config_path)
+            .unwrap()
+            .replace("mtu = 1500", "mtu = 1500\nparity = \"turbo\"");
+        std::fs::write(&config_path, text).unwrap();
+        assert!(load(&config_path).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

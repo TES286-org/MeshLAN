@@ -131,11 +131,12 @@ endpoint = "198.51.100.7:4700"
   describes. A value above the computed one enables jumbo frames up
   to that size for the interface, and every node of the network must
   set the same mode. The value is bounded by what one burst of the
-  giant form holds below the 16-bit IP length boundary — the adaptive
-  parity segments and a header per segment lower it as the underlay
+  giant form holds below the 16-bit IP length boundary — the parity
+  segments the underlay's `parity` profile spends and a header per
+  segment lower it as the underlay
   MTU shrinks: 60955 over IPv4 with an underlay MTU of 1500, 60115
   over IPv6 — and the daemon clamps anything larger. A giant frame
-  travels as a burst whose adaptive parity recovers any contiguous
+  travels as a burst whose parity recovers any contiguous
   lost block up to its parity count and restores the expected frame
   loss below the single-segment loss at ordinary loss rates (see
   `docs/PROTOCOL.md`).
@@ -183,6 +184,17 @@ endpoint = "198.51.100.7:4700"
   oversized packets at this MTU with UDP GSO. Underlay addresses with
   a zone (for example `fe80::1%eth0`) are not supported; bind a
   usable global or unique-local address instead.
+- `parity` — the parity profile the giant path seals its bursts
+  under, from `docs/PROTOCOL.md`: `adaptive` (the default) maps the
+  burst size to one XOR parity, two EVENODD parities, or four striped
+  ones; `none` sends every burst without parity, which spends the
+  least wire and serves the widest giant MTU — a path whose loss rate
+  never spends the parity, a clean datacentre underlay; `resilient`
+  sends the four-parity striped form at every burst size it covers,
+  which halves the unrecoverable probability of the adaptive mapping
+  on a lossy wide-area path and narrows the giant MTU. The receiver
+  accepts every profile's bursts, so the setting needs no agreement
+  between the peers.
 
 ### `[keys]`
 
