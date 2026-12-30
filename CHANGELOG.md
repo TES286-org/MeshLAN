@@ -24,6 +24,19 @@ versioning.
 
 ### Added
 
+- A loss-path benchmark (`cargo bench -p mlan --bench loss`): two
+  complete daemon loops over loopback UDP through a seeded userspace
+  wire that drops each segment of the burst form under a chosen loss
+  model — independent per-segment loss, the decision-repeat
+  correlation of netem, or contiguous Gilbert-Elliott runs — across
+  the underlay MTUs 1500, 1400, and 1280, every parity profile, and
+  2 KB, 10 KB, and 55 KB frames. The delivery ratio of each cell is
+  the number the parity thresholds answer to; the daily benchmark
+  workflow runs it. Building it surfaced a control-plane limit the
+  roadmap now carries: the handshake messages of the hybrid key
+  agreement exceed the path budget of an underlay MTU at the IPv6
+  minimum, and a path without the receive-offload merge cannot carry
+  them.
 - Parity profiles: the `parity` setting of `[underlay]` picks what a
   giant path spends on erasure cover — `adaptive` (the default) keeps
   the size-to-parity mapping, `none` sends every burst without parity

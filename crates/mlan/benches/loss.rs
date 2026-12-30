@@ -6,11 +6,17 @@
 //!
 //! The wire sits on the underlay path the way `tc netem` would, but
 //! in userspace and seeded, so every cell reproduces on any host and
-//! without privileges. A datagram the sender's UDP-GSO path leaves —
-//! one segment per datagram on a socket without the receive offload —
-//! crosses the wire as one segment; the wire drops each segment of
-//! the burst form under the cell's loss model and forwards everything
-//! else untouched. The models cover the two shapes a real path shows:
+//! without privileges. The nodes bind their underlay sockets at the
+//! loopback's own MTU, so the kernel segments nothing and every
+//! datagram leaves whole; the wire takes each burst-form datagram,
+//! splits it at the segment boundaries its headers name, and drops
+//! each segment under the cell's loss model, forwarding everything
+//! else untouched. The handshake crosses whole for the same reason —
+//! the initiation of the hybrid key agreement is larger than a
+//! 1280-byte path budget, and a path without the receive offload
+//! would otherwise deliver it in halves no parser accepts; the split
+//! a real kernel makes of it is the merge's to undo, which the
+//! roadmap records. The models cover the two shapes a real path shows:
 //! independent per-segment loss, and loss with memory — the drop
 //! decision repeats with a probability, or loss comes in contiguous
 //! runs the way queue drops and link flaps make it.
@@ -48,6 +54,12 @@ const V4_B: Ipv4Addr = Ipv4Addr::new(192, 168, 91, 2);
 /// dropping what the loss model did not name, fast enough that a
 /// cell of thousands of frames finishes in seconds.
 const FEED_PERIOD: Duration = Duration::from_millis(1);
+
+/// The MTU the underlay sockets bind at: the loopback's own, so the
+/// kernel segments no datagram and the wire's split is the only one.
+/// The cell's MTU lives in the node configuration, which sizes the
+/// burst stride; the sockets only carry what the engine sealed.
+const BIND_MTU: u16 = 65_535;
 
 /// How long a delivered stream may stay silent before the measurement
 /// calls the run over: the frames still missing crossed into a loss
@@ -360,10 +372,11 @@ fn lossy_wire(
             let segments: Vec<&[u8]> = if size <= stride {
                 vec![&buffer[..size]]
             } else {
-                // A datagram longer than its stride carries a run of
-                // segments — the whole burst where a path delivers the
-                // GSO datagram unsegmented — so the wire walks it at
-                // the stride its header names, the tail last.
+                // A datagram longer than its stride carries the whole
+                // burst — the sockets bound at the loopback's MTU, so
+                // the kernel segments nothing — and the wire walks it
+                // at the stride its header names, the tail last, the
+                // same cut the kernel's UDP-GSO split makes.
                 buffer[..size].chunks(stride).collect()
             };
             for segment in segments {
@@ -424,7 +437,7 @@ async fn run_cell(cell: &Cell, frames: usize, ports: (u16, u16), seed: u64) {
     let (mut io_a, kernel_a) = platform::mock();
     io_a.mac = MAC_A;
     let sockets_a =
-        SocketSet::bind(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], port_a, cell.mtu).expect("A binds");
+        SocketSet::bind(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], port_a, BIND_MTU).expect("A binds");
     let handle_a = tokio::spawn(daemon::drive(
         node_config(port_a, V4_A, peer_of_b, cell.mtu, cell.profile),
         secrets_a,
@@ -434,7 +447,7 @@ async fn run_cell(cell: &Cell, frames: usize, ports: (u16, u16), seed: u64) {
     let (mut io_b, mut kernel_b) = platform::mock();
     io_b.mac = MAC_B;
     let sockets_b =
-        SocketSet::bind(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], port_b, cell.mtu).expect("B binds");
+        SocketSet::bind(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], port_b, BIND_MTU).expect("B binds");
     let handle_b = tokio::spawn(daemon::drive(
         node_config(port_b, V4_B, peer_of_a, cell.mtu, cell.profile),
         secrets_b,
@@ -446,6 +459,7 @@ async fn run_cell(cell: &Cell, frames: usize, ports: (u16, u16), seed: u64) {
     // B writes one back.
     let warm = frame::build(MAC_B, MAC_A, ETHERTYPE_IPV4, b"warm");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut warmed = false;
     while tokio::time::Instant::now() < deadline {
         kernel_a
             .frames_tx
@@ -453,11 +467,18 @@ async fn run_cell(cell: &Cell, frames: usize, ports: (u16, u16), seed: u64) {
             .await
             .expect("feed A's interface");
         match tokio::time::timeout(Duration::from_millis(100), kernel_b.written.recv()).await {
-            Ok(Some(_)) => break,
+            Ok(Some(_)) => {
+                warmed = true;
+                break;
+            }
             Ok(None) => panic!("B's interface closed"),
             Err(_) => {}
         }
     }
+    assert!(
+        warmed,
+        "the session never came up; a cell that measures nothing is a bug"
+    );
 
     // The measurement: frames of the cell's payload at the feed pace,
     // and the count of the ones B's interface received. The feed and
@@ -587,6 +608,7 @@ fn cells() -> Vec<Cell> {
 async fn main() {
     let mut frames = 3000usize;
     let mut seed = 0x5eed_u64;
+    let mut mtu_filter: Option<u16> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -602,6 +624,12 @@ async fn main() {
                     .and_then(|value| u64::from_str_radix(&value, 16).ok())
                     .unwrap_or(seed);
             }
+            "--mtu" => {
+                mtu_filter = args
+                    .next()
+                    .and_then(|value| value.parse().ok())
+                    .or(mtu_filter);
+            }
             // `cargo bench` passes its own flag through; take it and
             // anything like it without a quarrel.
             _ => {}
@@ -611,6 +639,9 @@ async fn main() {
     println!("one row per cell: the delivery ratio of the burst form under the cell's loss");
     let mut ports = (28100u16, 28101u16);
     for cell in cells() {
+        if mtu_filter.is_some_and(|mtu| cell.mtu != mtu) {
+            continue;
+        }
         run_cell(&cell, frames, ports, cell.seed(seed)).await;
         ports.0 += 2;
         ports.1 += 2;

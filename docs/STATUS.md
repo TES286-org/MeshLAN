@@ -143,8 +143,11 @@ plans.
 - A local overlay benchmark against the kernel tunnels, WireGuard, and
   the copy baseline (`scripts/bench.sh`), criterion micro benchmarks
   of the seal and open paths, a criterion benchmark of the daemon path
-  over loopback UDP sockets and mock interfaces, and the daily
-  workflow that runs the first two.
+  over loopback UDP sockets and mock interfaces, a seeded loss
+  benchmark of the same drive loops through a userspace wire that
+  drops burst segments independently, with the decision-repeat
+  correlation of netem, or in contiguous runs, and the daily workflow
+  that runs them.
 
 ## Platform support
 
