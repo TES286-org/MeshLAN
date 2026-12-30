@@ -72,7 +72,10 @@ properties:
   clears the count. A forged burst segment costs one AES block —
   its header tag — before it falls to the same data attempt, and a
   completed reassembly whose sealed packet opens as nothing counts
-  one failure of the same penalty. A header that passes the segment
+  one failure of the same penalty: the reassembled packet opens at
+  the one counter its burst id names, so a forgery that completes a
+  reassembly pays a single AES-GCM attempt, not the window's walk.
+  A header that passes the segment
   tag can open one of the peer's own decode windows — a bounded ring
   of sixteen windows within a two-megabyte budget — so a malicious
   peer can hold only that much reassembly memory and can evict only

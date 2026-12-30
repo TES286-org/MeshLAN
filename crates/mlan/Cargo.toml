@@ -26,6 +26,10 @@ criterion = "0.5"
 name = "daemon_throughput"
 harness = false
 
+[[bench]]
+name = "loss"
+harness = false
+
 [target.'cfg(target_os = "linux")'.dependencies]
 rtnetlink = "0.14"
 netlink-packet-route = "0.19"

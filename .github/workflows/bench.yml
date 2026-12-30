@@ -24,6 +24,8 @@ jobs:
         run: cargo bench -p mlan-core --bench throughput -- --quick
       - name: run the daemon-path benchmark
         run: cargo bench -p mlan --bench daemon_throughput
+      - name: run the loss-path benchmark
+        run: cargo bench -p mlan --bench loss -- --frames 1000
 
   throughput:
     name: overlay throughput against the baselines

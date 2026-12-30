@@ -6,8 +6,48 @@ versioning.
 
 ## Unreleased
 
+### Changed
+
+- A reassembled burst opens at the counter its burst id names. The id
+  is the handshake token's first four bytes plus the counter of the
+  sealed packet the burst wraps, so the receiver derives the counter
+  from the authenticated id and opens the reassembled packet in one
+  attempt instead of the counter-window walk. A burst that completes
+  far behind the interleaved plain traffic of its session — further
+  than the backward window, which the walk would need to cover it —
+  now delivers instead of dropping despite complete reassembly, and
+  the re-delivery of a burst stays refused by the reassembly ring's
+  id memory rather than the window's bitmap. A plain packet keeps
+  the walk; the burst path no longer bounds how far behind a
+  straggled burst may complete, so the ring's count and byte bounds
+  size reassembly memory alone.
+
 ### Added
 
+- A reorder measurement in the kernel end-to-end test: the giant-mode
+  TCP transfer runs under a reordering netem on the underlay — the
+  loopback holds each burst and releases a share early — and the
+  script prints the retransmitted share of the overlay's TCP
+  segments, the number that decides whether a delivery hold for
+  completed bursts is worth its delay. On the runner's first runs the
+  transfer of 64 MB arrived intact at gigabit rates under a quarter
+  and half of the bursts released early, with under two percent of
+  the segments retransmitted: the reordering window of RFC 8985
+  absorbs the completion-order inversion, the hold buys nothing
+  measurable, and the roadmap item leaves with its answer.
+- A loss-path benchmark (`cargo bench -p mlan --bench loss`): two
+  complete daemon loops over loopback UDP through a seeded userspace
+  wire that drops each segment of the burst form under a chosen loss
+  model — independent per-segment loss, the decision-repeat
+  correlation of netem, or contiguous Gilbert-Elliott runs — across
+  the underlay MTUs 1500, 1400, and 1280, every parity profile, and
+  2 KB, 10 KB, and 55 KB frames. The delivery ratio of each cell is
+  the number the parity thresholds answer to; the daily benchmark
+  workflow runs it. Building it surfaced a control-plane limit the
+  roadmap now carries: the handshake messages of the hybrid key
+  agreement exceed the path budget of an underlay MTU at the IPv6
+  minimum, and a path without the receive-offload merge cannot carry
+  them.
 - Parity profiles: the `parity` setting of `[underlay]` picks what a
   giant path spends on erasure cover — `adaptive` (the default) keeps
   the size-to-parity mapping, `none` sends every burst without parity

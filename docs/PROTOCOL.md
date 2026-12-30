@@ -445,6 +445,14 @@ and the backward window is `W_b = 16`. Each tried candidate is one
 AES-GCM authentication attempt; a forged packet costs the receiver at
 most `W_f + W_b` attempts before the tag check rejects it.
 
+The giant path carries its counter instead of leaving the receiver to
+guess it: the burst id names the counter of the sealed packet the
+burst wraps — see "The burst form" — so the receiver derives it from
+the authenticated id and opens the reassembled packet in one attempt.
+The candidate walk is the plain path's; a reassembled burst opens
+however far behind the interleaved traffic of its session pushed the
+highest accepted counter.
+
 A retransmission at the TCP level produces a new IP packet, a new
 frame, and therefore a new counter, so the backward window only has to
 cover true packet duplication on the underlay. The counter window
@@ -587,9 +595,13 @@ that cycle. The tail solves the two GF(256) equations for its missing
 bytes. A group completes when its missing data chunks do not exceed
 its arrived parity segments: zero is already complete, one needs `P`
 or `Q`, and two need both; all groups must complete before the sealed
-packet opens. The burst id is the handshake token mixed with the send
-counter, so every burst of a session names a different one and two
-sessions never meet on the same id.
+packet opens. The burst id is the handshake token's first four bytes
+plus the counter of the sealed packet the burst wraps, modulo 2^32,
+so every burst of a session names a different one and two sessions
+never meet on the same id. The receiver reads the counter straight
+off the authenticated id — the high bits follow from the counter the
+window expects next, because a session rekeys long before its counter
+crosses 2^32 — and opens the reassembled packet in one attempt at it.
 
 ### Loss behaviour
 
@@ -608,6 +620,13 @@ at most 32 segments (30 data chunks and two parities) and fails with
 probability about 0.0040, leaving either group's failure below 0.0080.
 Beyond the guaranteed contiguous block the receiver still recovers
 whenever every group's missing data chunks fit its surviving parities.
+The probabilities above assume the segments drop independently. A
+path that clusters its drops — a queue overflow, a link flap — hands
+a burst contiguous blocks, and a block the parity count covers
+recovers however long the path's loss runs; a run past the count
+loses the frame at whatever marginal rate the path drops at. On such
+a path the parity's guarantee is the contiguous block, not the rate
+bound; `docs/BENCHMARKS.md` measures where the boundary sits.
 A plain 1.4 KB frame still loses only itself, so a lossy underlay
 serves small frames better than any giant form.
 
@@ -629,7 +648,7 @@ the walk knows where every header sits, so a segment whose header
 fails its tag skips that segment alone and the chunks around it still
 reassemble, with the parity covering the hole. Once the data chunks
 and surviving parities complete every group, the sealed packet opens
-as any data packet, through the same counter-window guess. A
+at the one counter its burst id names, in a single attempt. A
 re-delivered segment changes nothing: a chunk the assembly holds
 keeps its first copy.
 
@@ -646,31 +665,36 @@ segment the underlay delivered after the newer burst's first segment
 had arrived in order. Opening past either bound evicts the oldest
 window, and every window releases five milliseconds after the first
 segment of its burst arrived, checked as each datagram enters and on
-the timer tick. The count bound matches the backward span of the
-counter window (`W_b`): a burst whose stragglers complete further
-behind than that fails every counter candidate anyway, so a larger
-ring would reassemble frames the session layer cannot open. A burst
+the timer tick. The bounds hold reassembly memory, not delivery: a
+burst opens at the counter its id names however far behind it
+completes, so the count and the byte budget size the ring against
+the concurrent bursts a reordering path leaves open, not against the
+counter window. A burst
 id that names no open window and is not newer than the remembered
 newest — a duplicate of a completed burst, or the straggler of a
 window the bounds or the grace retired — is ignored without opening
 a window. The newest id stays after its burst completes, so a
 duplicate segment cannot reopen a closed window, and a session
-replacement clears both the ring and the remembered id. A burst
-whose assembly completes but whose sealed packet fails every counter
-candidate — content nobody authenticated, two segments swapped for
-forgeries — counts one failure of the endpoint's data-failure
-penalty, the same as any unopenable datagram; a verified stale or
-duplicate segment is ignored without counting a failure.
+replacement clears both the ring and the remembered id. The id's
+memory of what completed covers the re-delivery of a burst the way
+the counter window's bitmap covers a plain packet, so the derived
+open needs no bitmap check of its own. A burst
+whose assembly completes but whose sealed packet fails the one
+counter its id names — content nobody authenticated, two segments
+swapped for forgeries — counts one failure of the endpoint's
+data-failure penalty, the same as any unopenable datagram; a
+verified stale or duplicate segment is ignored without counting a
+failure.
 
 An older burst may complete and deliver after a newer one already
-did. Its sealed packet still opens — a late burst is a reordered
-arrival below the highest, which the backward walk covers — but a
-burst completing more than `W_b` counters behind the highest opens
-as nothing, and mixed plain and giant traffic reaches that sooner
-than sixteen bursts behind, because every plain packet advances the
-highest too. The ring holds no delivery order: frames reach the
-interface in completion order, and the protocols above IP absorb
-the inversion.
+did, and after the plain packets of the same session pushed the
+highest accepted counter past it — the derived open places no
+distance limit on how far behind a reassembled burst completes. The
+plain packets keep the walk and its window: a plain packet that
+arrives more than `W_b` counters behind the highest fails every
+candidate and is dropped as a duplicate. The ring holds no delivery
+order: frames reach the interface in completion order, and the
+protocols above IP absorb the inversion.
 
 ### Sizes
 

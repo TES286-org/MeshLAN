@@ -77,13 +77,13 @@ const DATA_PENALTY_PERIOD: Duration = Duration::from_secs(1);
 
 /// How many unfinished bursts one peer's decode windows hold at once.
 ///
-/// The count aligns with the backward span of the session counter
-/// window (`session::RECV_WINDOW_BACKWARD`): a burst whose stragglers
-/// complete once the counter window slid further than that past its
-/// sealed packet fails every counter candidate anyway, so a larger
-/// ring would reassemble frames the session layer cannot open. The
-/// bound, not memory, is what loses the oldest bursts on a path whose
-/// reordering delay spans more concurrent bursts than this.
+/// The bound is memory, not the counter window: a burst opens at the
+/// counter its id names however far behind the interleaved traffic of
+/// its session completes it, so a larger ring would still deliver
+/// what it holds. The count covers the reordering delay paths show —
+/// a burst every few counters at line rate, a straggler a few
+/// milliseconds late — and the oldest window leaves when a newer
+/// burst would exceed it.
 pub const MAX_OPEN_BURSTS: usize = 16;
 
 /// How long one burst's decode window stays open, from the first
@@ -584,13 +584,13 @@ impl Engine {
             let Some(session) = self.peers[idx].session.as_mut() else {
                 return;
             };
-            let sealed = session.seal_frame(eth.ethertype, eth.payload, Some(vnet));
+            let (sealed, counter) = session.seal_frame(eth.ethertype, eth.payload, Some(vnet));
             debug!(
                 dst = frame::format_mac(&eth.dst),
                 to = %to,
                 "data packet sealed for the underlay"
             );
-            self.send_sealed(idx, to, sealed);
+            self.send_sealed(idx, to, sealed, counter);
             return;
         }
         if !vnet.is_gso() {
@@ -623,7 +623,7 @@ impl Engine {
                 continue;
             };
             let payload = frame::trim_payload(eth.ethertype, eth.payload);
-            let packet = session.seal_frame(eth.ethertype, payload, Some(sub_vnet));
+            let (packet, _) = session.seal_frame(eth.ethertype, payload, Some(sub_vnet));
             self.actions.push(Action::SendPacket { to, bytes: packet });
         }
     }
@@ -821,13 +821,14 @@ impl Engine {
             let Some(session) = self.peers[idx].session.as_mut() else {
                 continue;
             };
-            let sealed = session.seal_group_frame(eth.dst, eth.ethertype, eth.payload, Some(vnet));
+            let (sealed, counter) =
+                session.seal_group_frame(eth.dst, eth.ethertype, eth.payload, Some(vnet));
             debug!(
                 dst = frame::format_mac(&eth.dst),
                 to = %to,
                 "group packet sealed for the underlay"
             );
-            self.send_sealed(idx, to, sealed);
+            self.send_sealed(idx, to, sealed, counter);
         }
         if without_session {
             debug!(
@@ -869,13 +870,14 @@ impl Engine {
             .is_some_and(|layout| layout.burst_len <= datagram_budget)
     }
 
-    /// Queue one sealed data packet for `to`: a packet within the
-    /// path budget travels as its own datagram, and an oversized one
-    /// — the giant form — travels as the segmented burst the session
-    /// wraps it into. A packet no lawful burst holds is dropped,
+    /// Queue one sealed data packet for `to`, sealed under `counter`:
+    /// a packet within the path budget travels as its own datagram,
+    /// and an oversized one — the giant form — travels as the
+    /// segmented burst the session wraps it into, under the id that
+    /// names `counter`. A packet no lawful burst holds is dropped,
     /// which the `fits_wire` check upstream makes unreachable for
     /// anything that reached this path.
-    fn send_sealed(&mut self, idx: usize, to: SocketAddr, sealed: Vec<u8>) {
+    fn send_sealed(&mut self, idx: usize, to: SocketAddr, sealed: Vec<u8>, counter: u64) {
         let headers = match to.ip() {
             IpAddr::V4(_) => 20 + 8,
             IpAddr::V6(_) => 40 + 8,
@@ -889,7 +891,8 @@ impl Engine {
         let Some(session) = self.peers[idx].session.as_mut() else {
             return;
         };
-        let Some(burst_bytes) = session.wrap_burst(&sealed, stride, self.config.underlay.parity)
+        let Some(burst_bytes) =
+            session.wrap_burst(&sealed, counter, stride, self.config.underlay.parity)
         else {
             debug!(to = %to, "drop: no lawful burst holds the sealed packet");
             return;
@@ -924,8 +927,8 @@ impl Engine {
 
     /// Open one sealed data packet of the session of peer `idx` and
     /// write the reconstructed frame to the interface. Returns
-    /// whether the packet was delivered; the plain receive path and
-    /// the burst reassembly share it.
+    /// whether the packet was delivered; the plain receive path uses
+    /// it through the counter-window walk.
     fn open_data_packet(&mut self, idx: usize, packet: &mut [u8]) -> bool {
         let Some(peer_mac) = self.peers[idx].neighbor.as_ref().and_then(|n| n.mac) else {
             trace!("drop: peer declared no MAC to reconstruct the frame with");
@@ -936,19 +939,54 @@ impl Engine {
             return false;
         };
         let delivered = session.open_packet(packet, |decompressed| {
-            let dst = decompressed.dst.unwrap_or(our_mac);
-            let frame =
-                frame::reconstruct(decompressed.ethertype, decompressed.payload, dst, peer_mac);
-            debug!(
-                src = frame::format_mac(&peer_mac),
-                "data packet delivered to the interface"
-            );
-            self.actions.push(Action::WriteFrame {
-                frame,
-                vnet: decompressed.vnet.unwrap_or_default(),
-            });
+            Self::deliver_decompressed(&mut self.actions, peer_mac, our_mac, decompressed);
         });
         delivered.is_some()
+    }
+
+    /// Open one reassembled burst of the session of peer `idx`, whose
+    /// segments carried the id `id`, and write the reconstructed frame
+    /// to the interface. Returns whether the packet was delivered. The
+    /// id names the counter the sealed packet carries, so the open
+    /// takes one attempt at it instead of the window walk — a burst
+    /// that completed far behind the interleaved traffic of its
+    /// session still opens.
+    fn open_burst_packet(&mut self, idx: usize, id: u32, packet: &mut [u8]) -> bool {
+        let Some(peer_mac) = self.peers[idx].neighbor.as_ref().and_then(|n| n.mac) else {
+            trace!("drop: peer declared no MAC to reconstruct the frame with");
+            return false;
+        };
+        let our_mac = self.our_mac;
+        let Some(session) = self.peers[idx].session.as_mut() else {
+            return false;
+        };
+        let delivered = session.open_burst_packet(id, packet, |decompressed| {
+            Self::deliver_decompressed(&mut self.actions, peer_mac, our_mac, decompressed);
+        });
+        delivered.is_some()
+    }
+
+    /// Reconstruct the Ethernet frame of one decompressed packet and
+    /// queue it for the interface. An associated function, so the
+    /// closure an open path hands its session borrows the actions
+    /// list apart from the session itself; the view borrows the
+    /// plaintext, so the frame copies what it keeps, once.
+    fn deliver_decompressed(
+        actions: &mut Vec<Action>,
+        peer_mac: Mac,
+        our_mac: Mac,
+        decompressed: frame::DecompressedView<'_>,
+    ) {
+        let dst = decompressed.dst.unwrap_or(our_mac);
+        let frame = frame::reconstruct(decompressed.ethertype, decompressed.payload, dst, peer_mac);
+        debug!(
+            src = frame::format_mac(&peer_mac),
+            "data packet delivered to the interface"
+        );
+        actions.push(Action::WriteFrame {
+            frame,
+            vnet: decompressed.vnet.unwrap_or_default(),
+        });
     }
 
     /// Handle one datagram of the burst form from peer `idx`: walk
@@ -1004,19 +1042,20 @@ impl Engine {
             offset += consumed;
         }
         // The key borrow ends with the walk; the completed bursts open
-        // under the same session below.
+        // under the same session below, at the counters their ids
+        // name.
         let mut delivered = false;
         let mut open_failed = false;
         for assembly in completed {
             let sealed_len = usize::from(assembly.facts.sealed_len);
             let id = assembly.facts.id;
             let mut buffer = assembly.buffer;
-            if self.open_data_packet(idx, &mut buffer[..sealed_len]) {
+            if self.open_burst_packet(idx, id, &mut buffer[..sealed_len]) {
                 delivered = true;
             } else {
                 debug!(
                     peer = hex::encode(self.peers[idx].keys.id),
-                    id, "drop: reassembled burst failed every counter candidate"
+                    id, "drop: reassembled burst failed the counter its id names"
                 );
                 open_failed = true;
             }
@@ -1520,8 +1559,8 @@ enum BurstOutcome {
     /// The reassembly completed and the sealed packet opened; the
     /// frame is on its way to the interface.
     Delivered,
-    /// The reassembly completed but the sealed packet failed every
-    /// counter candidate: the content is nobody's.
+    /// The reassembly completed but the sealed packet failed the one
+    /// counter its burst id names: the content is nobody's.
     OpenFailed,
     /// Chunks were stored and the reassembly waits for more.
     Pending,

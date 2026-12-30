@@ -39,6 +39,13 @@ Three kinds of measurement exist:
   replenished per delivered frame — because a flood of whole bursts
   would lose them to the receiving kernel buffer and the rate would
   report the drop boundary instead of the path.
+- The loss-path benchmark, under `crates/mlan/benches/loss.rs`: the
+  same drive loops through a userspace wire that drops burst segments
+  under a seeded model — independent per-segment loss, the
+  decision-repeat correlation of `tc netem`, or contiguous
+  Gilbert-Elliott runs — and counts the frames the receiver's
+  interface saw. The section below carries its matrix and its
+  readings.
 - The overlay throughput of `scripts/bench.sh`: one TCP stream for a
   fixed time across the overlay, against the alternatives a tunnel
   competes with:
@@ -174,3 +181,87 @@ and absorbs in about 2.2, next to the roughly 40
 microseconds of AES-GCM work the sealed packet itself costs at that
 size, so the form stays a small fraction of the path it makes
 loss-resilient.
+
+## The loss-path benchmark
+
+`cargo bench -p mlan --bench loss` measures what the burst parity
+buys on a path that loses segments. Two complete daemon loops run
+over loopback UDP sockets with a userspace wire between them: the
+nodes bind their underlay sockets at the loopback's own MTU, so every
+datagram leaves whole, and the wire takes each burst-form datagram,
+splits it at the segment boundaries its headers name — the same cut
+the kernel's UDP-GSO split makes — and drops each segment under the
+cell's loss model. Everything else crosses untouched, the handshake
+included; the cell's MTU lives in the node configuration, which is
+what sizes the burst stride. Three models cover the shapes a real
+path shows:
+
+- independent loss — each segment drops on its own Bernoulli draw,
+  the assumption the scheme thresholds of `docs/PROTOCOL.md` state;
+- correlated loss — with probability one half the wire repeats the
+  previous decision, else draws fresh: the marginal rate stays, the
+  drops cluster into runs near two segments;
+- run loss — a Gilbert-Elliott chain whose bad state drops every
+  segment of a contiguous block, mean run four or eight segments,
+  the way a queue overflow or a link flap takes a block together.
+
+The matrix walks the underlay MTUs 1500, 1400, and 1280, every parity
+profile, and 2 KB, 10 KB, and 55 KB frames, 3000 frames a cell; a
+seeded generator drives every draw, so a row reproduces, `--frames`
+sizes a cell, `--seed` moves the draws, and `--mtu` reruns one
+underlay block. The delivery ratio is the reading: the unrecoverable
+share `q` of frames, next to the per-segment loss rate the wire
+applied. As everywhere in this document, the absolute numbers move
+with the host; the ratios between the profiles on one run are the
+result.
+
+A 55 KB frame spans 38 data chunks at an underlay of 1500 — two
+EVENODD parities under the adaptive profile — 41 at 1400, still two,
+and 45 at 1280, where the chunk count crosses into the striped
+four-parity tier. The unrecoverable share of that frame:
+
+| Loss the wire applied | no parity | adaptive 1500 | adaptive 1280 | resilient 1500 |
+| --- | ---: | ---: | ---: | ---: |
+| independent 0.5% | 18.2% | 0.07% | 0.07% | 0.03% |
+| independent 1% | 30.2% | 0.80% | 0.53% | 0.27% |
+| independent 2% | 54.1% | 4.7% | 2.7% | 1.8% |
+| correlated 1%, runs of 2 | 17.6% | 5.3% | 1.8% | 1.7% |
+| correlated 2%, runs of 2 | 33.5% | 11.1% | 5.3% | 5.2% |
+| runs 1%, mean run 4 | 9.9% | 4.5% | 3.8% | 3.4% |
+| runs 2%, mean run 8 | 11.1% | 7.4% | 7.1% | 6.0% |
+
+The readings:
+
+- Under independent loss the adaptive mapping keeps the promise
+  `docs/PROTOCOL.md` states: at a per-segment rate of one percent or
+  less, the unrecoverable share stays below the single-segment rate
+  at every frame size — 0.03% for a 2 KB frame, 0.4% for 10 KB, 0.8%
+  for 55 KB — and the measured shares sit next to the probabilities
+  the scheme thresholds derive.
+- Correlated loss at the same marginal breaks the below-the-rate
+  promise of the tiers it outlasts: runs near two segments defeat a
+  single parity (a 10 KB frame loses 1.6% at a 1% marginal) and runs
+  past two defeat the two-parity form (5.3% for a 55 KB frame). What
+  survives is the contiguous-block guarantee — any block up to the
+  parity count recovers — so on a path that clusters loss, the
+  parity's promise is the block it covers, not the rate bound.
+- The striped tier buys the block back: the same 55 KB frame at the
+  1280-byte underlay maps to the four-parity striped form and loses
+  1.8% under the correlated 1% — close to three times less than at
+  1500 — so the smaller underlay serves the lossy path better, at
+  nine more segments a frame. The `resilient` profile takes the same
+  form at every MTU and lands within noise of it.
+- Run loss longer than any parity count is fatal for every tier: at
+  a 2% marginal with runs near eight segments, all profiles sit
+  between 6% and 7.5%. Past the block guarantee, recovery is the
+  transport's retransmission, not the parity's.
+- No parity collapses with the frame size — one lost segment loses
+  the whole frame — from 18% at a 0.5% rate to 54% at 2%. A clean
+  path is the only place the profile pays.
+
+The smaller frames follow the same ordering at lower shares: the
+single-parity tier of the adaptive profile holds independent loss
+(0.1% for 2 KB at a 1% rate) and gives to runs of two (1.1%), where
+the striped form of `resilient` keeps 0.07%. A lossy path serves
+small frames best of all through the plain path, where a frame loses
+only itself; the giant form is for the clean path's throughput.

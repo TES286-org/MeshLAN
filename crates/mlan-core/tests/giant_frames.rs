@@ -524,6 +524,54 @@ fn a_straggler_tail_completes_the_burst_a_newer_burst_started() {
     assert_eq!(deliver(&mut b, now, &new_rest), 1);
 }
 
+/// Seal one small frame from A and return the plain datagram it
+/// travels as, the form the mixed-traffic tests interleave with the
+/// bursts.
+fn seal_plain(a: &mut Engine, now: Instant, fill: u8) -> Vec<u8> {
+    let small = frame::build(MAC_B, MAC_A, ETHERTYPE_IPV4, &[fill; 100]);
+    a.on_tap_frame(now, &small, VnetHeader::ZERO);
+    a.drain_actions()
+        .find_map(|action| match action {
+            Action::SendPacket { bytes, .. } => Some(bytes),
+            _ => None,
+        })
+        .expect("the small frame is sealed")
+}
+
+#[test]
+fn a_straggled_burst_opens_past_the_plain_traffic_behind_it() {
+    let now = Instant::now();
+    let (mut a, mut b) = warm_pair(now);
+    let burst = seal_giant(&mut a, now, 0x5a);
+    let segments = segments_of(&burst);
+    let cut = segments.len() - 3;
+    let mut prefix = Vec::new();
+    for segment in &segments[..cut] {
+        prefix.extend_from_slice(segment);
+    }
+    assert_eq!(deliver(&mut b, now, &prefix), 0);
+    // Plain packets interleave with the unfinished burst and every one
+    // of them opens, pushing the window past the burst's counter by
+    // more than the backward span.
+    for fill in 0..u8::try_from(mlan_core::session::RECV_WINDOW_BACKWARD + 4).expect("small") {
+        let plain = seal_plain(&mut a, now, fill);
+        assert_eq!(deliver(&mut b, now, &plain), 1);
+    }
+    // The straggler tail completes the burst deep behind the highest
+    // accepted counter. The id names the sealed packet's counter, so
+    // the open takes one attempt at it instead of the window walk,
+    // and the frame delivers.
+    let mut suffix = Vec::new();
+    for segment in &segments[cut..] {
+        suffix.extend_from_slice(segment);
+    }
+    assert_eq!(
+        deliver(&mut b, now, &suffix),
+        1,
+        "the straggled burst opens at the counter its id names"
+    );
+}
+
 #[test]
 fn stragglers_complete_a_burst_across_datagrams() {
     let now = Instant::now();

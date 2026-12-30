@@ -103,28 +103,33 @@ impl Session {
         }
     }
 
-    /// Encrypt one unicast frame into a data packet. `vnet` is the
-    /// frame's offload metadata; the packet stays markerless when it
-    /// is trivial.
+    /// Encrypt one unicast frame into a data packet and return it with
+    /// the counter it was sealed under. `vnet` is the frame's offload
+    /// metadata; the packet stays markerless when it is trivial. The
+    /// counter names the packet on the burst path: the burst id the
+    /// wrap derives from it lets the receiver open the reassembled
+    /// packet without the candidate walk.
     pub fn seal_frame(
         &mut self,
         ethertype: u16,
         payload: &[u8],
         vnet: Option<frame::VnetHeader>,
-    ) -> Vec<u8> {
+    ) -> (Vec<u8>, u64) {
+        let counter = self.send_counter;
         let packet = crypto::seal_data(
             self.role.send_key(&self.keys),
-            self.send_counter,
+            counter,
             ethertype,
             payload,
             vnet,
         );
         self.send_counter += 1;
-        packet
+        (packet, counter)
     }
 
-    /// Encrypt one group frame into a data packet. The destination
-    /// travels inside the encrypted plaintext in the group form; see
+    /// Encrypt one group frame into a data packet and return it with
+    /// the counter it was sealed under. The destination travels inside
+    /// the encrypted plaintext in the group form; see
     /// `docs/PROTOCOL.md`.
     pub fn seal_group_frame(
         &mut self,
@@ -132,17 +137,18 @@ impl Session {
         ethertype: u16,
         payload: &[u8],
         vnet: Option<frame::VnetHeader>,
-    ) -> Vec<u8> {
+    ) -> (Vec<u8>, u64) {
+        let counter = self.send_counter;
         let packet = crypto::seal_group_data(
             self.role.send_key(&self.keys),
-            self.send_counter,
+            counter,
             dst,
             ethertype,
             payload,
             vnet,
         );
         self.send_counter += 1;
-        packet
+        (packet, counter)
     }
 
     /// Decrypt one data packet and hand its decompressed form to
@@ -166,27 +172,71 @@ impl Session {
             .try_open(self.role.recv_key(&self.keys), packet, deliver)
     }
 
+    /// Decrypt one reassembled burst whose segments carried the id `id`
+    /// and hand its decompressed form to `deliver`. Returns `None` when
+    /// the packet fails the one counter the id names.
+    ///
+    /// The burst id is the handshake token's first four bytes plus the
+    /// counter of the sealed packet the burst wraps, so the receiver
+    /// holds the counter without a guess: the derived counter opens the
+    /// packet in one attempt, whatever distance the highest accepted
+    /// counter sits at. A reassembled burst therefore never dies at the
+    /// counter window — a straggler of an older burst completes and
+    /// opens however far behind the interleaved traffic of the same
+    /// session pushed the highest. The ring's id memory covers the
+    /// re-delivery of a burst — a completed burst's window is gone, and
+    /// an id no newer than the newest seen opens none — so the bitmap
+    /// check the plain walk makes is not needed here.
+    pub fn open_burst_packet<T>(
+        &mut self,
+        id: u32,
+        packet: &mut [u8],
+        deliver: impl FnMut(frame::DecompressedView<'_>) -> T,
+    ) -> Option<T> {
+        let counter = self.counter_of_burst(id);
+        self.recv
+            .try_open_at(counter, self.role.recv_key(&self.keys), packet, deliver)
+    }
+
+    /// The counter of the sealed packet the burst id names. The id
+    /// carries the counter's low 32 bits — the handshake token's first
+    /// four bytes plus the counter, modulo 2^32 — so the high bits
+    /// follow from the counter the window expects next: the
+    /// representative of the low bits nearest it. A session rekeys long
+    /// before its counter crosses 2^32, so the nearest representative
+    /// is the counter the sender used.
+    fn counter_of_burst(&self, id: u32) -> u64 {
+        let mut prefix = [0u8; 4];
+        prefix.copy_from_slice(&self.token[..4]);
+        let low = i128::from(u64::from(id.wrapping_sub(u32::from_be_bytes(prefix))));
+        let expected = i128::from(self.recv.highest.map_or(0, |highest| highest + 1));
+        let turns = (expected - low + (1 << 31)) >> 32;
+        u64::try_from(low + turns * (1 << 32)).unwrap_or(0)
+    }
+
     /// The key that verifies the burst segment headers of this
     /// session's incoming direction.
     pub fn recv_segment_key(&self) -> &crypto::SegmentKey {
         self.role.recv_segment_key(&self.keys)
     }
 
-    /// Wrap one sealed packet into the segmented burst form of the
-    /// giant path, in segments of `stride` bytes under `profile`.
-    /// Returns `None` when no lawful burst holds the packet;
-    /// `burst::layout` states the laws.
+    /// Wrap one sealed packet, sealed under `counter`, into the
+    /// segmented burst form of the giant path, in segments of `stride`
+    /// bytes under `profile`. Returns `None` when no lawful burst
+    /// holds the packet; `burst::layout` states the laws.
     ///
-    /// The burst id derives from the handshake token and the send
-    /// counter, so every burst of the session names a different one
-    /// and two sessions never meet on the same id.
+    /// The burst id derives from the handshake token and `counter`, so
+    /// every burst of the session names a different one, two sessions
+    /// never meet on the same id, and the receiver reads the counter
+    /// straight off the authenticated id — `open_burst_packet`.
     pub fn wrap_burst(
         &mut self,
         sealed: &[u8],
+        counter: u64,
         stride: u16,
         profile: crate::burst::ParityProfile,
     ) -> Option<Vec<u8>> {
-        let id = self.burst_id();
+        let id = self.burst_id(counter);
         crate::burst::build(
             self.role.send_segment_key(&self.keys),
             sealed,
@@ -196,13 +246,14 @@ impl Session {
         )
     }
 
-    /// The id of the burst this session seals next: the handshake
-    /// token mixed with the send counter, which names every packet of
-    /// the direction once.
-    fn burst_id(&self) -> u32 {
+    /// The id of the burst that wraps a packet sealed under
+    /// `counter`: the handshake token's first four bytes plus the
+    /// counter, modulo 2^32.
+    #[allow(clippy::cast_possible_truncation)]
+    fn burst_id(&self, counter: u64) -> u32 {
         let mut base = [0u8; 4];
         base.copy_from_slice(&self.token[..4]);
-        u32::from_be_bytes(base).wrapping_add(u32::try_from(self.send_counter).unwrap_or(0))
+        u32::from_be_bytes(base).wrapping_add(counter as u32)
     }
 
     /// The highest counter this session has decrypted, for tests and
@@ -290,6 +341,26 @@ impl RecvWindow {
         None
     }
 
+    /// Decrypt the packet under the one counter `counter` names, in
+    /// place, and hand the plaintext to `deliver`. The burst path
+    /// derives the counter from the authenticated burst id, so one
+    /// attempt opens the packet; a failure is content nobody sealed
+    /// under that id. The window records the acceptance, sliding over
+    /// a counter above the highest and marking no bit for one below
+    /// the base — the ring's id memory, not the bitmap, covers the
+    /// re-delivery of a burst that old.
+    fn try_open_at<T>(
+        &mut self,
+        counter: u64,
+        key: &TrafficKey,
+        packet: &mut [u8],
+        mut deliver: impl FnMut(DecompressedView<'_>) -> T,
+    ) -> Option<T> {
+        let opened = crypto::open_data(key, counter, packet)?;
+        self.note_accepted(counter);
+        Some(deliver(opened))
+    }
+
     /// The candidate counters in the order to try them, walking
     /// outward from the expected next counter of the highest
     /// accepted, without the counters whose bits the window set. The
@@ -317,21 +388,30 @@ impl RecvWindow {
     /// Record `counter` as accepted and slide the window over it. The
     /// base follows the highest, so the bits below the new base drop
     /// with their counters, and the bit of the accepted counter lands
-    /// at its distance from the base.
+    /// at its distance from the base. A counter below the base — one
+    /// the burst path derived from an id far behind the highest —
+    /// holds no bit: the re-delivery of a packet that old is the
+    /// ring's to refuse, not the bitmap's.
     fn note_accepted(&mut self, counter: u64) {
         let highest = self.highest.unwrap_or(0).max(counter);
         let base = highest
             .saturating_sub(RECV_WINDOW_BACKWARD - 1)
             .max(self.base);
         debug_assert!(self.base <= base, "the base never moves backward");
-        let slide = base - self.base;
-        self.used >>= slide;
+        // A counter the burst path derived can sit far past the
+        // highest — a burst whose sealed packet outran every plain
+        // packet before it — so the slide can leave the bitmap's
+        // width; every bit the window held is then below the new base.
+        if base - self.base >= 128 {
+            self.used = 0;
+        } else {
+            self.used >>= base - self.base;
+        }
         self.base = base;
         self.highest = Some(highest);
-        let index = counter
-            .checked_sub(base)
-            .expect("the accepted counter sits inside the window");
-        self.used |= 1 << index;
+        if let Some(index) = counter.checked_sub(base) {
+            self.used |= 1 << index;
+        }
     }
 }
 
@@ -493,7 +573,7 @@ mod tests {
             [0u8; crate::sizes::TOKEN],
             Instant::now(),
         );
-        let mut packet = session.seal_frame(0x0800, &[7; 100], Some(vnet));
+        let (mut packet, _) = session.seal_frame(0x0800, &[7; 100], Some(vnet));
         session
             .open_packet(&mut packet, |opened| {
                 assert_eq!(opened.dst, None);
@@ -579,6 +659,122 @@ mod tests {
         let old = 50 - RECV_WINDOW_BACKWARD;
         let mut below = sealed(&key, old);
         assert!(!open_sealed_bool(&mut window, &key, &mut below));
+    }
+
+    /// A session with both directions under one traffic key and one
+    /// segment key, so a test can seal and open through the same
+    /// object the way two nodes would through two.
+    fn mirrored_session(token: [u8; crate::sizes::TOKEN]) -> Session {
+        let traffic_key = key();
+        let segment_key = crypto::SegmentKey::new(&[0x42u8; 32]);
+        Session::new(
+            SessionKeys {
+                initiate: traffic_key.clone(),
+                respond: traffic_key,
+                initiate_segments: segment_key.clone(),
+                respond_segments: segment_key,
+            },
+            Role::Initiator,
+            token,
+            Instant::now(),
+        )
+    }
+
+    #[test]
+    fn a_straggled_burst_opens_far_behind_the_window() {
+        // A burst completes after the plain packets of its session
+        // pushed the highest far past its own counter. The plain walk
+        // would drop it — its counter sits below the backward window —
+        // but the id names the counter, so the open takes one attempt
+        // at it however far behind the burst completes.
+        let mut token = [0u8; crate::sizes::TOKEN];
+        token[..4].copy_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]);
+        let mut session = mirrored_session(token);
+        let (mut straggler, counter) = session.seal_frame(0x0800, &[9; 200], None);
+        let id = session.burst_id(counter);
+        let depth = RECV_WINDOW_BACKWARD * 4;
+        for _ in 0..depth {
+            let (mut plain, _) = session.seal_frame(0x0800, &[4; 20], None);
+            session
+                .open_packet(&mut plain, |_| ())
+                .expect("the plain packet opens");
+        }
+        assert!(
+            session
+                .highest_received()
+                .expect("the plain packets opened")
+                > counter + RECV_WINDOW_BACKWARD
+        );
+        session
+            .open_burst_packet(id, &mut straggler, |opened| {
+                assert_eq!(opened.payload, &[9; 200]);
+            })
+            .expect("the straggled burst opens at the counter its id names");
+        // The burst's counter sits below the base, so it marks no bit
+        // and drags neither the highest nor the window backward.
+        assert_eq!(session.highest_received(), Some(depth));
+    }
+
+    #[test]
+    fn the_burst_counter_resolves_the_wrap_of_the_id() {
+        // The id carries the counter's low 32 bits, so a session whose
+        // counter crosses 2^32 wraps the id. The receiver resolves the
+        // high bits from the counter the window expects, and the burst
+        // opens at the counter the sender used, not at the low bits
+        // read alone.
+        let mut token = [0u8; crate::sizes::TOKEN];
+        token[..4].copy_from_slice(&[0x01, 0x02, 0x03, 0x04]);
+        let mut session = mirrored_session(token);
+        // The straggler seals past the wrap, at a counter whose low
+        // bits read as a small number.
+        session.send_counter = u64::from(u32::MAX) + 6;
+        let (mut straggler, counter) = session.seal_frame(0x0800, &[9; 50], None);
+        let id = session.burst_id(counter);
+        // The plain traffic that passed the straggler brought the
+        // window past the wrap with it.
+        session.recv.highest = Some(u64::from(u32::MAX) + 12);
+        session
+            .open_burst_packet(id, &mut straggler, |opened| {
+                assert_eq!(opened.payload, &[9; 50]);
+            })
+            .expect("the burst opens across the id's wrap");
+    }
+
+    #[test]
+    fn a_burst_of_the_wrong_id_fails_its_one_attempt() {
+        let mut token = [0u8; crate::sizes::TOKEN];
+        token[..4].copy_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]);
+        let mut session = mirrored_session(token);
+        let (mut packet, _) = session.seal_frame(0x0800, &[9; 50], None);
+        // An id no packet of the session was sealed under names a
+        // counter nobody used; the one attempt fails and the packet
+        // drops.
+        let stranger = session.burst_id(9_999);
+        assert!(session
+            .open_burst_packet(stranger, &mut packet, |_| ())
+            .is_none());
+    }
+
+    #[test]
+    fn an_open_far_above_the_highest_resets_the_bitmap() {
+        // A burst whose sealed packet outran every plain packet before
+        // it slides the window past the bitmap's whole width; the bits
+        // below the new base drop instead of shifting out of the word.
+        let key = key();
+        let mut window = RecvWindow::default();
+        for counter in 0..4 {
+            let mut packet = sealed(&key, counter);
+            open_sealed(&mut window, &key, &mut packet, |_| ());
+        }
+        assert!(window.is_used(2));
+        let far_ahead = 1_000;
+        let mut far = sealed(&key, far_ahead);
+        window
+            .try_open_at(far_ahead, &key, &mut far, |_| ())
+            .expect("the far-ahead counter opens");
+        assert_eq!(window.highest, Some(far_ahead));
+        assert!(!window.is_used(2));
+        assert!(window.is_used(far_ahead));
     }
 
     #[test]

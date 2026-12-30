@@ -2,7 +2,12 @@
 # Kernel-level end-to-end test on Linux: two daemons, two TAP devices,
 # one underlay on the loopback, and pings across the overlay. A second
 # pair runs two networks per daemon process, one over the IPv6
-# loopback and one over the IPv4 loopback. A final trio checks
+# loopback and one over the IPv4 loopback. A giant-mode pair measures
+# a TCP transfer under a reordering underlay: the loopback's netem
+# holds each burst and releases a share early, the reassembly ring
+# delivers the frames in completion order, and the retransmitted
+# share of the overlay's TCP segments is the number that decides
+# whether a delivery hold is worth its delay. A final trio checks
 # asymmetric visibility: a hub reaches two spokes, and each spoke sees
 # only the hub and never the other spoke.
 #
@@ -64,6 +69,9 @@ cleanup() {
     for pid in "${DAEMON_PIDS[@]:-}"; do
         kill "$pid" 2>/dev/null || true
     done
+    if [ -n "${RESTORE_QDISC:-}" ]; then
+        tc qdisc del dev lo root 2>/dev/null || true
+    fi
     if [ -n "$RESTORE_ICMP_ECHO" ]; then
         sysctl -q -w net.ipv4.icmp_echo_ignore_all=1
     fi
@@ -507,6 +515,93 @@ PYGIANT
 )
 echo "$TRANSFER" | grep -q "^$((2 * 1024 * 1024))$" \
     || fail "the giant TCP transfer lost bytes: $TRANSFER"
+
+# The reorder measurement: the same transfer under a reordering
+# underlay. The qdisc on the loopback holds each burst-sized UDP-GSO
+# datagram a millisecond and releases a share of them early, so the
+# bursts arrive out of wire order; the reassembly ring delivers the
+# frames in completion order, and what the TCP above the overlay
+# makes of the inversion is the number this prints -- the retransmitted
+# share of the segments the overlay sent. A share near zero means the
+# reordering window of RFC 8985 absorbs the inversion and a delivery
+# hold would buy nothing; a high one means the hold is worth its
+# delay. The transfer itself must still arrive intact.
+giant_transfer() {
+    size=$1
+    port=$2
+    python3 /dev/stdin "$size" "$port" <<'PYREORDER' || true
+import socket
+import sys
+import threading
+import time
+
+size = int(sys.argv[1])
+port = int(sys.argv[2])
+result = {}
+
+def serve():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+        server.bind(("192.0.2.14", port))
+        server.listen(1)
+        server.settimeout(60)
+        conn, _ = server.accept()
+        conn.settimeout(60)
+        total = 0
+        while True:
+            chunk = conn.recv(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+        result["total"] = total
+
+thread = threading.Thread(target=serve)
+thread.start()
+started = time.monotonic()
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client:
+    client.settimeout(60)
+    client.connect(("192.0.2.14", port))
+    payload = bytes(65536)
+    sent = 0
+    while sent < size:
+        sent += client.send(payload)
+thread.join(90)
+result["seconds"] = time.monotonic() - started
+print(result.get("total", 0))
+print("%.2f" % result.get("seconds", 0.0))
+PYREORDER
+}
+
+# The kernel's TCP counters of this namespace: retransmitted segments
+# and sent segments, the two lines of /proc/net/snmp's Tcp entry.
+tcp_retrans_out() {
+    awk '/^Tcp:/ {print $13, $12}' /proc/net/snmp | tail -1
+}
+
+REORDER_SIZE=$((64 * 1024 * 1024))
+port=9201
+for percent in 25 50; do
+    tc qdisc add dev lo root netem delay 1ms reorder "$percent"% 50% \
+        || fail "tc could not shape the loopback; is netem available?"
+    RESTORE_QDISC=1
+    before=$(tcp_retrans_out)
+    OUTCOME=$(giant_transfer "$REORDER_SIZE" "$port")
+    port=$((port + 1))
+    after=$(tcp_retrans_out)
+    tc qdisc del dev lo root
+    RESTORE_QDISC=
+    received=$(printf '%s\n' "$OUTCOME" | sed -n 1p)
+    seconds=$(printf '%s\n' "$OUTCOME" | sed -n 2p)
+    retrans=$(( $(printf '%s' "$after" | cut -d' ' -f1) \
+        - $(printf '%s' "$before" | cut -d' ' -f1) ))
+    sent=$(( $(printf '%s' "$after" | cut -d' ' -f2) \
+        - $(printf '%s' "$before" | cut -d' ' -f2) ))
+    share=$(python3 -c "print(f'{100.0 * $retrans / $sent:.2f}' if $sent else '0.00')")
+    echo "scripts/e2e-tap.sh: reorder $percent%: $received of $REORDER_SIZE bytes in ${seconds}s, $retrans of $sent TCP segments retransmitted (${share}%)"
+    [ "$received" = "$REORDER_SIZE" ] \
+        || fail "the giant TCP transfer lost bytes under ${percent}% reorder: $received"
+    python3 -c "import sys; sys.exit(0 if float('$share') < 50.0 else 1)" \
+        || fail "the overlay TCP retransmitted ${share}% of its segments under ${percent}% reorder: the inversion is past absorbing"
+done
 
 # A final trio checks asymmetric peer visibility: the hub configured
 # with both spokes reaches both, each spoke configured only with the

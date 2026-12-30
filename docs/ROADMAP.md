@@ -29,6 +29,18 @@ not scheduled; `docs/STATUS.md` records what is implemented.
   without the merge costs a receive event per segment; a probe the
   peers exchange at handshake would measure the path in use, and a
   refusal could fall the network back to the split.
+- **Carry the handshake below the wire budget.** The initiation and
+  the response of the hybrid key agreement each span about 1.3 KB on
+  the wire — past the path budget an underlay MTU at the IPv6 minimum
+  of 1280 bytes (RFC 8200 section 5) leaves. The sender's transport
+  segments them with UDP GSO like any oversized datagram, and a
+  receiver whose path merges nothing sees halves no parser accepts,
+  so the session never comes up; the data plane crosses such a path
+  fine, because the burst form never depends on the merge. The
+  control plane needs the same independence: a fragmentation of the
+  control messages the receiver reassembles, or a handshake that
+  fits the budget. The loss benchmark of `crates/mlan/benches/loss.rs`
+  found this on its 1280-byte cells.
 - **Path MTU adaptation.** Derive the overlay MTU from the observed
   path MTU rather than the configured assumption.
 - **Receive-window resynchronization.** A loss burst wider than the
@@ -36,21 +48,29 @@ not scheduled; `docs/STATUS.md` records what is implemented.
   next rekey; a resynchronization probe on total candidate failure
   would close the gap. WireGuard shares the behaviour, and the
   periodic rekey bounds the outage.
+- **An idle keepalive option.** A session refreshes its NAT binding
+  with the periodic handshake, but a peer behind a NAT with no
+  session sends nothing: its binding expires, and the peer that
+  wants to reach it waits for its next outbound frame. An optional
+  rate-limited initiation on an idle sessionless peer — the
+  persistent keepalive of the WireGuard configuration — would hold
+  the binding for a spoke that only receives.
+- **DSCP passthrough to the underlay.** The underlay datagram leaves
+  its type-of-service byte at zero, so the DSCP marking of the
+  encapsulated IPv4 or IPv6 packet dies at the tunnel. Copying the
+  inner marking onto the outer datagram — one field of the send
+  controls the transport layer already builds — lets a QoS domain on
+  the path see the flow's class; WireGuard carries its inner marking
+  the same way.
 
 ## Giant-path coding
 
-- **In-order delivery of completed bursts.** The reassembly ring
-  delivers frames in completion order, and the counter window's
-  backward span bounds how far behind a late burst still opens —
-  plain packets interleaved with giant ones advance the highest and
-  narrow that span below the window count. A bounded hold that
-  delivers completed bursts in seal order would keep the counter
-  guess monotone for burst traffic; whether the inversion the ring
-  leaves behind measurably hurts upper layers decides the item.
-- **Correlated-loss benchmarks.** The scheme thresholds rest on an
-  independent per-segment loss rate; real paths lose segments in
-  bursts — queue drops, link flaps — where a contiguous block is
-  what the parity deterministically recovers. Benchmarks with
-  netem loss correlation, underlay MTUs below 1500 where the striped
-  scheme carries frames the two-parity one cannot fit, and longer
-  TCP runs would put numbers the thresholds can follow.
+- **Pacing a burst's segments.** One UDP-GSO send pushes up to
+  sixty-four path-MTU datagrams back to back, and a shallow queue at
+  a rate step-down — the home router of a wide-area path, the
+  active queue management on it — drops the tail of the burst: a
+  contiguous loss block the parity then eats, on a path whose loss
+  rate the sender chose none of. A measurement against a shaped
+  bottleneck, then a pacing that spaces the segments of one burst
+  across its own serialisation time, would trade a sliver of latency
+  for the arrival spacing the queue needs.

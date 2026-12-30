@@ -22,7 +22,10 @@ plans.
   accepted: the candidate walk skips them, so a reordered packet pays
   attempts only for the counters the session has not delivered, and
   a re-delivered duplicate fails every candidate and is dropped —
-  the window never tests a used nonce twice.
+  the window never tests a used nonce twice. The burst path carries
+  its counter in the burst id, so a reassembled burst opens in one
+  attempt however far behind the interleaved traffic of its session
+  it completes; the walk and its window serve the plain packets.
 - Proxy ARP and proxy NDP answered from the handshake-declared
   neighbour cache; permanent kernel neighbour entries.
 - Broadcast and multicast frames other than neighbour discovery, in a
@@ -140,8 +143,11 @@ plans.
 - A local overlay benchmark against the kernel tunnels, WireGuard, and
   the copy baseline (`scripts/bench.sh`), criterion micro benchmarks
   of the seal and open paths, a criterion benchmark of the daemon path
-  over loopback UDP sockets and mock interfaces, and the daily
-  workflow that runs the first two.
+  over loopback UDP sockets and mock interfaces, a seeded loss
+  benchmark of the same drive loops through a userspace wire that
+  drops burst segments independently, with the decision-repeat
+  correlation of netem, or in contiguous runs, and the daily workflow
+  that runs them.
 
 ## Platform support
 
