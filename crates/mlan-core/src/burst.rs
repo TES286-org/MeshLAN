@@ -27,8 +27,9 @@
 //! with XOR-only decoding over the bulk of each chunk. The short tail
 //! of a chunk below the array's row boundary is covered by a
 //! two-parity Reed-Solomon code over GF(256), so the group covers the
-//! whole chunk. Both EVENODD groups share one XOR pass over the data
-//! and no per-byte multiply outside the small tail.
+//! whole chunk. The encode walks every data chunk once, folding each
+//! block into both parities and into the adjuster the missing diagonal
+//! needs, so no per-byte multiply runs outside the small tail.
 //!
 //! At a per-segment loss rate of one percent, the binomial probability
 //! of more erasures than the parity count is below one percent for
@@ -486,6 +487,36 @@ const fn gf_tables() -> ([u8; 512], [u8; 256]) {
 /// The GF(256) tables, built at compile time.
 const GF_TABLES: ([u8; 512], [u8; 256]) = gf_tables();
 
+/// The most a tail weight reaches: the largest EVENODD group carries
+/// forty-two data columns, and column `local` weights its tail by
+/// `local + 1`.
+const MAX_TAIL_WEIGHT: usize = EVENODD_MAX_DATA_CHUNKS;
+
+/// The GF(256) multiplication tables the tail code reads, one per
+/// column weight, built at compile time from the field tables. A
+/// weighted tail byte costs one lookup instead of a logarithm pair
+/// and a branch.
+#[allow(clippy::cast_lossless)]
+const fn tail_weight_tables() -> [[u8; 256]; MAX_TAIL_WEIGHT] {
+    let (exp, log) = GF_TABLES;
+    let mut tables = [[0u8; 256]; MAX_TAIL_WEIGHT];
+    let mut weight = 1usize;
+    while weight <= MAX_TAIL_WEIGHT {
+        let log_weight = log[weight] as usize;
+        let mut byte = 1usize;
+        while byte < 256 {
+            // Zero times anything stays zero; the tables hold it so.
+            tables[weight - 1][byte] = exp[log_weight + log[byte] as usize];
+            byte += 1;
+        }
+        weight += 1;
+    }
+    tables
+}
+
+/// The per-weight tail multiplication tables, built at compile time.
+const TAIL_TABLES: [[u8; 256]; MAX_TAIL_WEIGHT] = tail_weight_tables();
+
 /// Multiply two elements of GF(256).
 fn gf_mul(a: u8, b: u8) -> u8 {
     if a == 0 || b == 0 {
@@ -503,32 +534,61 @@ fn gf_inv(a: u8) -> u8 {
     exp[255 - usize::from(log[a as usize])]
 }
 
-/// XOR `src` into `dst`, stopping at the shorter slice.
+/// The width the parity XOR helpers move at once: one `u64` word,
+/// which no platform the project builds on aligns, carries eight bytes
+/// per load.
+const WORD: usize = 8;
+
+/// XOR `src` into `dst`, stopping at the shorter slice, one word at a
+/// time with a byte tail. The parity paths are the cost a giant
+/// frame's sender pays, so the helper moves the memory in words.
 fn xor_into(dst: &mut [u8], src: &[u8]) {
-    for (target, byte) in dst.iter_mut().zip(src) {
+    let bytes = dst.len().min(src.len());
+    let whole = bytes - bytes % WORD;
+    let (dst_words, _) = dst[..whole].as_chunks_mut::<WORD>();
+    let (src_words, _) = src[..whole].as_chunks::<WORD>();
+    for (target, source) in dst_words.iter_mut().zip(src_words) {
+        let value = u64::from_le_bytes(*source) ^ u64::from_le_bytes(*target);
+        *target = value.to_le_bytes();
+    }
+    for (target, byte) in dst[whole..bytes].iter_mut().zip(&src[whole..bytes]) {
         *target ^= *byte;
     }
 }
 
-/// A slice of `len` bytes of data chunk `chunk_index` starting at
-/// `offset`, clamped to the sealed packet's end and padded implicitly
-/// with zeros by its shorter length.
-fn chunk_part(
-    sealed: &[u8],
-    chunk_len: usize,
-    chunk_index: usize,
-    offset: usize,
-    len: usize,
-) -> &[u8] {
-    if offset >= chunk_len {
-        return &[];
+/// XOR `src` into both `first` and `second`, stopping at the shortest
+/// slice: one read of the source serves two parity destinations.
+fn xor_into_both(first: &mut [u8], second: &mut [u8], src: &[u8]) {
+    let bytes = first.len().min(second.len()).min(src.len());
+    let whole = bytes - bytes % WORD;
+    let (first_words, _) = first[..whole].as_chunks_mut::<WORD>();
+    let (second_words, _) = second[..whole].as_chunks_mut::<WORD>();
+    let (source_words, _) = src[..whole].as_chunks::<WORD>();
+    for ((first_word, second_word), source) in first_words
+        .iter_mut()
+        .zip(second_words.iter_mut())
+        .zip(source_words)
+    {
+        let value = u64::from_le_bytes(*source);
+        *first_word = (u64::from_le_bytes(*first_word) ^ value).to_le_bytes();
+        *second_word = (u64::from_le_bytes(*second_word) ^ value).to_le_bytes();
     }
-    let chunk_start = chunk_index * chunk_len;
-    let start = chunk_start + offset;
-    if start >= sealed.len() {
-        return &[];
+    let tails = first[whole..bytes]
+        .iter_mut()
+        .zip(second[whole..bytes].iter_mut())
+        .zip(&src[whole..bytes]);
+    for ((first_byte, second_byte), byte) in tails {
+        *first_byte ^= *byte;
+        *second_byte ^= *byte;
     }
-    let end = (start + len).min(chunk_start + chunk_len).min(sealed.len());
+}
+
+/// The data chunk at `index`, clamped to the sealed packet's end: the
+/// bytes past the end are implicitly zero, so a shorter chunk carries
+/// only the bytes it holds.
+fn chunk_slice(sealed: &[u8], chunk_len: usize, index: usize) -> &[u8] {
+    let start = (index * chunk_len).min(sealed.len());
+    let end = (start + chunk_len).min(sealed.len());
     &sealed[start..end]
 }
 
@@ -574,6 +634,14 @@ fn is_prime(n: usize) -> bool {
 /// The remaining tail bytes form one GF(256) symbol each under a
 /// two-parity systematic code: `P` is their XOR and `Q` weights
 /// column `j` by `j + 1`.
+///
+/// The pass over each data chunk is single and word-wide: a column's
+/// rows land on `q` in two straight runs — from `local * block`
+/// upward, and past the prime from zero — so one read of the source
+/// XORs into `p`, into both runs of `q`, and, for the one row on the
+/// missing diagonal, into the adjuster. The parity buffers arrive
+/// zeroed, so the adjuster can be broadcast into `q` after the pass
+/// instead of seeded before it.
 fn encode_evenodd_group(
     sealed: &[u8],
     scheme: u8,
@@ -588,61 +656,57 @@ fn encode_evenodd_group(
     let rows = prime - 1;
     let block = chunk_len / rows;
     let logical = block * rows;
-    let tail = chunk_len - logical;
-    p.fill(0);
-    q.fill(0);
 
-    // Row parity is the plain XOR of the padded data chunks.
+    // The adjuster: the XOR of the blocks on the missing diagonal
+    // `prime - 1`. Column zero's block there is the imaginary row
+    // `prime - 1`, so the columns past zero carry it alone.
+    let mut adjuster = vec![0u8; block];
     for local in 0..group_data {
         let index = group_chunk_index(scheme, group, local);
-        xor_into(p, chunk_part(sealed, chunk_len, index, 0, chunk_len));
+        let chunk = chunk_slice(sealed, chunk_len, index);
+        // The rows this column lands on `q`: `a_rows` of them straight
+        // from `local * block` upward, one on the missing diagonal,
+        // then `local - 1` of them straight from zero. Column zero
+        // skips the missing diagonal — its row there is imaginary —
+        // and keeps every row in the first run.
+        let b_rows = local.saturating_sub(1);
+        let a_rows = rows - b_rows - usize::from(local > 0);
+        let a_len = (a_rows * block).min(chunk.len());
+        xor_into_both(
+            &mut p[..a_len],
+            &mut q[local * block..local * block + a_len],
+            &chunk[..a_len],
+        );
+        if local > 0 {
+            let start = a_rows * block;
+            let end = (start + block).min(chunk.len());
+            // The missing-diagonal block: `p` takes it like any row,
+            // and the adjuster takes it for the broadcast.
+            xor_into_both(&mut p[start..end], &mut adjuster, &chunk[start..end]);
+        }
+        let b_start = (a_rows + 1) * block;
+        let b_len = (b_rows * block).min(chunk.len().saturating_sub(b_start));
+        if b_len > 0 {
+            xor_into_both(
+                &mut p[b_start..b_start + b_len],
+                &mut q[..b_len],
+                &chunk[b_start..b_start + b_len],
+            );
+        }
+        // The tail bytes past the row array: `p` takes their plain XOR,
+        // and `q` takes their weight, which column `local` fixes at
+        // `local + 1`.
+        for (x, &byte) in chunk.get(logical..).unwrap_or(&[]).iter().enumerate() {
+            p[logical + x] ^= byte;
+            q[logical + x] ^= TAIL_TABLES[local][usize::from(byte)];
+        }
     }
 
+    // The adjuster enters every stored diagonal, so it is XORed into
+    // every row of `q` after the pass.
     if block > 0 {
-        // The adjuster is the XOR of the blocks on the missing
-        // diagonal `p - 1`; each data column has exactly one block
-        // there except column zero, whose missing-diagonal row is the
-        // imaginary row `p - 1`.
-        let mut adjuster = vec![0u8; block];
-        for local in 0..group_data {
-            let missing_row = (prime - 1 + prime - (local % prime)) % prime;
-            if missing_row < rows {
-                let index = group_chunk_index(scheme, group, local);
-                let part = chunk_part(sealed, chunk_len, index, missing_row * block, block);
-                xor_into(&mut adjuster, part);
-            }
-        }
-        for row in 0..rows {
-            q[row * block..(row + 1) * block].copy_from_slice(&adjuster);
-        }
-        // Every block on a stored diagonal enters that diagonal's Q
-        // row; the missing diagonal's blocks are already folded in
-        // through the adjuster.
-        for local in 0..group_data {
-            let index = group_chunk_index(scheme, group, local);
-            for row in 0..rows {
-                let part = chunk_part(sealed, chunk_len, index, row * block, block);
-                if part.is_empty() {
-                    continue;
-                }
-                let diagonal = (row + local) % prime;
-                if diagonal < rows {
-                    let start = diagonal * block;
-                    xor_into(&mut q[start..start + block], part);
-                }
-            }
-        }
-    }
-
-    if tail > 0 {
-        for local in 0..group_data {
-            let index = group_chunk_index(scheme, group, local);
-            let weight =
-                u8::try_from(local + 1).expect("a group column weight fits a nonzero byte");
-            let part = chunk_part(sealed, chunk_len, index, logical, tail);
-            for (x, &byte) in part.iter().enumerate() {
-                q[logical + x] ^= gf_mul(weight, byte);
-            }
+        for q_row in q[..logical].chunks_exact_mut(block) {
+            xor_into(q_row, &adjuster);
         }
     }
 }
@@ -1543,6 +1607,131 @@ mod tests {
                 Some(sealed.as_slice()),
                 "contiguous loss at wire position {start}"
             );
+        }
+    }
+
+    #[test]
+    fn the_tail_tables_agree_with_the_field_multiply() {
+        // One lookup per weighted tail byte replaces the logarithm
+        // pair; the tables must hold exactly what `gf_mul` computes.
+        for weight in 1..=u8::try_from(MAX_TAIL_WEIGHT).expect("the weight fits a byte") {
+            for byte in 0..=u8::MAX {
+                assert_eq!(
+                    TAIL_TABLES[usize::from(weight) - 1][usize::from(byte)],
+                    gf_mul(weight, byte),
+                    "weight {weight} times byte {byte}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_parity_segments_match_their_formulas() {
+        // The single-pass encode and the parity formulas of
+        // `docs/PROTOCOL.md` must agree byte for byte: a slow
+        // block-by-block walk computes `P`, the adjuster, `Q`, and the
+        // GF(256) tail on its own, over one striped burst with a full
+        // tail and one single-group burst whose last chunk is clamped.
+        let stride = 1000u16;
+        let chunk_len = usize::from(stride) - HEADER_LEN;
+        for len in [46 * chunk_len, 30 * chunk_len + 7] {
+            let sealed = pattern(len);
+            let layout = layout(len, stride).expect("the layout");
+            let burst = build(&key(), &sealed, stride, 5).expect("the burst");
+            let stride_len = usize::from(stride);
+            for group in 0..group_count(layout.scheme) {
+                let group_data = group_data_count(layout.scheme, layout.data_count, group);
+                let prime = prime_for_columns(group_data);
+                let rows = prime - 1;
+                let block = chunk_len / rows;
+                let logical = block * rows;
+                let tail = chunk_len - logical;
+
+                // The padded data columns of the group, in local order.
+                let columns: Vec<Vec<u8>> = (0..group_data)
+                    .map(|local| {
+                        let index = group_chunk_index(layout.scheme, group, local);
+                        let start = index * chunk_len;
+                        let mut column = vec![0u8; chunk_len];
+                        let end = (start + chunk_len).min(sealed.len());
+                        column[..end - start].copy_from_slice(&sealed[start..end]);
+                        column
+                    })
+                    .collect();
+
+                // `P`: the XOR of every padded data chunk.
+                let mut ref_p = vec![0u8; chunk_len];
+                for column in &columns {
+                    for (target, &byte) in ref_p.iter_mut().zip(column) {
+                        *target ^= byte;
+                    }
+                }
+
+                // The adjuster: the blocks on the missing diagonal of
+                // the columns past zero.
+                let mut adjuster = vec![0u8; block];
+                for (local, column) in columns.iter().enumerate().skip(1) {
+                    let missing_row = prime - 1 - local;
+                    for (target, &byte) in adjuster
+                        .iter_mut()
+                        .zip(&column[missing_row * block..(missing_row + 1) * block])
+                    {
+                        *target ^= byte;
+                    }
+                }
+
+                // `Q`: the adjuster broadcast into every stored
+                // diagonal, with the matching block of every column.
+                let mut ref_q = vec![0u8; chunk_len];
+                for diagonal in 0..rows {
+                    let mut row = adjuster.clone();
+                    for (local, column) in columns.iter().enumerate() {
+                        let source_row = (diagonal + prime - local) % prime;
+                        if source_row < rows {
+                            for (target, &byte) in row
+                                .iter_mut()
+                                .zip(&column[source_row * block..(source_row + 1) * block])
+                            {
+                                *target ^= byte;
+                            }
+                        }
+                    }
+                    ref_q[diagonal * block..(diagonal + 1) * block].copy_from_slice(&row);
+                }
+
+                // The tail: `P` holds the plain XOR, `Q` the weighted
+                // sum under `gf_mul`, which the tables under test do
+                // not serve here.
+                for x in 0..tail {
+                    let mut p_byte = 0u8;
+                    let mut q_byte = 0u8;
+                    for (local, column) in columns.iter().enumerate() {
+                        let byte = column[logical + x];
+                        p_byte ^= byte;
+                        let weight = u8::try_from(local + 1).expect("a column weight fits a byte");
+                        q_byte ^= gf_mul(weight, byte);
+                    }
+                    ref_p[logical + x] = p_byte;
+                    ref_q[logical + x] = q_byte;
+                }
+
+                let p_slot =
+                    parity_slot(layout.scheme, group, 0).expect("the group has a P parity");
+                let q_slot =
+                    parity_slot(layout.scheme, group, 1).expect("the group has a Q parity");
+                let p = &burst[p_slot * stride_len + HEADER_LEN..][..chunk_len];
+                let q = &burst[q_slot * stride_len + HEADER_LEN..][..chunk_len];
+                assert_eq!(
+                    p,
+                    ref_p.as_slice(),
+                    "the row parity of group {group} at {len} bytes"
+                );
+                assert_eq!(
+                    q,
+                    ref_q.as_slice(),
+                    "the diagonal parity of group {group} at {len} bytes"
+                );
+            }
         }
     }
 
