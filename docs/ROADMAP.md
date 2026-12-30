@@ -75,8 +75,10 @@ not scheduled; `docs/STATUS.md` records what is implemented.
   order would restore it at the cost of the hold's delay; whether
   the inversion measurably hurts a TCP stream — spurious
   retransmissions past the reordering window of RFC 8985 — decides
-  the item, and a kernel TCP run under reordering is the
-  measurement that answers.
+  the item. The kernel end-to-end test measures it: `scripts/e2e-tap.sh`
+  runs its giant-mode TCP transfer under a reordering netem on the
+  underlay and prints the retransmitted share of the overlay's
+  segments.
 - **Pacing a burst's segments.** One UDP-GSO send pushes up to
   sixty-four path-MTU datagrams back to back, and a shallow queue at
   a rate step-down — the home router of a wide-area path, the

@@ -24,6 +24,12 @@ versioning.
 
 ### Added
 
+- A reorder measurement in the kernel end-to-end test: the giant-mode
+  TCP transfer runs under a reordering netem on the underlay — the
+  loopback holds each burst and releases a share early — and the
+  script prints the retransmitted share of the overlay's TCP
+  segments, the number that decides whether a delivery hold for
+  completed bursts is worth its delay.
 - A loss-path benchmark (`cargo bench -p mlan --bench loss`): two
   complete daemon loops over loopback UDP through a seeded userspace
   wire that drops each segment of the burst form under a chosen loss
