@@ -117,6 +117,8 @@ may lose its first echo request while the session comes up.
 - `docs/ARCHITECTURE.md` — how the crates and processes fit together
 - `docs/CONFIGURATION.md` — file and command-line reference
 - `docs/BENCHMARKS.md` — how MeshLAN is measured and against what
+- `docs/PERFORMANCE.md` — where the cost sits, what real paths do,
+  and the optimization avenues
 - `docs/SECURITY.md` — threat model and deliberate limitations
 - `docs/STATUS.md` — what is implemented
 - `docs/ROADMAP.md` — what is planned
