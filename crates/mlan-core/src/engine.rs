@@ -86,14 +86,53 @@ const DATA_PENALTY_PERIOD: Duration = Duration::from_secs(1);
 /// burst would exceed it.
 pub const MAX_OPEN_BURSTS: usize = 16;
 
-/// How long one burst's decode window stays open, from the first
-/// segment of the burst that arrived. Within the grace a straggler of
-/// the burst fills its window; past it the window releases its memory
-/// and the burst's late segments die as stale. The bound covers the
-/// reordering delay paths show between the segments of one burst —
-/// load-balanced underlays and shaped links run it in the low
-/// milliseconds.
-pub const REASSEMBLY_GRACE: Duration = Duration::from_millis(5);
+/// How long one burst's decode window tolerates silence, from the last
+/// segment of the burst that arrived: each arriving segment renews the
+/// window, so a reordering path that spreads a burst's segments over
+/// longer than the grace still reassembles the burst while the gaps
+/// between arriving segments stay below it. Once the path falls silent
+/// the window releases its memory and the burst's late segments die as
+/// stale. Real paths keep the gaps in the low milliseconds.
+pub const REASSEMBLY_GRACE: Duration = Duration::from_millis(20);
+
+/// How long one burst's decode window may stay open in total, from the
+/// first segment of the burst that arrived, however often the burst's
+/// stragglers renew it. The span bounds a peer that drips segments of a
+/// burst it never completes — a leak the per-arrival renewal would
+/// otherwise keep alive — while standing far above the delay spread a
+/// real path shows between the segments of one burst.
+pub const REASSEMBLY_SPAN: Duration = Duration::from_secs(1);
+
+/// How far behind the newest burst id a segment may still open a
+/// window. A burst whose every segment arrives behind a newer burst —
+/// reordering that delays a whole burst past its successors —
+/// reassembles within the distance; a burst further behind belongs to
+/// traffic too old for its stragglers to matter. The distance counts
+/// the id space a reorder delay can spread traffic over — the burst id
+/// names the sealed counter, which advances with every packet the
+/// session sends, so a path that delays a burst behind a full rate of
+/// plain traffic moves its id one counter per packet. The window count
+/// and the byte budget hold the memory whatever the distance.
+pub const STALE_REOPEN_DISTANCE: u32 = (1 << 14) - 1;
+
+/// The slots of the direct-mapped memory of reassembled burst ids: one
+/// slot per residue of the id modulo the slot count, each holding the
+/// id of the last burst that reassembled at that residue. The count is
+/// one more than the stale distance, so the ids a segment may still
+/// reopen — the stale distance behind the newest, plus the newest
+/// itself — map one to one onto the slots, and the slot a completed id
+/// holds is overwritten only by a burst at least the count ahead, by
+/// which point the completed id sits outside the distance and reopens
+/// nothing anyway. A duplicate of a reassembled burst therefore finds
+/// its id remembered whatever else completes around it, and the
+/// re-delivery the ring refuses covers a completed burst the way the
+/// counter window's bitmap covers a plain packet. The relation between
+/// the two constants is a test, not a type.
+const COMPLETED_SLOTS: usize = 1 << 14;
+
+/// The residue a burst id maps its completed-memory slot to: the stale
+/// distance, which masks the id to the slot count.
+const COMPLETED_SLOT_MASK: u32 = STALE_REOPEN_DISTANCE;
 
 /// The most bytes the open windows of one peer hold. Each window is
 /// accounted at its worst case — every data chunk and parity segment
@@ -1005,10 +1044,11 @@ impl Engine {
     /// other runs the loss split the burst into, for the stragglers a
     /// reordering path delivers late, and for the bounds or the grace
     /// to retire it. A run of an older burst id fills the older
-    /// burst's window while it stays open; a burst id that names no
-    /// window and is not newer than the newest id seen — a duplicate
-    /// of a completed burst, or a straggler of a window the bounds or
-    /// the grace retired — stores nothing.
+    /// burst's window while it stays open, and reopens one when the id
+    /// sits within the stale distance of the newest — a burst
+    /// reordering delayed past its successors reassembles through a
+    /// window of its own. Only the duplicate of a reassembled burst
+    /// and the straggler of a burst too far behind store nothing.
     fn on_burst_datagram(&mut self, idx: usize, now: Instant, bytes: &mut [u8]) -> BurstOutcome {
         let Some(session) = self.peers[idx].session.as_ref() else {
             return BurstOutcome::NotABurst;
@@ -1573,33 +1613,64 @@ enum BurstOutcome {
 /// unfinished bursts, keyed by burst id, bounded in count and bytes
 /// and released by the reassembly grace.
 ///
-/// A newer burst id opens a window without closing the older ones, so
-/// a straggler of an older burst — a segment the underlay delivered
-/// after the newer burst's first segment — fills the window it belongs
-/// to instead of dying at a burst boundary. The ring is bounded: the
-/// oldest window leaves when the count or the byte budget would
-/// overflow, and every window leaves once the grace elapses. A burst
-/// id that names no open window and is not newer than the newest id
-/// seen — a duplicate of a completed burst, or the straggler of an
-/// expired or evicted window — never opens one.
-#[derive(Debug, Default)]
+/// A burst id that names no open window still opens one when the id is
+/// newer than the newest id seen — the ordinary case — or when it sits
+/// within `STALE_REOPEN_DISTANCE` behind the newest: reordering can
+/// delay a whole burst past its successors, and a burst whose every
+/// segment arrives late reassembles only through a window of its own.
+/// Only the duplicate of a reassembled burst — an id the completed
+/// memory holds — and the straggler of a burst too far behind store
+/// nothing. The ring is bounded either way: the oldest window leaves
+/// when the count or the byte budget would overflow, every window
+/// leaves once its grace — renewed by each arriving segment — runs
+/// out, and no window outlives the span.
 struct BurstWindow {
     /// The newest burst id of the session seen so far. It stays after
     /// its burst completed, so a duplicate cannot reopen a window.
     newest_id: Option<u32>,
-    /// The open windows, oldest burst first. Only a newer id opens a
-    /// window, so windows join the back in burst id order and the
-    /// front holds the oldest.
+    /// The open windows, oldest opened first. A newer id opens a
+    /// window at the back, and a stale id reopens one beside it, so
+    /// the front holds the window the bounds evict first.
     windows: VecDeque<OpenBurst>,
     /// The bytes the open windows hold, each at its worst case.
     bytes: usize,
+    /// The ids of the bursts this window reassembled, direct-mapped
+    /// by the residue the `COMPLETED_SLOTS` documentation states:
+    /// the duplicate of a completed burst finds its id here, whatever
+    /// else completes around it, until the id leaves the stale
+    /// distance. The slots are one more than the stale distance and
+    /// the mask keeps the index inside, and each slot holds the id
+    /// plus one, so the zeroed slot holds none.
+    completed: Box<[u32]>,
 }
 
-/// One unfinished burst under reassembly, with the moment its window
-/// opened.
+impl Default for BurstWindow {
+    fn default() -> Self {
+        BurstWindow {
+            newest_id: None,
+            windows: VecDeque::new(),
+            bytes: 0,
+            completed: vec![0; COMPLETED_SLOTS].into_boxed_slice(),
+        }
+    }
+}
+
+impl std::fmt::Debug for BurstWindow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BurstWindow")
+            .field("newest_id", &self.newest_id)
+            .field("windows", &self.windows.len())
+            .field("bytes", &self.bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One unfinished burst under reassembly, with the moments its window
+/// opened and its last segment arrived.
 #[derive(Debug)]
 struct OpenBurst {
     opened: Instant,
+    last_arrival: Instant,
     assembly: BurstAssembly,
 }
 
@@ -1612,28 +1683,46 @@ fn window_bytes(facts: &burst::BurstFacts) -> usize {
 }
 
 impl BurstWindow {
-    /// Forget every window and the newest id: used when a fresh
-    /// session replaces the current one.
+    /// Forget every window, the newest id, and the completed memory:
+    /// used when a fresh session replaces the current one.
     fn clear(&mut self) {
         self.newest_id = None;
         self.windows.clear();
         self.bytes = 0;
+        self.completed.fill(0);
     }
 
-    /// Release the windows whose grace elapsed. The front holds the
-    /// oldest burst, so the scan stops at the first window still
-    /// young.
+    /// Release the windows the grace or the span retired. The grace
+    /// runs from each window's last arriving segment, so a window the
+    /// path still feeds stays open however long the stragglers spread;
+    /// the span bounds every window from its opening however chatty
+    /// its stragglers are. A released window leaves its bytes behind,
+    /// and the burst's later segments answer to the open policy above.
     fn prune_expired(&mut self, now: Instant) {
-        while let Some(&OpenBurst { opened, .. }) = self.windows.front() {
-            if now.duration_since(opened) <= REASSEMBLY_GRACE {
-                return;
+        let mut index = 0;
+        while index < self.windows.len() {
+            let expired = {
+                let window = &self.windows[index];
+                now.duration_since(window.last_arrival) > REASSEMBLY_GRACE
+                    || now.duration_since(window.opened) > REASSEMBLY_SPAN
+            };
+            if !expired {
+                index += 1;
+                continue;
             }
-            let expired = self.windows.pop_front().expect("the front was checked");
-            self.bytes -= window_bytes(&expired.assembly.facts);
-            debug!(
-                id = expired.assembly.facts.id,
-                "drop: reassembly grace elapsed on an incomplete burst"
-            );
+            let gone = self.windows.remove(index).expect("the window was checked");
+            self.bytes -= window_bytes(&gone.assembly.facts);
+            if now.duration_since(gone.opened) > REASSEMBLY_SPAN {
+                debug!(
+                    id = gone.assembly.facts.id,
+                    "drop: reassembly span elapsed on an incomplete burst"
+                );
+            } else {
+                debug!(
+                    id = gone.assembly.facts.id,
+                    "drop: reassembly grace elapsed on an incomplete burst"
+                );
+            }
         }
     }
 
@@ -1656,39 +1745,66 @@ impl BurstWindow {
         self.bytes += budget;
         self.windows.push_back(OpenBurst {
             opened: now,
+            last_arrival: now,
             assembly: BurstAssembly::new(*facts),
         });
     }
 
     /// Store one verified chunk of a run. A run of a burst an open
-    /// window holds joins it; a run of a newer burst id opens a fresh
-    /// window; anything else — an older id, or the id of a burst that
-    /// completed, expired, or was evicted — is a stale straggler and
-    /// stores nothing.
+    /// window holds joins it and renews it; a run of a newer burst id
+    /// opens a fresh window; a run of an older id within the stale
+    /// distance — a burst reordering delayed past its successors, or
+    /// one whose window the bounds retired before its later segments
+    /// arrived — opens one too, without moving the newest id, unless
+    /// the id names a reassembled burst. The duplicate of a
+    /// completed burst, and anything further behind, stores nothing.
     fn ingest(&mut self, facts: &burst::BurstFacts, index: u8, chunk: &[u8], now: Instant) {
         let window = if let Some(window) = self
             .windows
             .iter_mut()
             .find(|window| window.assembly.facts == *facts)
         {
+            window.last_arrival = now;
             window
-        } else {
-            let newer = self
-                .newest_id
-                .is_none_or(|newest| burst_id_is_newer(facts.id, newest));
-            if !newer {
-                return;
-            }
+        } else if self
+            .newest_id
+            .is_none_or(|newest| burst_id_is_newer(facts.id, newest))
+        {
             self.newest_id = Some(facts.id);
             self.open(facts, now);
             self.windows.back_mut().expect("the window just opened")
+        } else if self
+            .newest_id
+            .is_some_and(|newest| newest.wrapping_sub(facts.id) <= STALE_REOPEN_DISTANCE)
+        {
+            // The completed memory holds every id a segment may still
+            // reopen — the slot count and the stale distance agree — so
+            // a reassembled burst never reaches the open, whatever else
+            // completed around it.
+            let slot = (facts.id & COMPLETED_SLOT_MASK) as usize;
+            if self.completed[slot] == facts.id.wrapping_add(1) {
+                debug!(
+                    id = facts.id,
+                    "drop: segment of an already reassembled burst"
+                );
+                return;
+            }
+            self.open(facts, now);
+            self.windows.back_mut().expect("the window just opened")
+        } else {
+            debug!(
+                id = facts.id,
+                "drop: segment of a burst too far behind the newest"
+            );
+            return;
         };
         window.assembly.store(index, chunk);
     }
 
     /// Take the window `facts` names when its stored chunks now
-    /// complete the sealed packet. A burst that names no window, or
-    /// one still missing chunks, returns nothing.
+    /// complete the sealed packet, remembering the id as reassembled.
+    /// A burst that names no window, or one still missing chunks,
+    /// returns nothing.
     fn take_complete(&mut self, facts: &burst::BurstFacts) -> Option<BurstAssembly> {
         let position = self
             .windows
@@ -1699,6 +1815,8 @@ impl BurstWindow {
         }
         let window = self.windows.remove(position)?;
         self.bytes -= window_bytes(&window.assembly.facts);
+        let slot = (window.assembly.facts.id & COMPLETED_SLOT_MASK) as usize;
+        self.completed[slot] = window.assembly.facts.id.wrapping_add(1);
         Some(window.assembly)
     }
 }
@@ -1839,8 +1957,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        burst_id_is_newer, window_bytes, BurstWindow, MAX_OPEN_BURSTS, REASSEMBLY_GRACE,
-        WINDOW_BYTE_BUDGET,
+        burst_id_is_newer, window_bytes, BurstWindow, COMPLETED_SLOTS, MAX_OPEN_BURSTS,
+        REASSEMBLY_GRACE, REASSEMBLY_SPAN, STALE_REOPEN_DISTANCE, WINDOW_BYTE_BUDGET,
     };
     use crate::burst::{self, BurstFacts};
 
@@ -1856,6 +1974,14 @@ mod tests {
         assert!(burst_id_is_newer((1 << 31) - 1, 0));
         assert!(!burst_id_is_newer(1 << 31, 0));
         assert!(!burst_id_is_newer((1 << 31) + 1, 0));
+    }
+
+    /// One millisecond short of the reassembly grace: the renewal
+    /// cadence the grace tests use, inside the grace by construction.
+    fn grace_step() -> Duration {
+        REASSEMBLY_GRACE
+            .checked_sub(Duration::from_millis(1))
+            .expect("the grace holds more than a millisecond")
     }
 
     /// The lawful facts of a burst of `sealed_len` bytes at `stride`,
@@ -1926,7 +2052,10 @@ mod tests {
     #[test]
     fn the_count_bound_evicts_the_oldest_window() {
         // One window more than the bound opens; the oldest burst
-        // leaves, and its stragglers can no longer complete it.
+        // leaves. Its re-delivered segments reopen a window within
+        // the stale distance, but the eviction released the first
+        // copies, so only what re-arrives reassembles — a straggler
+        // tail alone never completes the burst.
         let now = Instant::now();
         let mut window = BurstWindow::default();
         for id in 1..=u32::try_from(MAX_OPEN_BURSTS).expect("the bound fits an id") + 1 {
@@ -1940,9 +2069,13 @@ mod tests {
             "the oldest burst left the ring"
         );
         let evicted = facts_of(400, 100, 1);
-        ingest_all(&mut window, &evicted, now);
+        ingest(&mut window, &evicted, 1, now);
         assert!(window.take_complete(&evicted).is_none());
         assert_eq!(window.windows.len(), MAX_OPEN_BURSTS);
+        // A whole re-delivered burst reopens and reassembles from the
+        // re-arrived segments alone.
+        ingest_all(&mut window, &evicted, now);
+        assert!(window.take_complete(&evicted).is_some());
         // The newest window still completes from its stragglers.
         let newest = facts_of(
             400,
@@ -1968,13 +2101,16 @@ mod tests {
         }
         assert_eq!(window.windows.len(), 10, "the byte budget bound the ring");
         assert_eq!(open_ids(&window).first(), Some(&2));
+        // The evicted burst's straggler tail reopens one window and
+        // stores in it; the tail alone reassembles nothing.
         let evicted = facts_of(sealed_len, stride, 1);
-        ingest_all(&mut window, &evicted, now);
+        ingest(&mut window, &evicted, 1, now);
         assert!(window.take_complete(&evicted).is_none());
+        assert_eq!(window.windows.len(), 10);
     }
 
     #[test]
-    fn the_grace_releases_expired_windows_and_their_bytes() {
+    fn the_grace_releases_idle_windows_and_their_bytes() {
         let now = Instant::now();
         let mut window = BurstWindow::default();
         let first = facts_of(400, 100, 7);
@@ -1984,22 +2120,179 @@ mod tests {
         let held = window.bytes;
         assert!(held > 0);
         // At the grace edge the windows stay; one moment past it,
-        // every window releases.
+        // every idle window releases.
         window.prune_expired(now + REASSEMBLY_GRACE);
         assert_eq!(window.windows.len(), 2);
         window.prune_expired(now + REASSEMBLY_GRACE + Duration::from_millis(1));
         assert!(window.windows.is_empty());
         assert_eq!(window.bytes, 0);
-        // The newest id stays, so the straggler of a released window
-        // still opens nothing.
-        ingest(
-            &mut window,
-            &first,
-            1,
-            now + REASSEMBLY_GRACE + Duration::from_millis(1),
-        );
-        assert!(window.windows.is_empty());
+        // The straggler of a released window reopens one — the burst
+        // never reassembled, so a whole re-delivery would — and the
+        // reopened window idles out by the grace like any other. The
+        // newest id stays untouched by the reopen.
+        let later = now + REASSEMBLY_GRACE + Duration::from_millis(1);
+        ingest(&mut window, &first, 1, later);
+        assert_eq!(open_ids(&window), vec![7]);
         assert_eq!(window.newest_id, Some(8));
+        window.prune_expired(later + REASSEMBLY_GRACE + Duration::from_millis(1));
+        assert!(window.windows.is_empty());
+        assert_eq!(window.bytes, 0);
+    }
+
+    #[test]
+    fn each_arriving_segment_renews_the_grace_of_its_window() {
+        // A path that spreads one burst's segments over longer than
+        // the grace still reassembles the burst: each arrival resets
+        // the idle clock, so the window outlives the spread as long as
+        // the gaps between arrivals stay inside the grace.
+        let now = Instant::now();
+        let mut window = BurstWindow::default();
+        let first = facts_of(400, 100, 7);
+        let second = facts_of(400, 100, 8);
+        ingest(&mut window, &first, 0, now);
+        ingest(&mut window, &second, 0, now);
+        // Six arrivals one step short of the grace apart keep the
+        // windows alive six graces past their opening; a duplicate
+        // segment renews the window as well as a fresh one, while the
+        // window nothing renews releases by the grace.
+        let mut arrival = now;
+        for _ in 0..6 {
+            arrival += grace_step();
+            window.prune_expired(arrival);
+            ingest(&mut window, &first, 0, arrival);
+            ingest(&mut window, &second, 0, arrival);
+        }
+        assert_eq!(open_ids(&window), vec![7, 8]);
+        // The spread burst completes from its later chunks long past
+        // the grace its window opened under.
+        for index in 1..first.data_count {
+            ingest(&mut window, &first, index, arrival);
+        }
+        assert!(window.take_complete(&first).is_some());
+        assert_eq!(window.newest_id, Some(8));
+    }
+
+    #[test]
+    fn the_span_releases_a_window_the_arrivals_keep_alive() {
+        // The grace renews with each arrival, so a burst that never
+        // completes could hold its window forever; the span bounds
+        // every window from its opening, however chatty its
+        // stragglers.
+        let now = Instant::now();
+        let mut window = BurstWindow::default();
+        let first = facts_of(400, 100, 7);
+        ingest(&mut window, &first, 0, now);
+        // Renewals one step short of the grace apart: the loop stops
+        // before the span, and the last renewal lands inside the grace
+        // of the span edge, so only the span can release the window
+        // at the edge.
+        let mut arrival = now;
+        while arrival + grace_step() < now + REASSEMBLY_SPAN {
+            arrival += grace_step();
+            window.prune_expired(arrival);
+            ingest(&mut window, &first, 0, arrival);
+        }
+        assert_eq!(open_ids(&window), vec![7]);
+        window.prune_expired(now + REASSEMBLY_SPAN + Duration::from_millis(1));
+        assert!(window.windows.is_empty(), "the span released the window");
+        assert_eq!(window.bytes, 0);
+    }
+
+    #[test]
+    fn a_burst_superseded_before_any_segment_arrives_reopens_a_window() {
+        // Reordering can delay a whole burst past its successors:
+        // every segment of the older burst arrives behind a newer
+        // burst's first segment, so the older id never opened a
+        // window while it was the newest traffic. The stale distance
+        // lets it open one late and reassemble.
+        let now = Instant::now();
+        let mut window = BurstWindow::default();
+        let older = facts_of(400, 100, 7);
+        let newer = facts_of(400, 100, 8);
+        ingest_all(&mut window, &newer, now);
+        assert_eq!(window.newest_id, Some(8));
+        // The whole older burst arrives behind the newer one and
+        // reassembles through a reopened window; the newest id
+        // stands.
+        ingest_all(&mut window, &older, now);
+        assert_eq!(open_ids(&window), vec![8, 7]);
+        assert_eq!(window.newest_id, Some(8));
+        assert!(window.take_complete(&older).is_some());
+        assert_eq!(open_ids(&window), vec![8]);
+        // The reassembled id is remembered: a duplicate stores
+        // nothing.
+        ingest(&mut window, &older, 0, now);
+        assert_eq!(open_ids(&window), vec![8]);
+    }
+
+    #[test]
+    fn a_burst_far_behind_the_newest_opens_no_window() {
+        let now = Instant::now();
+        let mut window = BurstWindow::default();
+        let fresh = facts_of(400, 100, 1_000_000);
+        ingest(&mut window, &fresh, 0, now);
+        // One id inside the stale distance reopens a window; one past
+        // it names traffic too old for its stragglers to matter.
+        let edge = facts_of(400, 100, 1_000_000 - STALE_REOPEN_DISTANCE);
+        ingest(&mut window, &edge, 0, now);
+        assert_eq!(
+            open_ids(&window),
+            vec![1_000_000, 1_000_000 - STALE_REOPEN_DISTANCE]
+        );
+        let ancient = facts_of(400, 100, 1_000_000 - STALE_REOPEN_DISTANCE - 1);
+        ingest_all(&mut window, &ancient, now);
+        assert_eq!(
+            open_ids(&window),
+            vec![1_000_000, 1_000_000 - STALE_REOPEN_DISTANCE],
+            "the ancient burst opened nothing"
+        );
+        assert_eq!(window.newest_id, Some(1_000_000));
+    }
+
+    #[test]
+    fn the_completed_memory_covers_every_reopenable_id() {
+        // The completed memory is direct-mapped over the ids a segment
+        // may still reopen: one more slot than the stale distance, so
+        // no two reopenable ids share a slot.
+        assert_eq!(STALE_REOPEN_DISTANCE as usize + 1, COMPLETED_SLOTS);
+    }
+
+    #[test]
+    fn the_completed_memory_holds_an_id_however_much_completes_around_it() {
+        // A duplicating path may re-deliver a reassembled burst long
+        // after it completed, behind thousands of bursts that completed
+        // since. The memory is direct-mapped, so the id stays remembered
+        // for exactly as long as its segments may still reopen a
+        // window, whatever else completes around it, and a burst the
+        // path delayed whole reopens one as soon as it never completed.
+        let now = Instant::now();
+        let mut window = BurstWindow::default();
+        let newest = 5000u32;
+        for id in 1..=newest {
+            if id == 3 {
+                // The one burst the path delayed whole.
+                continue;
+            }
+            let facts = facts_of(400, 100, id);
+            ingest_all(&mut window, &facts, now);
+            assert!(window.take_complete(&facts).is_some());
+        }
+        assert_eq!(window.newest_id, Some(newest));
+        // The oldest completed burst still sits within the stale
+        // distance: its duplicate finds its slot and stores nothing.
+        let oldest = facts_of(400, 100, 1);
+        ingest_all(&mut window, &oldest, now);
+        assert!(window.windows.is_empty(), "the duplicate reopened nothing");
+        // The delayed burst, older than every completion since, opens
+        // its own window and reassembles.
+        let delayed = facts_of(400, 100, 3);
+        ingest_all(&mut window, &delayed, now);
+        assert!(window.take_complete(&delayed).is_some());
+        assert_eq!(
+            window.newest_id,
+            Some(newest),
+            "the reopen moved no newest id"
+        );
     }
 
     #[test]
@@ -2016,6 +2309,24 @@ mod tests {
         }
         assert!(window.windows.is_empty(), "the duplicate reopened nothing");
         assert_eq!(window.bytes, 0);
+        // The completed memory holds the id while later bursts pass
+        // through it, and a session replacement clears the memory
+        // with the rest.
+        let second = facts_of(400, 100, 8);
+        ingest_all(&mut window, &second, now);
+        assert!(window.take_complete(&second).is_some());
+        ingest(&mut window, &first, 0, now);
+        assert!(
+            window.windows.is_empty(),
+            "the completed id still reopens nothing"
+        );
+        window.clear();
+        ingest(&mut window, &first, 0, now);
+        assert_eq!(
+            open_ids(&window),
+            vec![7],
+            "the cleared window accepts the id"
+        );
     }
 
     #[test]
