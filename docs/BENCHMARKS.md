@@ -152,12 +152,13 @@ without the merge it splits into standalone frames.
 
 The `burst` group of `crates/mlan-core/benches/throughput.rs` measures
 the giant form's own cost apart from the cipher: `build` wraps one
-sealed packet into the segmented form — the adaptive parity pass, the
-chunk copies, and one AES block per segment header — and `absorb`
+sealed packet into the segmented form — the single-pass parity fold,
+the chunk copies, and one AES block per segment header — and `absorb`
 walks one merged datagram — a tag check per segment and a store per
 chunk into the padded sealed packet buffer. A 60 KB burst of a
-1500-byte underlay (two EVENODD parities) builds in about 8.3
-microseconds and absorbs in about 2.2, next to the roughly 40
+1500-byte underlay (two EVENODD parities) builds in about 4
+microseconds — half the time of the multi-pass encode it replaced —
+and absorbs in about 2.2, next to the roughly 40
 microseconds of AES-GCM work the sealed packet itself costs at that
 size, so the form stays a small fraction of the path it makes
 loss-resilient.

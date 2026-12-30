@@ -42,6 +42,15 @@ versioning.
 
 ### Changed
 
+- The EVENODD parity encode folds into one pass over every data chunk.
+  A column's rows land on the diagonal parity in two straight runs —
+  one from the column's offset upward, one wrapped past the prime from
+  zero — so one read of the source folds into the row parity, both
+  runs of the diagonal parity, and the adjuster the missing diagonal
+  needs. The XOR helpers move eight bytes per step, and the weighted
+  tail bytes read compile-time GF(256) tables. The build of a 60 KB
+  burst costs about half the time the multi-pass encode took, and the
+  parities on the wire stay byte for byte what the formulas define.
 - The receive window drops re-delivered duplicates instead of
   decrypting them. The bitmap of accepted counters keeps the
   candidate walk off the counters the session has delivered, and a

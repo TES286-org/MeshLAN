@@ -44,7 +44,10 @@ plans.
   per segment that a session key authenticates, and adaptive parity
   that recovers a contiguous lost block: one XOR parity for a short
   burst, two EVENODD parities for a medium one, and four EVENODD
-  parities over two interleaved groups for a long one. The receiver
+  parities over two interleaved groups for a long one, each group
+  encoded in one pass over its data chunks that folds every block
+  into both parities and the adjuster at eight bytes per step. The
+  receiver
   reassembles from whatever runs of segments arrive, merged by the
   receive offload — including adjacent bursts in one datagram or
   segments in arrival order — or one datagram each, so the delivery
