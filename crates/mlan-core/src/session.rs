@@ -184,9 +184,10 @@ impl Session {
     /// counter window — a straggler of an older burst completes and
     /// opens however far behind the interleaved traffic of the same
     /// session pushed the highest. The ring's id memory covers the
-    /// re-delivery of a burst — a completed burst's window is gone, and
-    /// an id no newer than the newest seen opens none — so the bitmap
-    /// check the plain walk makes is not needed here.
+    /// re-delivery of a burst — a completed burst's window is gone and
+    /// its id stays remembered for exactly as long as a segment may
+    /// still reopen one — so the bitmap check the plain walk makes is
+    /// not needed here.
     pub fn open_burst_packet<T>(
         &mut self,
         id: u32,

@@ -663,25 +663,42 @@ without closing the older ones, so a straggler of an older burst — a
 segment the underlay delivered after the newer burst's first segment
 — fills the window it belongs to and the burst completes as if it
 had arrived in order. Opening past either bound evicts the oldest
-window, and every window releases five milliseconds after the first
-segment of its burst arrived, checked as each datagram enters and on
-the timer tick. The bounds hold reassembly memory, not delivery: a
-burst opens at the counter its id names however far behind it
-completes, so the count and the byte budget size the ring against
-the concurrent bursts a reordering path leaves open, not against the
-counter window. A burst
-id that names no open window and is not newer than the remembered
-newest — a duplicate of a completed burst, or the straggler of a
-window the bounds or the grace retired — is ignored without opening
-a window. The newest id stays after its burst completes, so a
-duplicate segment cannot reopen a closed window, and a session
-replacement clears both the ring and the remembered id. The id's
-memory of what completed covers the re-delivery of a burst the way
-the counter window's bitmap covers a plain packet, so the derived
-open needs no bitmap check of its own. A burst
-whose assembly completes but whose sealed packet fails the one
-counter its id names — content nobody authenticated, two segments
-swapped for forgeries — counts one failure of the endpoint's
+window. A window releases after twenty milliseconds of silence since
+its burst's last arriving segment, and no window outlives one second
+from its opening: each arrival renews the window, so a reordering
+path that spreads one burst's segments over longer than the grace
+still reassembles the burst while the gaps between its arrivals stay
+inside it, and a peer that drips segments of a burst it never
+completes holds its window no longer than the span. The check runs
+as each datagram enters and on the timer tick. The bounds hold
+reassembly memory, not delivery: a burst opens at the counter its id
+names however far behind it completes, so the count and the byte
+budget size the ring against the concurrent bursts a reordering path
+leaves open, not against the counter window.
+
+Reordering can delay a whole burst past its successors: every
+segment of the older burst arrives behind a newer burst's first
+segment, so the older id was never the newest while its segments
+landed, and a first window never opened. A burst id within the stale
+reopen distance behind the remembered newest — just under sixteen
+thousand counters, which covers the id space a reorder delay can
+spread traffic over — opens a window of its own without moving the
+newest id, and the re-delivered segments of a burst whose window the
+bounds or the grace retired reassemble it the same way. Only two
+kinds of id stay ignored without opening a window: the duplicate of
+a reassembled burst, and the straggler of a burst too far behind.
+The ids of reassembled bursts sit in a direct-mapped memory one slot
+deeper than the reopen distance, so an id stays remembered for
+exactly as long as a segment may still reopen it, whatever else
+completes around it: a replayed datagram cannot deliver its frame
+twice however much traffic separates the capture from the replay.
+The memory covers a completed burst the way the counter window's
+bitmap covers a plain packet, so the derived open needs no bitmap
+check of its own, and a session replacement clears the ring, the
+newest id, and the memory together. A burst whose assembly completes
+but whose sealed packet fails the one counter its id names — content
+nobody authenticated, two segments swapped for forgeries — counts
+one failure of the endpoint's
 data-failure penalty, the same as any unopenable datagram; a
 verified stale or duplicate segment is ignored without counting a
 failure.

@@ -60,10 +60,12 @@ plans.
   segments in arrival order — or one datagram each, so the delivery
   no longer depends on the merge. Each peer keeps a bounded ring of
   decode windows — at most sixteen unfinished bursts within a
-  two-megabyte budget, released after a five-millisecond grace — so a
-  straggler of an older burst completes its own window instead of
-  dying at a newer burst's boundary; ids without a window stay
-  ignored. A GSO
+  two-megabyte budget, released after twenty milliseconds of
+  silence that each arriving segment renews — so a straggler of an
+  older burst completes its own window instead of dying at a newer
+  burst's boundary, and a whole burst the reordering delayed behind
+  its successors reopens a window of its own; the duplicate of a
+  reassembled burst stays ignored. A GSO
   super-frame splits into budget-sized sub-frames on a node without
   the giant path. With the interface offloads on, a TSO super-frame
   takes the giant path whenever the probe records the merge, even

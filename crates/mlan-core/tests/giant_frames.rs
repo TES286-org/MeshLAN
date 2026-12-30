@@ -175,6 +175,14 @@ fn seal_giant(a: &mut Engine, now: Instant, fill: u8) -> Vec<u8> {
 }
 
 /// The wire stride named by the first segment header.
+/// One millisecond short of the reassembly grace: the renewal cadence
+/// the trickle test uses, inside the grace by construction.
+fn grace_step() -> Duration {
+    REASSEMBLY_GRACE
+        .checked_sub(Duration::from_millis(1))
+        .expect("the grace holds more than a millisecond")
+}
+
 fn wire_stride(burst: &[u8]) -> usize {
     usize::from(u16::from_be_bytes([burst[2], burst[3]]))
 }
@@ -661,8 +669,9 @@ fn a_straggler_past_the_reassembly_grace_is_dropped() {
     }
     assert_eq!(deliver(&mut b, now, &prefix), 0);
 
-    // The window releases once the grace elapses, so the straggler
-    // tail of the retired burst stores nothing.
+    // The window releases once the grace elapses. The straggler tail
+    // reopens one — the burst never reassembled — but the tail alone
+    // reassembles nothing, so the frame stays lost.
     let later = now + REASSEMBLY_GRACE + Duration::from_millis(1);
     let mut suffix = Vec::new();
     for segment in &old_segments[cut..] {
@@ -673,6 +682,58 @@ fn a_straggler_past_the_reassembly_grace_is_dropped() {
     // A fresh burst opens its own window and delivers as before.
     let fresh = seal_giant(&mut a, later, 0x5b);
     assert_eq!(deliver(&mut b, later, &fresh), 1);
+}
+
+#[test]
+fn a_burst_delayed_whole_behind_a_newer_burst_still_delivers() {
+    // Reordering can delay a whole burst past its successors: every
+    // segment of the older burst arrives behind a newer burst's first
+    // segment, so the older id never opened a window while its
+    // segments were the newest traffic. The stale distance lets the
+    // delayed burst open one late, reassemble, and open its sealed
+    // packet at the counter its id names behind the newer burst's.
+    let now = Instant::now();
+    let (mut a, mut b) = warm_pair(now);
+    let delayed = seal_giant(&mut a, now, 0x5a);
+    let successor = seal_giant(&mut a, now, 0x5b);
+    // The successor arrives and delivers first; the delayed burst's
+    // segments arrive only afterwards, as one merged datagram.
+    assert_eq!(deliver(&mut b, now, &successor), 1);
+    assert_eq!(deliver(&mut b, now, &delayed), 1);
+    // The re-delivered delayed burst stores nothing: it reassembled
+    // once and its id is remembered.
+    assert_eq!(deliver(&mut b, now, &delayed), 0);
+}
+
+#[test]
+fn a_burst_whose_segments_trickle_past_the_grace_still_completes() {
+    // The grace runs from each arriving segment, so a path that
+    // spreads one burst's segments over longer than the grace still
+    // reassembles it: each arrival buys the window another grace of
+    // silence, and the spread completes the frame long past a grace
+    // counted from its first arrival.
+    let now = Instant::now();
+    let (mut a, mut b) = warm_pair(now);
+    let burst = seal_giant(&mut a, now, 0x5a);
+    let segments = segments_of(&burst);
+    let quarter = segments.len().div_ceil(4);
+    let pieces = segments.len().div_ceil(quarter);
+    let mut moment = now;
+    for (step, piece) in segments.chunks(quarter).enumerate() {
+        let mut datagram = Vec::new();
+        for segment in piece {
+            datagram.extend_from_slice(segment);
+        }
+        let closing = step + 1 == pieces;
+        assert_eq!(
+            deliver(&mut b, moment, &datagram),
+            usize::from(closing),
+            "only the closing piece completes the burst"
+        );
+        moment += grace_step();
+    }
+    // A duplicate of the completed burst delivers nothing.
+    assert_eq!(deliver(&mut b, moment, &burst), 0);
 }
 
 #[test]
@@ -707,16 +768,30 @@ fn the_window_count_bound_evicts_the_oldest_burst() {
     for prefix in &prefixes {
         assert_eq!(deliver(&mut b, now, prefix), 0);
     }
-    // The first burst left the ring when the last one opened: its
-    // straggler tail names no window.
+    // The windows the ring holds complete from their stragglers.
+    assert_eq!(deliver(&mut b, now, &suffixes[1]), 1);
+    assert_eq!(deliver(&mut b, now, &suffixes[count - 1]), 1);
+    // The first burst left the ring when the last one opened. Its
+    // straggler tail reopens a window — an opening like any other, so
+    // the oldest window pays its slot — but the eviction released the
+    // stored prefix, so the tail alone reassembles nothing.
     assert_eq!(
         deliver(&mut b, now, &suffixes[0]),
         0,
-        "the evicted burst no longer reassembles"
+        "the evicted burst's tail reassembles nothing"
     );
-    // Every window the ring still holds completes from its tail.
-    assert_eq!(deliver(&mut b, now, &suffixes[1]), 1);
-    assert_eq!(deliver(&mut b, now, &suffixes[count - 1]), 1);
+    // The re-delivered prefix completes the reopened window: the
+    // frame never delivered, so its counter still opens.
+    assert_eq!(
+        deliver(&mut b, now, &prefixes[0]),
+        1,
+        "the re-delivered prefix completes the reopened window"
+    );
+    // A whole duplicate of the reassembled burst delivers nothing.
+    let mut whole = Vec::new();
+    whole.extend_from_slice(&prefixes[0]);
+    whole.extend_from_slice(&suffixes[0]);
+    assert_eq!(deliver(&mut b, now, &whole), 0);
 }
 
 #[test]
