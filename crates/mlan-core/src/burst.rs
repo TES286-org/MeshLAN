@@ -753,8 +753,13 @@ fn encode_evenodd_group(
             let start = a_rows * block;
             let end = (start + block).min(chunk.len());
             // The missing-diagonal block: `p` takes it like any row,
-            // and the adjuster takes it for the broadcast.
-            xor_into_both(&mut p[start..end], &mut adjuster, &chunk[start..end]);
+            // and the adjuster takes it for the broadcast. A chunk
+            // whose bytes end before the block holds zeros there — the
+            // sealed packet's implicit padding — and a zero block
+            // changes neither parity, so a short tail chunk skips it.
+            if start < chunk.len() {
+                xor_into_both(&mut p[start..end], &mut adjuster, &chunk[start..end]);
+            }
         }
         let b_start = (a_rows + 1) * block;
         let b_len = (b_rows * block).min(chunk.len().saturating_sub(b_start));
@@ -2083,6 +2088,87 @@ mod tests {
                 assert_eq!(
                     rebuilt(&sealed, stride, &[first, second], &[]).as_deref(),
                     Some(sealed.as_slice())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn short_tail_chunks_encode_and_recover_through_the_row_array() {
+        // The tail chunk of a burst may end before the row its column
+        // places on the missing diagonal — the missing-diagonal block
+        // then starts past the chunk's end, in the implicit zero
+        // padding. Every such length once panicked the encode; the
+        // sweep covers the whole region the panic lived in: every
+        // EVENODD data count at the packet stride, tails short enough
+        // to land one row inside the array or before it. The parity of
+        // each length rebuilds the lost tail through P and an interior
+        // chunk through Q alone, which reads the adjuster the short
+        // tail contributed to.
+        let long = pattern(60 * usize::from(STRIDE));
+        let chunk_len = usize::from(STRIDE) - HEADER_LEN;
+        let tail_span = 320;
+        for data_count in 15..=EVENODD_MAX_DATA_CHUNKS {
+            for tail in 1..=tail_span {
+                let sealed = &long[..(data_count - 1) * chunk_len + tail];
+                let layout =
+                    layout(sealed.len(), STRIDE, ParityProfile::Adaptive).expect("the layout");
+                assert_eq!(layout.data_count, data_count, "the count the length names");
+                assert_eq!(layout.scheme, SCHEME_EVENODD);
+                assert_eq!(
+                    rebuilt_with(
+                        sealed,
+                        STRIDE,
+                        ParityProfile::Adaptive,
+                        &[data_count - 1],
+                        &[]
+                    )
+                    .as_deref(),
+                    Some(sealed),
+                    "P rebuilds the short tail at count {data_count} tail {tail}"
+                );
+                assert_eq!(
+                    rebuilt_with(sealed, STRIDE, ParityProfile::Adaptive, &[1], &[0]).as_deref(),
+                    Some(sealed),
+                    "Q alone rebuilds chunk one at count {data_count} tail {tail}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn short_tail_chunks_encode_and_recover_in_a_striped_burst() {
+        // The striped scheme lays the tail chunk in its group's row
+        // array the same way, with the group's own prime. A stride the
+        // sixty-chunk counts lawfully use sweeps every striped count,
+        // tails again across the whole region the missing-diagonal
+        // block could start past.
+        let long = pattern(60 * 1000);
+        let stride = 1000u16;
+        let chunk_len = usize::from(stride) - HEADER_LEN;
+        for data_count in (EVENODD_MAX_DATA_CHUNKS + 1)..=MAX_DATA_CHUNKS {
+            for tail in 1..=520 {
+                let sealed = &long[..(data_count - 1) * chunk_len + tail];
+                let layout =
+                    layout(sealed.len(), stride, ParityProfile::Adaptive).expect("the layout");
+                assert_eq!(layout.data_count, data_count);
+                assert_eq!(layout.scheme, SCHEME_STRIPED_EVENODD);
+                assert_eq!(
+                    rebuilt_with(
+                        sealed,
+                        stride,
+                        ParityProfile::Adaptive,
+                        &[data_count - 1],
+                        &[]
+                    )
+                    .as_deref(),
+                    Some(sealed),
+                    "the group parity rebuilds the short tail at count {data_count} tail {tail}"
+                );
+                assert_eq!(
+                    rebuilt_with(sealed, stride, ParityProfile::Adaptive, &[1], &[]).as_deref(),
+                    Some(sealed),
+                    "the group parity rebuilds chunk one at count {data_count} tail {tail}"
                 );
             }
         }
