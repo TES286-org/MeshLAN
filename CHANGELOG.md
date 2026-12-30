@@ -24,6 +24,13 @@ versioning.
 
 ### Added
 
+- A performance document: where the data path spends its cost — the
+  cipher, the burst form, the syscalls, the scheduler — what a real
+  underlay does to the overlay, with the RFC, ITU, and kernel
+  citations for each impairment and the mechanism that answers it,
+  and the optimization avenues that remain, each with the measurement
+  that decides it. The roadmap carries the accepted items the document
+  distills.
 - A reorder test on the real socket path: two daemons over the
   loopback under `tc netem` at a delay past the old reassembly grace,
   a stream of giant frames whose whole bursts arrive behind their

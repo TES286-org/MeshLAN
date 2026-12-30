@@ -74,3 +74,24 @@ not scheduled; `docs/STATUS.md` records what is implemented.
   bottleneck, then a pacing that spaces the segments of one burst
   across its own serialisation time, would trade a sliver of latency
   for the arrival spacing the queue needs.
+- **A parity profile the path picks.** The profiles are static
+  configuration while the path's loss rate is observable: the
+  reassembly counters the engine states already carry the frames the
+  parity recovered and the windows the bounds retired, so a sender
+  that reads its path could pick the profile that covers it — none on
+  a fraction of a percent, resilient on a lossy one. The receiver
+  accepts every profile's schemes, so the sender decides without a
+  handshake word; `docs/PERFORMANCE.md` states the avenue.
+- **Parity across bursts.** The burst form protects one burst alone,
+  and a loss run longer than its parity count eats it whole — the
+  correlated models of the loss benchmark show runs. Stripes that
+  span neighbouring bursts would recover the runs at the price of
+  holding a burst until its stripe completes, and the receiver's
+  window policy — one burst per window today — is the design work;
+  `docs/PERFORMANCE.md` states the avenue.
+- **Zero-copy sends.** The send path hands the kernel one sealed
+  buffer per datagram, and a giant burst is sixty kilobytes the
+  kernel copies out of userspace. A `MSG_ZEROCOPY` send trades the
+  copy for a completion notification; the daemon-throughput
+  benchmark prices the copy today, so it decides the trade without
+  new machinery; `docs/PERFORMANCE.md` states the avenue.
