@@ -620,6 +620,13 @@ at most 32 segments (30 data chunks and two parities) and fails with
 probability about 0.0040, leaving either group's failure below 0.0080.
 Beyond the guaranteed contiguous block the receiver still recovers
 whenever every group's missing data chunks fit its surviving parities.
+The probabilities above assume the segments drop independently. A
+path that clusters its drops — a queue overflow, a link flap — hands
+a burst contiguous blocks, and a block the parity count covers
+recovers however long the path's loss runs; a run past the count
+loses the frame at whatever marginal rate the path drops at. On such
+a path the parity's guarantee is the contiguous block, not the rate
+bound; `docs/BENCHMARKS.md` measures where the boundary sits.
 A plain 1.4 KB frame still loses only itself, so a lossy underlay
 serves small frames better than any giant form.
 
