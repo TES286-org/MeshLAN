@@ -31,7 +31,7 @@ name = "loss"
 harness = false
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rtnetlink = "0.14"
+rtnetlink = "0.24"
 netlink-packet-route = "0.19"
 libc = "0.2"
 
