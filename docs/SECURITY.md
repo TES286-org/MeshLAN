@@ -80,11 +80,12 @@ properties:
   of sixteen windows within a two-megabyte budget at the default,
   which grows under the peer's own eviction pressure up to sixty-four
   windows within eight megabytes, with a grace that grows from twenty
-  milliseconds to one hundred sixty — so a malicious peer can hold
-  only that much reassembly memory and can evict only its own
-  incomplete bursts by opening newer ids, never another peer's; a
-  verified stale or duplicate segment is ignored without counting a
-  failure.
+  milliseconds to one hundred sixty; a receive overlap adds the
+  replaced session's lane for its duration, doubling the ceiling while
+  it lives — so a malicious peer can hold only that much reassembly
+  memory and can evict only its own incomplete bursts by opening newer
+  ids, never another peer's; a verified stale or duplicate segment is
+  ignored without counting a failure.
 - An initiation from a source that names no valid cookie costs the
   responder one HMAC (the address tag), and past the source's
   allowance buys a cookie reply instead of a signature check, an

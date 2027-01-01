@@ -92,7 +92,9 @@ gigabit path that delays a burst thirty milliseconds behind its
 successors holds about sixty in flight, which is what the window
 limit covers; a rekey keeps the bounds with the peer, because a
 path's reordering outlives any one session, and the lane of the
-replaced session shares them while the receive overlap holds it.
+replaced session shares them while the receive overlap holds it —
+doubling the ceiling for the overlap's duration, which is the price
+the security document states.
 
 The counters state the segment-level receive path too. The wire order
 of a burst puts its parity segments ahead of its data chunks, and a

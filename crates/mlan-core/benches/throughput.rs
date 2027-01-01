@@ -232,6 +232,7 @@ fn bench_burst(c: &mut Criterion) {
                     black_box(burst::absorb_run(
                         black_box(burst),
                         black_box(&key),
+                        None,
                         |_, index, chunk| {
                             // The parity chunks hold no place in the
                             // sealed packet; the reassembly keeps them
