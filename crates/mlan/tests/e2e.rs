@@ -48,6 +48,19 @@ fn node_config_with_peers(
     address: Ipv4Addr,
     peers: Vec<PeerConfig>,
 ) -> NodeConfig {
+    node_config_with_period(binds, port, address, peers, Duration::from_secs(30))
+}
+
+/// A node configuration whose sessions re-handshake every
+/// `handshake_period`, for the tests that drive a stream across
+/// several rekeys without waiting out the default period.
+fn node_config_with_period(
+    binds: Vec<IpAddr>,
+    port: u16,
+    address: Ipv4Addr,
+    peers: Vec<PeerConfig>,
+    handshake_period: Duration,
+) -> NodeConfig {
     NodeConfig {
         interface: InterfaceConfig {
             name: "mlan0".into(),
@@ -67,7 +80,7 @@ fn node_config_with_peers(
             parity: mlan_core::burst::ParityProfile::Adaptive,
         },
         session: SessionConfig {
-            handshake_period: Duration::from_secs(30),
+            handshake_period,
             retry_period: Duration::from_secs(5),
             retry_max: 4,
         },
@@ -142,7 +155,29 @@ fn start_node_with_peers(
     secrets: NodeSecrets,
     peers: Vec<PeerConfig>,
 ) -> Node {
-    let config = node_config_with_peers(binds.to_vec(), port, address, peers);
+    start_node_with_period(
+        binds,
+        port,
+        address,
+        mac,
+        secrets,
+        peers,
+        Duration::from_secs(30),
+    )
+}
+
+/// Start one daemon whose sessions re-handshake every
+/// `handshake_period`.
+fn start_node_with_period(
+    binds: &[IpAddr],
+    port: u16,
+    address: Ipv4Addr,
+    mac: Mac,
+    secrets: NodeSecrets,
+    peers: Vec<PeerConfig>,
+    handshake_period: Duration,
+) -> Node {
+    let config = node_config_with_period(binds.to_vec(), port, address, peers, handshake_period);
     let (io, kernel) = mock_interface(mac);
     let sockets = SocketSet::bind(binds, port, 1500).expect("bind the underlay sockets");
     let handle = tokio::spawn(daemon::drive(config, secrets, io, sockets));
@@ -969,4 +1004,99 @@ async fn asymmetric_peers_see_only_the_hub() {
     stop(&hub);
     stop(&spoke_b);
     stop(&spoke_c);
+}
+
+/// A numbered stream of frames crosses several rekeys of a short
+/// period over the real sockets: every frame of the stream arrives,
+/// exactly once and in order, whatever each switch of the session did
+/// underneath. The keepalives that confirm each fresh session carry no
+/// frame, so the stream the interface writes holds nothing but the
+/// frames the kernel fed.
+#[tokio::test]
+async fn a_frame_stream_crosses_rekeys_without_loss() {
+    // The numbered stream: six hundred frames at a ten-millisecond
+    // cadence, six seconds of traffic across three rekeys.
+    const COUNT: usize = 600;
+    let secrets_a = NodeSecrets::generate();
+    let secrets_b = NodeSecrets::generate();
+    let peer_of_b = PeerConfig {
+        id: secrets_b.identity(),
+        kem: secrets_b.kem_public().to_vec(),
+        endpoint: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 24_811)),
+    };
+    let peer_of_a = PeerConfig {
+        id: secrets_a.identity(),
+        kem: secrets_a.kem_public().to_vec(),
+        endpoint: None,
+    };
+
+    // A two-second rekey period turns the session over three times
+    // while the stream runs.
+    let period = Duration::from_secs(2);
+    let v4 = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    let a = start_node_with_period(&v4, 24_810, V4_A, MAC_A, secrets_a, vec![peer_of_b], period);
+    let mut b =
+        start_node_with_period(&v4, 24_811, V4_B, MAC_B, secrets_b, vec![peer_of_a], period);
+
+    // Bring the session up.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        a.feed(
+            frame::build(MAC_B, MAC_A, ETHERTYPE_IPV4, b"warm"),
+            VNET_ZERO,
+        )
+        .await;
+        if let Ok(Some((frame, _))) =
+            tokio::time::timeout(Duration::from_millis(50), b.recv_written()).await
+        {
+            assert_frame_payload(&frame, b"warm");
+            break;
+        }
+    }
+
+    let mut received: Vec<u64> = Vec::new();
+    for number in 0..COUNT {
+        a.feed(
+            frame::build(MAC_B, MAC_A, ETHERTYPE_IPV4, &(number as u64).to_be_bytes()),
+            VNET_ZERO,
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        while let Some((frame, _)) = b.try_recv_written() {
+            let view = frame::parse(&frame).expect("a well-formed frame");
+            received.push(u64::from_be_bytes(
+                view.payload[..8].try_into().expect("the number arrived"),
+            ));
+        }
+    }
+
+    // The tail of the stream drains within the same cadence.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while received.len() < COUNT && Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(50), b.recv_written()).await {
+            Ok(Some((frame, _))) => {
+                let view = frame::parse(&frame).expect("a well-formed frame");
+                received.push(u64::from_be_bytes(
+                    view.payload[..8].try_into().expect("the number arrived"),
+                ));
+            }
+            Ok(None) => break,
+            Err(_) => {}
+        }
+    }
+
+    assert_eq!(
+        received.len(),
+        COUNT,
+        "the stream lost frames across the rekeys"
+    );
+    for (index, number) in received.iter().enumerate() {
+        assert_eq!(
+            *number, index as u64,
+            "the stream arrived out of order or duplicated"
+        );
+    }
+
+    stop(&a);
+    stop(&b);
 }

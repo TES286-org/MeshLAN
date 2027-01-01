@@ -41,6 +41,17 @@ fn assert_frame_payload(frame: &[u8], payload: &[u8]) {
     assert!(view.payload[payload.len()..].iter().all(|&b| b == 0));
 }
 
+/// The qdisc of the loopback is one shared resource, so the tests that
+/// shape it run one at a time, whatever threads the harness hands
+/// them. The lock is async-aware because each test holds it across its
+/// awaits.
+static QDISC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Hold the qdisc for one test.
+async fn hold_qdisc() -> tokio::sync::MutexGuard<'static, ()> {
+    QDISC_LOCK.lock().await
+}
+
 /// Run `tc` with `arguments`, whether it succeeded.
 fn tc(arguments: &[&str]) -> bool {
     Command::new("tc")
@@ -137,6 +148,20 @@ fn start_giant_node(
     secrets: NodeSecrets,
     peer: PeerConfig,
 ) -> Node {
+    start_giant_node_with_period(port, address, mac, secrets, peer, Duration::from_secs(30))
+}
+
+/// Start one giant-configuration daemon whose sessions re-handshake
+/// every `handshake_period`, for the tests that drive a stream across
+/// several rekeys.
+fn start_giant_node_with_period(
+    port: u16,
+    address: Ipv4Addr,
+    mac: Mac,
+    secrets: NodeSecrets,
+    peer: PeerConfig,
+    handshake_period: Duration,
+) -> Node {
     let config = NodeConfig {
         interface: InterfaceConfig {
             name: "mock0".into(),
@@ -156,7 +181,7 @@ fn start_giant_node(
             parity: mlan_core::burst::ParityProfile::Adaptive,
         },
         session: SessionConfig {
-            handshake_period: Duration::from_secs(30),
+            handshake_period,
             retry_period: Duration::from_secs(5),
             retry_max: 4,
         },
@@ -242,6 +267,7 @@ async fn giant_stream(a: &Node, b: &mut Node, count: usize, fill: u8) -> Vec<Vec
 /// under its own stragglers.
 #[tokio::test]
 async fn reordered_giant_bursts_deliver_whole_behind_their_successors() {
+    let _serialized = hold_qdisc().await;
     let Some(qdisc) = Qdisc::install() else {
         return;
     };
@@ -277,6 +303,71 @@ async fn reordered_giant_bursts_deliver_whole_behind_their_successors() {
     for frame in &delivered {
         assert_frame_payload(frame, &vec![0x5b; 60_000]);
     }
+
+    a.stop();
+    b.stop();
+    drop(qdisc);
+}
+
+/// A rekey that fires mid-stream under a reordering underlay loses no
+/// giant frame: the bursts the replaced session sealed reassemble
+/// through its own lane — kept for the receive overlap — and the fresh
+/// session's bursts through the fresh one, behind whatever the reorder
+/// does to either. The keepalives that confirm each fresh session
+/// carry no frame, so every frame the far side writes is one of the
+/// stream.
+#[tokio::test]
+async fn a_rekey_under_reorder_loses_no_giant_frame() {
+    const COUNT: usize = 128;
+    let _serialized = hold_qdisc().await;
+    let Some(qdisc) = Qdisc::install() else {
+        return;
+    };
+
+    let secrets_a = NodeSecrets::generate();
+    let secrets_b = NodeSecrets::generate();
+    let peer_of_b = peer_of(
+        &secrets_b,
+        Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 24_861)),
+    );
+    let peer_of_a = peer_of(&secrets_a, None);
+    // A one-second rekey period turns the session over several times
+    // while the stream runs.
+    let period = Duration::from_secs(1);
+    let a = start_giant_node_with_period(24_860, V4_A, MAC_A, secrets_a, peer_of_b, period);
+    let mut b = start_giant_node_with_period(24_861, V4_B, MAC_B, secrets_b, peer_of_a, period);
+
+    warm_session(&a, &mut b).await;
+    // Drain the warm frames still in flight.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    while let Some((_frame, _)) = b.try_written() {}
+    qdisc.change(&["delay", "5ms", "reorder", "25%", "50%"]);
+
+    // A paced stream of giant frames — thirty milliseconds apart, four
+    // seconds of traffic — while the short rekey period switches the
+    // session underneath it. The pacing keeps each burst separate from
+    // its neighbours, so the rekeys land between bursts and mid-burst
+    // alike.
+    let body = vec![0x5cu8; 60_000];
+    for _ in 0..COUNT {
+        a.feed(frame::build(MAC_B, MAC_A, ETHERTYPE_IPV4, &body))
+            .await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut delivered = 0;
+    while delivered < COUNT && Instant::now() < deadline {
+        if let Some((frame, _)) = b.try_written() {
+            assert_frame_payload(&frame, &body);
+            delivered += 1;
+        } else {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    assert_eq!(
+        delivered, COUNT,
+        "the stream lost giant frames across the rekeys"
+    );
 
     a.stop();
     b.stop();
