@@ -814,7 +814,7 @@ fn a_completed_burst_does_not_reopen_for_duplicates() {
 }
 
 #[test]
-fn a_new_session_clears_the_old_burst_window() {
+fn a_new_session_opens_a_fresh_burst_lane() {
     let now = Instant::now();
     let (mut a, mut b) = warm_pair(now);
     let old = seal_giant(&mut a, now, 0x5a);
@@ -826,10 +826,11 @@ fn a_new_session_clears_the_old_burst_window() {
     }
     assert_eq!(deliver(&mut b, now, &prefix), 0);
 
-    // Re-handshake until the new session's burst id is older than the
-    // old window's newest id: only a cleared window accepts it. The
-    // probability of missing that ordering in 64 fresh sessions is
-    // negligible.
+    // Re-handshake until the new session's burst id is numerically
+    // older than the old lane's newest id: the fresh lane holds no
+    // newest id of its own, so it accepts the older id as its first
+    // burst — the two eras order their ids apart. The probability of
+    // missing that ordering in 64 fresh sessions is negligible.
     let mut delivered = false;
     for attempt in 0..64u8 {
         let new_mac: Mac = [0x02, 0x11, 0x22, 0x33, 0x55, attempt];
@@ -994,4 +995,65 @@ fn the_resilient_profile_takes_the_striped_form_at_every_size() {
     );
     let intact = seal_payload(&mut a, now, 50_000, 0x5c);
     assert_eq!(deliver(&mut b, now, &intact), 1);
+}
+
+#[test]
+fn bursts_in_flight_survive_the_rekey_that_supersedes_them() {
+    let now = Instant::now();
+    let (mut a, mut b) = warm_pair(now);
+
+    // One burst under the established session, held in flight across
+    // the rekey the way a lossy or reordering path holds it.
+    let old_burst = seal_giant(&mut a, now, 0x5b);
+    // The rekey timer of the session's initiator fires and the
+    // handshake completes: B installs the fresh session as the
+    // responder, and the burst lane of the replaced session rotates
+    // with it.
+    let later = now + Duration::from_secs(3601);
+    a.on_tick(later);
+    pump(&mut a, &mut b, later);
+    // The held burst arrives behind the fresh session: its runs
+    // verify under the replaced session's segment key, reassemble
+    // through its lane, and open at the counter its id names there.
+    assert!(
+        delivers(&mut b, later, &old_burst),
+        "the burst of the replaced session reassembles through its lane"
+    );
+    // A burst the fresh session seals crosses through the fresh lane.
+    let fresh_burst = seal_giant(&mut a, later, 0x5c);
+    assert!(delivers(&mut b, later, &fresh_burst));
+}
+
+#[test]
+fn one_datagram_holds_runs_of_both_sessions_of_a_rekey() {
+    let now = Instant::now();
+    let (mut a, mut b) = warm_pair(now);
+    let old_burst = seal_giant(&mut a, now, 0x5b);
+    let later = now + Duration::from_secs(3601);
+    a.on_tick(later);
+    pump(&mut a, &mut b, later);
+    let fresh_burst = seal_giant(&mut a, later, 0x5c);
+
+    // A datagram the receive offload merges across the switch: the
+    // tail run of the replaced session's burst and the head run of
+    // the fresh one, concatenated. The walk stores each run under the
+    // key that verified it, and neither run completes a burst yet.
+    let old_segments = segments_of(&old_burst);
+    let fresh_segments = segments_of(&fresh_burst);
+    let mut merged = old_segments[old_segments.len() - 1].to_vec();
+    merged.extend_from_slice(fresh_segments[0]);
+    assert_eq!(deliver(&mut b, later, &merged), 0);
+
+    // The rest of each burst completes its own window in its own
+    // lane, and both frames cross.
+    let mut old_rest = Vec::new();
+    for segment in &old_segments[..old_segments.len() - 1] {
+        old_rest.extend_from_slice(segment);
+    }
+    assert_eq!(deliver(&mut b, later, &old_rest), 1);
+    let mut fresh_rest = Vec::new();
+    for segment in &fresh_segments[1..] {
+        fresh_rest.extend_from_slice(segment);
+    }
+    assert_eq!(deliver(&mut b, later, &fresh_rest), 1);
 }

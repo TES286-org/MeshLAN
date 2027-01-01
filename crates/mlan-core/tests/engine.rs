@@ -175,6 +175,22 @@ impl Pair {
         }
     }
 
+    /// Drain B's buffered actions the way `drain_b` does, except the
+    /// underlay packets stay undelivered: the caller collects them, as
+    /// a lossy path would hold them, and replays them when it chooses.
+    fn drain_b_holding(&mut self) -> Vec<Vec<u8>> {
+        let mut held = Vec::new();
+        for action in self.b.take_actions() {
+            match action {
+                Action::SendPacket { bytes, .. } => held.push(bytes),
+                Action::WriteFrame { frame, .. } => self.frames_to_b.push(frame),
+                Action::InstallNeighbor { ip, mac } => self.neighbors_b.push((ip, mac)),
+                Action::RemoveNeighbor { .. } => {}
+            }
+        }
+        held
+    }
+
     /// Run both engines until neither buffers anything.
     fn pump(&mut self) {
         for _ in 0..16 {
@@ -611,6 +627,116 @@ fn crossed_initiations_converge_on_the_lower_token() {
     pair.b.on_udp_packet(pair.now, ADDR_A, &mut packet);
     pair.drain_b();
     assert_eq!(pair.frames_to_b.len(), 1);
+}
+
+#[test]
+fn a_rekey_keeps_delivering_frames_in_flight_under_the_replaced_session() {
+    let mut pair = Pair::build();
+    establish_session(&mut pair);
+    pair.frames_to_b.clear();
+
+    // The rekey timer of the session's initiator fires while B still
+    // holds the old session. The initiation and a frame A seals right
+    // after it travel together, and B must install the fresh session
+    // without losing the frame that follows it under the replaced
+    // keys.
+    pair.now += Duration::from_secs(31);
+    pair.a.on_tick(pair.now);
+    pair.tap_a(&data_frame(MAC_B, MAC_A, b"during the switch"));
+    pair.drain_a();
+    pair.drain_b();
+    assert_eq!(pair.frames_to_b.len(), 1, "the in-flight frame delivers");
+    assert_frame_payload(&pair.frames_to_b[0], b"during the switch");
+
+    // The frames after the response travel under the fresh session
+    // and deliver as well.
+    pair.tap_a(&data_frame(MAC_B, MAC_A, b"after the switch"));
+    pair.drain_a();
+    pair.drain_b();
+    assert_eq!(pair.frames_to_b.len(), 2);
+    assert_frame_payload(&pair.frames_to_b[1], b"after the switch");
+}
+
+#[test]
+fn a_rekey_at_line_rate_engages_no_failure_penalty() {
+    let mut pair = Pair::build();
+    establish_session(&mut pair);
+    pair.frames_to_b.clear();
+
+    // The frames A seals under the replaced session while the rekey
+    // handshake crosses deliver at any rate, so the switch spends
+    // none of the endpoint's failure allowance. A penalty window
+    // would drop the traffic of the fresh session for a full second
+    // after the switch; the frame below crosses well inside that
+    // window.
+    pair.now += Duration::from_secs(31);
+    pair.a.on_tick(pair.now);
+    // More frames than the failure allowance holds, every one sealed
+    // under the replaced session while the initiation is in flight.
+    for _ in 0..48 {
+        pair.tap_a(&data_frame(MAC_B, MAC_A, b"line rate"));
+    }
+    pair.drain_a();
+    pair.drain_b();
+    assert_eq!(
+        pair.frames_to_b.len(),
+        48,
+        "every frame of the replaced session delivers"
+    );
+
+    pair.now += Duration::from_millis(100);
+    pair.tap_a(&data_frame(MAC_B, MAC_A, b"fresh keys"));
+    pair.drain_a();
+    pair.drain_b();
+    assert_eq!(
+        pair.frames_to_b.len(),
+        49,
+        "the fresh session crosses inside a penalty window"
+    );
+    assert_frame_payload(&pair.frames_to_b[48], b"fresh keys");
+}
+
+#[test]
+fn the_replaced_session_retires_at_the_end_of_the_overlap() {
+    let mut pair = Pair::build();
+    establish_session(&mut pair);
+    pair.frames_to_b.clear();
+
+    // The response of a rekey crosses a path that loses it: A keeps
+    // sealing under the replaced session, and B delivers those frames
+    // through its copy of the session for as long as the receive
+    // overlap holds it.
+    pair.now += Duration::from_secs(31);
+    pair.a.on_tick(pair.now);
+    pair.tap_a(&data_frame(MAC_B, MAC_A, b"inside the overlap"));
+    pair.drain_a();
+    let held = pair.drain_b_holding();
+    assert_eq!(pair.frames_to_b.len(), 1);
+    assert_frame_payload(&pair.frames_to_b[0], b"inside the overlap");
+
+    // Past the overlap the replaced session is gone: a frame under it
+    // opens nothing at B.
+    pair.now += Duration::from_secs(51);
+    pair.b.on_tick(pair.now);
+    pair.tap_a(&data_frame(MAC_B, MAC_A, b"past the overlap"));
+    pair.drain_a();
+    pair.drain_b_holding();
+    assert_eq!(
+        pair.frames_to_b.len(),
+        1,
+        "the retired session opens nothing"
+    );
+
+    // The held response replays, the switch completes, and traffic
+    // crosses under the fresh session.
+    for mut bytes in held {
+        pair.a.on_udp_packet(pair.now, pair.from_b, &mut bytes);
+    }
+    pair.tap_a(&data_frame(MAC_B, MAC_A, b"after the rekey completes"));
+    pair.drain_a();
+    pair.drain_b();
+    assert_eq!(pair.frames_to_b.len(), 2);
+    assert_frame_payload(&pair.frames_to_b[1], b"after the rekey completes");
 }
 
 #[test]

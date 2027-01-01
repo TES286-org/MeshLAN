@@ -276,11 +276,13 @@ pub struct Engine {
     our_mac: Mac,
     our_addresses: Vec<IpAddr>,
     peers: Vec<Peer>,
-    /// The burst decode window of each peer, parallel to `peers`.
-    /// The windows live outside `Peer` so a run's chunks store into
-    /// a window while the session the run's headers authenticate
-    /// against stays borrowed.
-    bursts: Vec<BurstWindow>,
+    /// The burst state of each peer, parallel to `peers`: the decode
+    /// lane of the current session and the reassembly counters of the
+    /// peer's whole history. The lane of a replaced session lives with
+    /// that session inside `Peer::previous`; this one stays outside
+    /// `Peer` so a run's chunks store into a window while the session
+    /// the run's headers authenticate against stays borrowed.
+    bursts: Vec<PeerBursts>,
     mac_to_peer: HashMap<Mac, usize>,
     ip_to_mac: HashMap<IpAddr, Mac>,
     /// The underlay address of each peer, reversed, for the per-datagram
@@ -304,6 +306,12 @@ struct Peer {
     endpoint: Option<SocketAddr>,
     neighbor: Option<NeighborFacts>,
     session: Option<Session>,
+    /// The session the current one replaced, kept for receive until
+    /// the overlap the configuration states elapses. A peer that has
+    /// not noticed the rekey keeps sealing under the replaced keys,
+    /// and those packets deliver through this session instead of
+    /// dying at the fresh ones.
+    previous: Option<PreviousSession>,
     pending: Option<PendingInit>,
     /// The cookie this node holds from the peer, and when it arrived.
     cookie: Option<([u8; sizes::COOKIE], Instant)>,
@@ -313,6 +321,17 @@ struct Peer {
     /// While set, data attempts from the endpoint are skipped.
     penalty_until: Option<Instant>,
     rekey_at: Instant,
+}
+
+/// The replaced session of one peer: the session itself, the burst
+/// lane of its era, and the moment the replacement installed it. Both
+/// halves die together when the overlap retires the session, because a
+/// burst completes only under the session whose segment key verified
+/// its headers.
+struct PreviousSession {
+    session: Session,
+    lane: BurstLane,
+    replaced_at: Instant,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -457,6 +476,7 @@ impl Engine {
                 endpoint: peer.endpoint,
                 neighbor: None,
                 session: None,
+                previous: None,
                 pending: None,
                 cookie: None,
                 data_failures: 0,
@@ -471,7 +491,7 @@ impl Engine {
             secrets,
             our_mac,
             peers,
-            bursts: std::iter::repeat_with(BurstWindow::default)
+            bursts: std::iter::repeat_with(PeerBursts::default)
                 .take(burst_queues)
                 .collect(),
             mac_to_peer: HashMap::new(),
@@ -772,17 +792,27 @@ impl Engine {
     }
 
     /// Advance timers: pending retries, retry expiry, and the periodic
-    /// re-handshake. The tick also reclaims the state the return-routability
-    /// machinery tracks: cookies an initiator has forgotten, allowance
-    /// entries of sources gone quiet, the one-second budget window, and
-    /// burst decode windows whose reassembly grace elapsed. When a
-    /// peer's reassembly counters moved since their last statement and
-    /// the statement's period elapsed, the tick states them.
+    /// re-handshake. The tick also retires the replaced session of a
+    /// peer once the receive overlap elapses, and reclaims the state
+    /// the return-routability machinery tracks: cookies an initiator
+    /// has forgotten, allowance entries of sources gone quiet, the
+    /// one-second budget window, and burst decode windows whose
+    /// reassembly grace elapsed. When a peer's reassembly counters
+    /// moved since their last statement and the statement's period
+    /// elapsed, the tick states them.
     pub fn on_tick(&mut self, now: Instant) {
+        let overlap = self.config.session.receive_overlap();
         for idx in 0..self.peers.len() {
             self.step_pending(idx, now);
             self.step_rekey(idx, now);
-            self.bursts[idx].prune_expired(now);
+            if self.peers[idx]
+                .previous
+                .as_ref()
+                .is_some_and(|previous| now.duration_since(previous.replaced_at) >= overlap)
+            {
+                self.peers[idx].previous = None;
+            }
+            self.prune_bursts(idx, now);
             self.step_reassembly_summary(idx, now);
         }
         self.jar.prune(now);
@@ -794,6 +824,19 @@ impl Engine {
             .is_some_and(|admitted| now.duration_since(*admitted) >= Duration::from_secs(1))
         {
             self.unverified.pop_front();
+        }
+    }
+
+    /// Release the burst decode windows whose reassembly grace or span
+    /// elapsed, in the current lane of peer `idx` and in the lane of
+    /// its replaced session.
+    fn prune_bursts(&mut self, idx: usize, now: Instant) {
+        let PeerBursts { current, stats, .. } = &mut self.bursts[idx];
+        current.prune_expired(now, stats);
+        if let Some(previous) = self.peers[idx].previous.as_mut() {
+            previous
+                .lane
+                .prune_expired(now, &mut self.bursts[idx].stats);
         }
     }
 
@@ -818,7 +861,11 @@ impl Engine {
         stats.stated = counters;
         stats.stated_at = Some(now);
         let peer = hex::encode(self.peers[idx].keys.id);
-        let open = self.bursts[idx].windows.len();
+        let open = self.bursts[idx].current.windows.len()
+            + self.peers[idx]
+                .previous
+                .as_ref()
+                .map_or(0, |previous| previous.lane.windows.len());
         info!(
             peer,
             reassembled = counters.reassembled,
@@ -1073,19 +1120,35 @@ impl Engine {
     /// write the reconstructed frame to the interface. Returns
     /// whether the packet was delivered; the plain receive path uses
     /// it through the counter-window walk.
+    ///
+    /// The current session takes the packet first. A packet the
+    /// replaced session sealed — a rekey crossed a peer that has not
+    /// switched yet — opens under that one for as long as the receive
+    /// overlap keeps it, and only a packet neither session opens
+    /// returns `false`.
     fn open_data_packet(&mut self, idx: usize, packet: &mut [u8]) -> bool {
         let Some(peer_mac) = self.peers[idx].neighbor.as_ref().and_then(|n| n.mac) else {
             trace!("drop: peer declared no MAC to reconstruct the frame with");
             return false;
         };
         let our_mac = self.our_mac;
-        let Some(session) = self.peers[idx].session.as_mut() else {
-            return false;
-        };
-        let delivered = session.open_packet(packet, |decompressed| {
-            Self::deliver_decompressed(&mut self.actions, peer_mac, our_mac, decompressed);
-        });
-        delivered.is_some()
+        if let Some(session) = self.peers[idx].session.as_mut() {
+            let delivered = session.open_packet(packet, |decompressed| {
+                Self::deliver_decompressed(&mut self.actions, peer_mac, our_mac, decompressed);
+            });
+            if delivered.is_some() {
+                return true;
+            }
+        }
+        if let Some(PreviousSession { session, .. }) = self.peers[idx].previous.as_mut() {
+            let delivered = session.open_packet(packet, |decompressed| {
+                Self::deliver_decompressed(&mut self.actions, peer_mac, our_mac, decompressed);
+            });
+            if delivered.is_some() {
+                return true;
+            }
+        }
+        false
     }
 
     /// Open one reassembled burst of the session of peer `idx`, whose
@@ -1104,10 +1167,43 @@ impl Engine {
         let Some(session) = self.peers[idx].session.as_mut() else {
             return false;
         };
-        let delivered = session.open_burst_packet(id, packet, |decompressed| {
-            Self::deliver_decompressed(&mut self.actions, peer_mac, our_mac, decompressed);
-        });
-        delivered.is_some()
+        Self::open_burst_under(session, &mut self.actions, peer_mac, our_mac, id, packet)
+    }
+
+    /// Open one reassembled burst of the replaced session of peer
+    /// `idx`, whose lane completed it, at the counter its id names
+    /// under that session's keys. Returns whether the packet was
+    /// delivered; the replaced session the lane travelled with is the
+    /// only one whose token resolves the id.
+    fn open_previous_burst_packet(&mut self, idx: usize, id: u32, packet: &mut [u8]) -> bool {
+        let Some(peer_mac) = self.peers[idx].neighbor.as_ref().and_then(|n| n.mac) else {
+            trace!("drop: peer declared no MAC to reconstruct the frame with");
+            return false;
+        };
+        let our_mac = self.our_mac;
+        let Some(PreviousSession { session, .. }) = self.peers[idx].previous.as_mut() else {
+            return false;
+        };
+        Self::open_burst_under(session, &mut self.actions, peer_mac, our_mac, id, packet)
+    }
+
+    /// Open one reassembled burst under `session` and write the
+    /// reconstructed frame to the interface. An associated function,
+    /// so each caller borrows the session and the action list apart
+    /// from each other the way the two open paths do.
+    fn open_burst_under(
+        session: &mut Session,
+        actions: &mut Vec<Action>,
+        peer_mac: Mac,
+        our_mac: Mac,
+        id: u32,
+        packet: &mut [u8],
+    ) -> bool {
+        session
+            .open_burst_packet(id, packet, |decompressed| {
+                Self::deliver_decompressed(actions, peer_mac, our_mac, decompressed);
+            })
+            .is_some()
     }
 
     /// Reconstruct the Ethernet frame of one decompressed packet and
@@ -1141,8 +1237,15 @@ impl Engine {
     /// sealed packet as soon as its window holds enough data and
     /// parity to rebuild every chunk.
     ///
+    /// A run verifies under the current session's key first; one the
+    /// replaced session sealed — a rekey crossed a peer that has not
+    /// switched yet — falls through to that session's key and its own
+    /// lane, so the two eras reassemble apart and each burst completes
+    /// under the session that sealed it, for as long as the receive
+    /// overlap keeps the replaced one.
+    ///
     /// A datagram whose leading header fails its tag or its fields is
-    /// no burst of this session — a data packet whose ciphertext
+    /// no burst of either session — a data packet whose ciphertext
     /// starts with the magic byte, most likely — and the caller falls
     /// back to the data attempt. A run that stores chunks but
     /// completes nothing stays pending: the window waits for the
@@ -1155,43 +1258,81 @@ impl Engine {
     /// window of its own. Only the duplicate of a reassembled burst
     /// and the straggler of a burst too far behind store nothing.
     fn on_burst_datagram(&mut self, idx: usize, now: Instant, bytes: &mut [u8]) -> BurstOutcome {
-        let Some(session) = self.peers[idx].session.as_ref() else {
+        if self.peers[idx].session.is_none() {
             return BurstOutcome::NotABurst;
-        };
-        let key = session.recv_segment_key();
-        self.bursts[idx].prune_expired(now);
-        let mut completed: Vec<BurstAssembly> = Vec::new();
+        }
+        self.prune_bursts(idx, now);
+        let mut completed_current: Vec<BurstAssembly> = Vec::new();
+        let mut completed_previous: Vec<BurstAssembly> = Vec::new();
         let mut parsed = false;
         let mut offset = 0;
-        while offset < bytes.len() {
-            let window = &mut self.bursts[idx];
-            let Some((facts, consumed)) =
-                burst::absorb_run(&bytes[offset..], key, |facts, index, chunk| {
-                    window.ingest(facts, index, chunk, now);
-                })
-            else {
-                break;
-            };
-            parsed = true;
-            if let Some(assembly) = window.take_complete(&facts) {
-                debug!(
-                    id = assembly.facts.id,
-                    recovered = assembly.recovered,
-                    "burst reassembled"
-                );
-                completed.push(assembly);
+        'runs: while offset < bytes.len() {
+            // The current session's key first; the key borrow ends
+            // with the attempt, so the replaced session's lane below
+            // borrows nothing it holds.
+            {
+                let key = self.peers[idx]
+                    .session
+                    .as_ref()
+                    .expect("the entry check guaranteed a session")
+                    .recv_segment_key();
+                let PeerBursts { current, stats, .. } = &mut self.bursts[idx];
+                if let Some((facts, consumed)) =
+                    burst::absorb_run(&bytes[offset..], key, |facts, index, chunk| {
+                        current.ingest(facts, index, chunk, now, stats);
+                    })
+                {
+                    parsed = true;
+                    if let Some(assembly) = current.take_complete(&facts, stats) {
+                        debug!(
+                            id = assembly.facts.id,
+                            recovered = assembly.recovered,
+                            "burst reassembled"
+                        );
+                        completed_current.push(assembly);
+                    }
+                    if consumed == 0 {
+                        break 'runs;
+                    }
+                    offset += consumed;
+                    continue 'runs;
+                }
             }
-            if consumed == 0 {
-                break;
+            // The run rejected the current key: try the replaced
+            // session, whose lane keeps the id space and the completed
+            // memory of its own era.
+            if let Some(PreviousSession { session, lane, .. }) = self.peers[idx].previous.as_mut() {
+                let key = session.recv_segment_key();
+                let stats = &mut self.bursts[idx].stats;
+                if let Some((facts, consumed)) =
+                    burst::absorb_run(&bytes[offset..], key, |facts, index, chunk| {
+                        lane.ingest(facts, index, chunk, now, stats);
+                    })
+                {
+                    parsed = true;
+                    if let Some(assembly) = lane.take_complete(&facts, stats) {
+                        debug!(
+                            id = assembly.facts.id,
+                            recovered = assembly.recovered,
+                            "burst reassembled under the replaced session"
+                        );
+                        completed_previous.push(assembly);
+                    }
+                    if consumed == 0 {
+                        break 'runs;
+                    }
+                    offset += consumed;
+                    continue 'runs;
+                }
             }
-            offset += consumed;
+            break 'runs;
         }
-        // The key borrow ends with the walk; the completed bursts open
-        // under the same session below, at the counters their ids
-        // name.
+        // The key borrows end with the walk; the completed bursts open
+        // under the sessions whose lanes reassembled them, at the
+        // counters their ids name.
         let mut delivered = false;
         let mut open_failed = false;
-        for assembly in completed {
+        for assembly in completed_current {
             let sealed_len = usize::from(assembly.facts.sealed_len);
             let id = assembly.facts.id;
             let mut buffer = assembly.buffer;
@@ -1201,6 +1342,20 @@ impl Engine {
                 debug!(
                     peer = hex::encode(self.peers[idx].keys.id),
                     id, "drop: reassembled burst failed the counter its id names"
+                );
+                open_failed = true;
+            }
+        }
+        for assembly in completed_previous {
+            let sealed_len = usize::from(assembly.facts.sealed_len);
+            let id = assembly.facts.id;
+            let mut buffer = assembly.buffer;
+            if self.open_previous_burst_packet(idx, id, &mut buffer[..sealed_len]) {
+                delivered = true;
+            } else {
+                debug!(
+                    peer = hex::encode(self.peers[idx].keys.id),
+                    id, "drop: burst of the replaced session failed the counter its id names"
                 );
                 open_failed = true;
             }
@@ -1461,20 +1616,29 @@ impl Engine {
         now: Instant,
     ) {
         let replaced = self.peers[idx].session.take();
+        if let Some(session) = replaced {
+            // The replaced session stays for receive through the
+            // overlap, and its burst lane travels with it: the ids it
+            // sealed live in the token of that session, so its bursts
+            // reassemble apart from the fresh one's until both retire
+            // together.
+            self.peers[idx].previous = Some(PreviousSession {
+                session,
+                lane: std::mem::take(&mut self.bursts[idx].current),
+                replaced_at: now,
+            });
+        }
         self.peers[idx].session = Some(Session::new(keys, role, token, now));
         self.peers[idx].rekey_at = now
             + match role {
                 Role::Initiator => self.config.session.handshake_period,
                 Role::Responder => self.config.session.responder_period(),
             };
-        // A fresh session means fresh counters and a fresh segment
-        // key; the bursts of the old one can neither open nor verify
-        // any more, so their decode window resets with it.
-        self.bursts[idx].clear();
-        // A fresh session means fresh counters; whatever the old one's
-        // endpoint failed belongs to it.
+        // The fresh lane starts empty behind the fresh counters and
+        // the fresh segment key; whatever the endpoint failed under
+        // either session before belongs to them.
         self.clear_data_failures(idx);
-        if replaced.is_some() {
+        if self.peers[idx].previous.is_some() {
             info!(
                 peer = hex::encode(self.peers[idx].keys.id),
                 "session replaced"
@@ -1714,9 +1878,24 @@ enum BurstOutcome {
     NotABurst,
 }
 
-/// One peer's burst decode windows: the assemblies of the newest
-/// unfinished bursts, keyed by burst id, bounded in count and bytes
-/// and released by the reassembly grace.
+/// One peer's burst state: the decode lane of the current session and
+/// the reassembly counters of the peer's whole history, kept across
+/// every session replacement. The lane of a replaced session travels
+/// with that session — `PreviousSession` — so the two eras reassemble
+/// apart, each behind its own newest id and completed memory.
+#[derive(Default)]
+struct PeerBursts {
+    /// The lane of the current session.
+    current: BurstLane,
+    /// The counters of the peer's reassembly, outliving every session
+    /// replacement: the lanes clear with their sessions, the
+    /// diagnosis stays.
+    stats: BurstStats,
+}
+
+/// The decode windows of one session's bursts: the assemblies of the
+/// newest unfinished bursts, keyed by burst id, bounded in count and
+/// bytes and released by the reassembly grace.
 ///
 /// A burst id that names no open window still opens one when the id is
 /// newer than the newest id seen — the ordinary case — or when it sits
@@ -1729,7 +1908,7 @@ enum BurstOutcome {
 /// when the count or the byte budget would overflow, every window
 /// leaves once its grace — renewed by each arriving segment — runs
 /// out, and no window outlives the span.
-struct BurstWindow {
+struct BurstLane {
     /// The newest burst id of the session seen so far. It stays after
     /// its burst completed, so a duplicate cannot reopen a window.
     newest_id: Option<u32>,
@@ -1739,7 +1918,7 @@ struct BurstWindow {
     windows: VecDeque<OpenBurst>,
     /// The bytes the open windows hold, each at its worst case.
     bytes: usize,
-    /// The ids of the bursts this window reassembled, direct-mapped
+    /// The ids of the bursts this lane reassembled, direct-mapped
     /// by the residue the `COMPLETED_SLOTS` documentation states:
     /// the duplicate of a completed burst finds its id here, whatever
     /// else completes around it, until the id leaves the stale
@@ -1747,26 +1926,22 @@ struct BurstWindow {
     /// the mask keeps the index inside, and each slot holds the id
     /// plus one, so the zeroed slot holds none.
     completed: Box<[u32]>,
-    /// The counters of this peer's reassembly, kept across the
-    /// session replacement that clears the rest.
-    stats: BurstStats,
 }
 
-impl Default for BurstWindow {
+impl Default for BurstLane {
     fn default() -> Self {
-        BurstWindow {
+        BurstLane {
             newest_id: None,
             windows: VecDeque::new(),
             bytes: 0,
             completed: vec![0; COMPLETED_SLOTS].into_boxed_slice(),
-            stats: BurstStats::default(),
         }
     }
 }
 
-impl std::fmt::Debug for BurstWindow {
+impl std::fmt::Debug for BurstLane {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BurstWindow")
+        f.debug_struct("BurstLane")
             .field("newest_id", &self.newest_id)
             .field("windows", &self.windows.len())
             .field("bytes", &self.bytes)
@@ -1791,24 +1966,14 @@ fn window_bytes(facts: &burst::BurstFacts) -> usize {
     (usize::from(facts.data_count) + parities) * chunk_len
 }
 
-impl BurstWindow {
-    /// Forget every window, the newest id, and the completed memory:
-    /// used when a fresh session replaces the current one. The
-    /// counters stay — the windows clear, the diagnosis holds.
-    fn clear(&mut self) {
-        self.newest_id = None;
-        self.windows.clear();
-        self.bytes = 0;
-        self.completed.fill(0);
-    }
-
+impl BurstLane {
     /// Release the windows the grace or the span retired. The grace
     /// runs from each window's last arriving segment, so a window the
     /// path still feeds stays open however long the stragglers spread;
     /// the span bounds every window from its opening however chatty
     /// its stragglers are. A released window leaves its bytes behind,
     /// and the burst's later segments answer to the open policy above.
-    fn prune_expired(&mut self, now: Instant) {
+    fn prune_expired(&mut self, now: Instant, stats: &mut BurstStats) {
         let mut index = 0;
         while index < self.windows.len() {
             let expired = {
@@ -1823,13 +1988,13 @@ impl BurstWindow {
             let gone = self.windows.remove(index).expect("the window was checked");
             self.bytes -= window_bytes(&gone.assembly.facts);
             if now.duration_since(gone.opened) > REASSEMBLY_SPAN {
-                self.stats.counters.span_expired += 1;
+                stats.counters.span_expired += 1;
                 debug!(
                     id = gone.assembly.facts.id,
                     "drop: reassembly span elapsed on an incomplete burst"
                 );
             } else {
-                self.stats.counters.grace_expired += 1;
+                stats.counters.grace_expired += 1;
                 debug!(
                     id = gone.assembly.facts.id,
                     "drop: reassembly grace elapsed on an incomplete burst"
@@ -1842,14 +2007,14 @@ impl BurstWindow {
     /// the ring holds the count and byte bounds. One window always
     /// fits — the layout laws keep a single window far below the byte
     /// budget — so opening never fails.
-    fn open(&mut self, facts: &burst::BurstFacts, now: Instant) {
+    fn open(&mut self, facts: &burst::BurstFacts, now: Instant, stats: &mut BurstStats) {
         let budget = window_bytes(facts);
         while !self.windows.is_empty()
             && (self.windows.len() >= MAX_OPEN_BURSTS || self.bytes + budget > WINDOW_BYTE_BUDGET)
         {
             let evicted = self.windows.pop_front().expect("the ring holds a window");
             self.bytes -= window_bytes(&evicted.assembly.facts);
-            self.stats.counters.evicted += 1;
+            stats.counters.evicted += 1;
             debug!(
                 id = evicted.assembly.facts.id,
                 "drop: incomplete burst evicted by the window bounds"
@@ -1871,7 +2036,14 @@ impl BurstWindow {
     /// arrived — opens one too, without moving the newest id, unless
     /// the id names a reassembled burst. The duplicate of a
     /// completed burst, and anything further behind, stores nothing.
-    fn ingest(&mut self, facts: &burst::BurstFacts, index: u8, chunk: &[u8], now: Instant) {
+    fn ingest(
+        &mut self,
+        facts: &burst::BurstFacts,
+        index: u8,
+        chunk: &[u8],
+        now: Instant,
+        stats: &mut BurstStats,
+    ) {
         let window = if let Some(window) = self
             .windows
             .iter_mut()
@@ -1884,7 +2056,7 @@ impl BurstWindow {
             .is_none_or(|newest| burst_id_is_newer(facts.id, newest))
         {
             self.newest_id = Some(facts.id);
-            self.open(facts, now);
+            self.open(facts, now, stats);
             self.windows.back_mut().expect("the window just opened")
         } else if self
             .newest_id
@@ -1896,18 +2068,18 @@ impl BurstWindow {
             // completed around it.
             let slot = (facts.id & COMPLETED_SLOT_MASK) as usize;
             if self.completed[slot] == facts.id.wrapping_add(1) {
-                self.stats.counters.duplicates += 1;
+                stats.counters.duplicates += 1;
                 debug!(
                     id = facts.id,
                     "drop: segment of an already reassembled burst"
                 );
                 return;
             }
-            self.stats.counters.reopened += 1;
-            self.open(facts, now);
+            stats.counters.reopened += 1;
+            self.open(facts, now, stats);
             self.windows.back_mut().expect("the window just opened")
         } else {
-            self.stats.counters.stale += 1;
+            stats.counters.stale += 1;
             debug!(
                 id = facts.id,
                 "drop: segment of a burst too far behind the newest"
@@ -1921,7 +2093,11 @@ impl BurstWindow {
     /// complete the sealed packet, remembering the id as reassembled.
     /// A burst that names no window, or one still missing chunks,
     /// returns nothing.
-    fn take_complete(&mut self, facts: &burst::BurstFacts) -> Option<BurstAssembly> {
+    fn take_complete(
+        &mut self,
+        facts: &burst::BurstFacts,
+        stats: &mut BurstStats,
+    ) -> Option<BurstAssembly> {
         let position = self
             .windows
             .iter()
@@ -1933,9 +2109,9 @@ impl BurstWindow {
         self.bytes -= window_bytes(&window.assembly.facts);
         let slot = (window.assembly.facts.id & COMPLETED_SLOT_MASK) as usize;
         self.completed[slot] = window.assembly.facts.id.wrapping_add(1);
-        self.stats.counters.reassembled += 1;
+        stats.counters.reassembled += 1;
         if window.assembly.recovered {
-            self.stats.counters.recovered += 1;
+            stats.counters.recovered += 1;
         }
         Some(window.assembly)
     }
@@ -2077,7 +2253,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        burst_id_is_newer, reassembly_summary_due, window_bytes, BurstStats, BurstWindow,
+        burst_id_is_newer, reassembly_summary_due, window_bytes, BurstLane, BurstStats,
         COMPLETED_SLOTS, MAX_OPEN_BURSTS, REASSEMBLY_GRACE, REASSEMBLY_SPAN,
         REASSEMBLY_SUMMARY_PERIOD, STALE_REOPEN_DISTANCE, WINDOW_BYTE_BUDGET,
     };
@@ -2127,23 +2303,28 @@ mod tests {
         (offset + chunk_len).min(sealed) - offset
     }
 
-    /// Ingest one chunk of `index` into the window at `now`.
-    fn ingest(window: &mut BurstWindow, facts: &BurstFacts, index: u8, now: Instant) {
+    /// Ingest one chunk of `index` into the lane at `now`.
+    fn ingest(
+        lane: &mut BurstLane,
+        stats: &mut BurstStats,
+        facts: &BurstFacts,
+        index: u8,
+        now: Instant,
+    ) {
         let chunk = vec![0xa5u8; chunk_len_of(facts, index)];
-        window.ingest(facts, index, &chunk, now);
+        lane.ingest(facts, index, &chunk, now, stats);
     }
 
-    /// Ingest every chunk of `facts` into the window at `now`.
-    fn ingest_all(window: &mut BurstWindow, facts: &BurstFacts, now: Instant) {
+    /// Ingest every chunk of `facts` into the lane at `now`.
+    fn ingest_all(lane: &mut BurstLane, stats: &mut BurstStats, facts: &BurstFacts, now: Instant) {
         for index in 0..facts.data_count {
-            ingest(window, facts, index, now);
+            ingest(lane, stats, facts, index, now);
         }
     }
 
     /// The burst ids of the open windows, oldest first.
-    fn open_ids(window: &BurstWindow) -> Vec<u32> {
-        window
-            .windows
+    fn open_ids(lane: &BurstLane) -> Vec<u32> {
+        lane.windows
             .iter()
             .map(|open| open.assembly.facts.id)
             .collect()
@@ -2154,20 +2335,23 @@ mod tests {
         // Three bursts open windows; the oldest completes from the
         // stragglers that arrive after the newer ones opened.
         let now = Instant::now();
-        let mut window = BurstWindow::default();
+        let mut lane = BurstLane::default();
+        let mut stats = BurstStats::default();
         let first = facts_of(400, 100, 7);
         let second = facts_of(400, 100, 8);
         let third = facts_of(400, 100, 9);
-        ingest(&mut window, &first, 0, now);
-        ingest(&mut window, &second, 0, now);
-        ingest(&mut window, &third, 0, now);
-        assert_eq!(open_ids(&window), vec![7, 8, 9]);
+        ingest(&mut lane, &mut stats, &first, 0, now);
+        ingest(&mut lane, &mut stats, &second, 0, now);
+        ingest(&mut lane, &mut stats, &third, 0, now);
+        assert_eq!(open_ids(&lane), vec![7, 8, 9]);
         for index in 1..first.data_count {
-            ingest(&mut window, &first, index, now);
+            ingest(&mut lane, &mut stats, &first, index, now);
         }
-        let completed = window.take_complete(&first).expect("the oldest completes");
+        let completed = lane
+            .take_complete(&first, &mut stats)
+            .expect("the oldest completes");
         assert_eq!(completed.facts, first);
-        assert_eq!(open_ids(&window), vec![8, 9]);
+        assert_eq!(open_ids(&lane), vec![8, 9]);
     }
 
     #[test]
@@ -2178,34 +2362,35 @@ mod tests {
         // copies, so only what re-arrives reassembles — a straggler
         // tail alone never completes the burst.
         let now = Instant::now();
-        let mut window = BurstWindow::default();
+        let mut lane = BurstLane::default();
+        let mut stats = BurstStats::default();
         for id in 1..=u32::try_from(MAX_OPEN_BURSTS).expect("the bound fits an id") + 1 {
             let facts = facts_of(400, 100, id);
-            ingest(&mut window, &facts, 0, now);
+            ingest(&mut lane, &mut stats, &facts, 0, now);
         }
-        assert_eq!(window.windows.len(), MAX_OPEN_BURSTS);
+        assert_eq!(lane.windows.len(), MAX_OPEN_BURSTS);
         assert_eq!(
-            open_ids(&window).first(),
+            open_ids(&lane).first(),
             Some(&2),
             "the oldest burst left the ring"
         );
-        assert_eq!(window.stats.counters.evicted, 1);
+        assert_eq!(stats.counters.evicted, 1);
         let evicted = facts_of(400, 100, 1);
-        ingest(&mut window, &evicted, 1, now);
-        assert!(window.take_complete(&evicted).is_none());
-        assert_eq!(window.windows.len(), MAX_OPEN_BURSTS);
+        ingest(&mut lane, &mut stats, &evicted, 1, now);
+        assert!(lane.take_complete(&evicted, &mut stats).is_none());
+        assert_eq!(lane.windows.len(), MAX_OPEN_BURSTS);
         // A whole re-delivered burst reopens and reassembles from the
         // re-arrived segments alone.
-        ingest_all(&mut window, &evicted, now);
-        assert!(window.take_complete(&evicted).is_some());
+        ingest_all(&mut lane, &mut stats, &evicted, now);
+        assert!(lane.take_complete(&evicted, &mut stats).is_some());
         // The newest window still completes from its stragglers.
         let newest = facts_of(
             400,
             100,
             u32::try_from(MAX_OPEN_BURSTS).expect("the bound fits") + 1,
         );
-        ingest_all(&mut window, &newest, now);
-        assert!(window.take_complete(&newest).is_some());
+        ingest_all(&mut lane, &mut stats, &newest, now);
+        assert!(lane.take_complete(&newest, &mut stats).is_some());
     }
 
     #[test]
@@ -2214,52 +2399,60 @@ mod tests {
         // about 192 KB — the budget holds ten of those, far below the
         // count bound — so the bytes evict the oldest window first.
         let now = Instant::now();
-        let mut window = BurstWindow::default();
+        let mut lane = BurstLane::default();
+        let mut stats = BurstStats::default();
         let stride = u16::MAX;
         let sealed_len = usize::from(stride) - burst::HEADER_LEN + 1;
         for id in 1..=11 {
             let facts = facts_of(sealed_len, stride, id);
-            ingest(&mut window, &facts, 0, now);
+            ingest(&mut lane, &mut stats, &facts, 0, now);
         }
-        assert_eq!(window.windows.len(), 10, "the byte budget bound the ring");
-        assert_eq!(open_ids(&window).first(), Some(&2));
+        assert_eq!(lane.windows.len(), 10, "the byte budget bound the ring");
+        assert_eq!(open_ids(&lane).first(), Some(&2));
         // The evicted burst's straggler tail reopens one window and
         // stores in it; the tail alone reassembles nothing.
         let evicted = facts_of(sealed_len, stride, 1);
-        ingest(&mut window, &evicted, 1, now);
-        assert!(window.take_complete(&evicted).is_none());
-        assert_eq!(window.windows.len(), 10);
+        ingest(&mut lane, &mut stats, &evicted, 1, now);
+        assert!(lane.take_complete(&evicted, &mut stats).is_none());
+        assert_eq!(lane.windows.len(), 10);
     }
 
     #[test]
     fn the_grace_releases_idle_windows_and_their_bytes() {
         let now = Instant::now();
-        let mut window = BurstWindow::default();
+        let mut lane = BurstLane::default();
+        let mut stats = BurstStats::default();
         let first = facts_of(400, 100, 7);
         let second = facts_of(400, 100, 8);
-        ingest(&mut window, &first, 0, now);
-        ingest(&mut window, &second, 0, now);
-        let held = window.bytes;
+        ingest(&mut lane, &mut stats, &first, 0, now);
+        ingest(&mut lane, &mut stats, &second, 0, now);
+        let held = lane.bytes;
         assert!(held > 0);
         // At the grace edge the windows stay; one moment past it,
         // every idle window releases.
-        window.prune_expired(now + REASSEMBLY_GRACE);
-        assert_eq!(window.windows.len(), 2);
-        window.prune_expired(now + REASSEMBLY_GRACE + Duration::from_millis(1));
-        assert!(window.windows.is_empty());
-        assert_eq!(window.bytes, 0);
-        assert_eq!(window.stats.counters.grace_expired, 2);
+        lane.prune_expired(now + REASSEMBLY_GRACE, &mut stats);
+        assert_eq!(lane.windows.len(), 2);
+        lane.prune_expired(
+            now + REASSEMBLY_GRACE + Duration::from_millis(1),
+            &mut stats,
+        );
+        assert!(lane.windows.is_empty());
+        assert_eq!(lane.bytes, 0);
+        assert_eq!(stats.counters.grace_expired, 2);
         // The straggler of a released window reopens one — the burst
         // never reassembled, so a whole re-delivery would — and the
         // reopened window idles out by the grace like any other. The
         // newest id stays untouched by the reopen.
         let later = now + REASSEMBLY_GRACE + Duration::from_millis(1);
-        ingest(&mut window, &first, 1, later);
-        assert_eq!(open_ids(&window), vec![7]);
-        assert_eq!(window.newest_id, Some(8));
-        window.prune_expired(later + REASSEMBLY_GRACE + Duration::from_millis(1));
-        assert!(window.windows.is_empty());
-        assert_eq!(window.bytes, 0);
+        ingest(&mut lane, &mut stats, &first, 1, later);
+        assert_eq!(open_ids(&lane), vec![7]);
+        assert_eq!(lane.newest_id, Some(8));
+        lane.prune_expired(
+            later + REASSEMBLY_GRACE + Duration::from_millis(1),
+            &mut stats,
+        );
+        assert!(lane.windows.is_empty());
+        assert_eq!(lane.bytes, 0);
     }
 
     #[test]
@@ -2269,11 +2462,12 @@ mod tests {
         // the idle clock, so the window outlives the spread as long as
         // the gaps between arrivals stay inside the grace.
         let now = Instant::now();
-        let mut window = BurstWindow::default();
+        let mut lane = BurstLane::default();
+        let mut stats = BurstStats::default();
         let first = facts_of(400, 100, 7);
         let second = facts_of(400, 100, 8);
-        ingest(&mut window, &first, 0, now);
-        ingest(&mut window, &second, 0, now);
+        ingest(&mut lane, &mut stats, &first, 0, now);
+        ingest(&mut lane, &mut stats, &second, 0, now);
         // Six arrivals one step short of the grace apart keep the
         // windows alive six graces past their opening; a duplicate
         // segment renews the window as well as a fresh one, while the
@@ -2281,18 +2475,18 @@ mod tests {
         let mut arrival = now;
         for _ in 0..6 {
             arrival += grace_step();
-            window.prune_expired(arrival);
-            ingest(&mut window, &first, 0, arrival);
-            ingest(&mut window, &second, 0, arrival);
+            lane.prune_expired(arrival, &mut stats);
+            ingest(&mut lane, &mut stats, &first, 0, arrival);
+            ingest(&mut lane, &mut stats, &second, 0, arrival);
         }
-        assert_eq!(open_ids(&window), vec![7, 8]);
+        assert_eq!(open_ids(&lane), vec![7, 8]);
         // The spread burst completes from its later chunks long past
         // the grace its window opened under.
         for index in 1..first.data_count {
-            ingest(&mut window, &first, index, arrival);
+            ingest(&mut lane, &mut stats, &first, index, arrival);
         }
-        assert!(window.take_complete(&first).is_some());
-        assert_eq!(window.newest_id, Some(8));
+        assert!(lane.take_complete(&first, &mut stats).is_some());
+        assert_eq!(lane.newest_id, Some(8));
     }
 
     #[test]
@@ -2302,9 +2496,10 @@ mod tests {
         // every window from its opening, however chatty its
         // stragglers.
         let now = Instant::now();
-        let mut window = BurstWindow::default();
+        let mut lane = BurstLane::default();
+        let mut stats = BurstStats::default();
         let first = facts_of(400, 100, 7);
-        ingest(&mut window, &first, 0, now);
+        ingest(&mut lane, &mut stats, &first, 0, now);
         // Renewals one step short of the grace apart: the loop stops
         // before the span, and the last renewal lands inside the grace
         // of the span edge, so only the span can release the window
@@ -2312,15 +2507,15 @@ mod tests {
         let mut arrival = now;
         while arrival + grace_step() < now + REASSEMBLY_SPAN {
             arrival += grace_step();
-            window.prune_expired(arrival);
-            ingest(&mut window, &first, 0, arrival);
+            lane.prune_expired(arrival, &mut stats);
+            ingest(&mut lane, &mut stats, &first, 0, arrival);
         }
-        assert_eq!(open_ids(&window), vec![7]);
-        window.prune_expired(now + REASSEMBLY_SPAN + Duration::from_millis(1));
-        assert!(window.windows.is_empty(), "the span released the window");
-        assert_eq!(window.bytes, 0);
-        assert_eq!(window.stats.counters.span_expired, 1);
-        assert_eq!(window.stats.counters.grace_expired, 0);
+        assert_eq!(open_ids(&lane), vec![7]);
+        lane.prune_expired(now + REASSEMBLY_SPAN + Duration::from_millis(1), &mut stats);
+        assert!(lane.windows.is_empty(), "the span released the window");
+        assert_eq!(lane.bytes, 0);
+        assert_eq!(stats.counters.span_expired, 1);
+        assert_eq!(stats.counters.grace_expired, 0);
     }
 
     #[test]
@@ -2331,47 +2526,49 @@ mod tests {
         // window while it was the newest traffic. The stale distance
         // lets it open one late and reassemble.
         let now = Instant::now();
-        let mut window = BurstWindow::default();
+        let mut lane = BurstLane::default();
+        let mut stats = BurstStats::default();
         let older = facts_of(400, 100, 7);
         let newer = facts_of(400, 100, 8);
-        ingest_all(&mut window, &newer, now);
-        assert_eq!(window.newest_id, Some(8));
+        ingest_all(&mut lane, &mut stats, &newer, now);
+        assert_eq!(lane.newest_id, Some(8));
         // The whole older burst arrives behind the newer one and
         // reassembles through a reopened window; the newest id
         // stands.
-        ingest_all(&mut window, &older, now);
-        assert_eq!(open_ids(&window), vec![8, 7]);
-        assert_eq!(window.newest_id, Some(8));
-        assert!(window.take_complete(&older).is_some());
-        assert_eq!(open_ids(&window), vec![8]);
+        ingest_all(&mut lane, &mut stats, &older, now);
+        assert_eq!(open_ids(&lane), vec![8, 7]);
+        assert_eq!(lane.newest_id, Some(8));
+        assert!(lane.take_complete(&older, &mut stats).is_some());
+        assert_eq!(open_ids(&lane), vec![8]);
         // The reassembled id is remembered: a duplicate stores
         // nothing.
-        ingest(&mut window, &older, 0, now);
-        assert_eq!(open_ids(&window), vec![8]);
+        ingest(&mut lane, &mut stats, &older, 0, now);
+        assert_eq!(open_ids(&lane), vec![8]);
     }
 
     #[test]
     fn a_burst_far_behind_the_newest_opens_no_window() {
         let now = Instant::now();
-        let mut window = BurstWindow::default();
+        let mut lane = BurstLane::default();
+        let mut stats = BurstStats::default();
         let fresh = facts_of(400, 100, 1_000_000);
-        ingest(&mut window, &fresh, 0, now);
+        ingest(&mut lane, &mut stats, &fresh, 0, now);
         // One id inside the stale distance reopens a window; one past
         // it names traffic too old for its stragglers to matter.
         let edge = facts_of(400, 100, 1_000_000 - STALE_REOPEN_DISTANCE);
-        ingest(&mut window, &edge, 0, now);
+        ingest(&mut lane, &mut stats, &edge, 0, now);
         assert_eq!(
-            open_ids(&window),
+            open_ids(&lane),
             vec![1_000_000, 1_000_000 - STALE_REOPEN_DISTANCE]
         );
         let ancient = facts_of(400, 100, 1_000_000 - STALE_REOPEN_DISTANCE - 1);
-        ingest_all(&mut window, &ancient, now);
+        ingest_all(&mut lane, &mut stats, &ancient, now);
         assert_eq!(
-            open_ids(&window),
+            open_ids(&lane),
             vec![1_000_000, 1_000_000 - STALE_REOPEN_DISTANCE],
             "the ancient burst opened nothing"
         );
-        assert_eq!(window.newest_id, Some(1_000_000));
+        assert_eq!(lane.newest_id, Some(1_000_000));
     }
 
     #[test]
@@ -2391,7 +2588,8 @@ mod tests {
         // window, whatever else completes around it, and a burst the
         // path delayed whole reopens one as soon as it never completed.
         let now = Instant::now();
-        let mut window = BurstWindow::default();
+        let mut lane = BurstLane::default();
+        let mut stats = BurstStats::default();
         let newest = 5000u32;
         for id in 1..=newest {
             if id == 3 {
@@ -2399,22 +2597,22 @@ mod tests {
                 continue;
             }
             let facts = facts_of(400, 100, id);
-            ingest_all(&mut window, &facts, now);
-            assert!(window.take_complete(&facts).is_some());
+            ingest_all(&mut lane, &mut stats, &facts, now);
+            assert!(lane.take_complete(&facts, &mut stats).is_some());
         }
-        assert_eq!(window.newest_id, Some(newest));
+        assert_eq!(lane.newest_id, Some(newest));
         // The oldest completed burst still sits within the stale
         // distance: its duplicate finds its slot and stores nothing.
         let oldest = facts_of(400, 100, 1);
-        ingest_all(&mut window, &oldest, now);
-        assert!(window.windows.is_empty(), "the duplicate reopened nothing");
+        ingest_all(&mut lane, &mut stats, &oldest, now);
+        assert!(lane.windows.is_empty(), "the duplicate reopened nothing");
         // The delayed burst, older than every completion since, opens
         // its own window and reassembles.
         let delayed = facts_of(400, 100, 3);
-        ingest_all(&mut window, &delayed, now);
-        assert!(window.take_complete(&delayed).is_some());
+        ingest_all(&mut lane, &mut stats, &delayed, now);
+        assert!(lane.take_complete(&delayed, &mut stats).is_some());
         assert_eq!(
-            window.newest_id,
+            lane.newest_id,
             Some(newest),
             "the reopen moved no newest id"
         );
@@ -2423,48 +2621,52 @@ mod tests {
     #[test]
     fn the_reassembly_counters_name_each_cause() {
         let now = Instant::now();
-        let mut window = BurstWindow::default();
+        let mut lane = BurstLane::default();
+        let mut stats = BurstStats::default();
         let first = facts_of(400, 100, 7);
 
         // An ordinary reassembly counts alone.
-        ingest_all(&mut window, &first, now);
-        assert!(window.take_complete(&first).is_some());
-        assert_eq!(window.stats.counters.reassembled, 1);
-        assert_eq!(window.stats.counters.recovered, 0);
+        ingest_all(&mut lane, &mut stats, &first, now);
+        assert!(lane.take_complete(&first, &mut stats).is_some());
+        assert_eq!(stats.counters.reassembled, 1);
+        assert_eq!(stats.counters.recovered, 0);
 
         // A reassembly the parity rebuilt counts its recovery.
         let parity = facts_of(400, 100, 8);
         for index in 0..parity.data_count {
             if index != 2 {
-                ingest(&mut window, &parity, index, now);
+                ingest(&mut lane, &mut stats, &parity, index, now);
             }
         }
         let chunk_len = usize::from(parity.stride) - burst::HEADER_LEN;
         let parity_chunk = vec![0xa5; chunk_len];
-        window.ingest(&parity, parity.data_count, &parity_chunk, now);
-        assert!(window.take_complete(&parity).is_some());
-        assert_eq!(window.stats.counters.reassembled, 2);
-        assert_eq!(window.stats.counters.recovered, 1);
+        lane.ingest(&parity, parity.data_count, &parity_chunk, now, &mut stats);
+        assert!(lane.take_complete(&parity, &mut stats).is_some());
+        assert_eq!(stats.counters.reassembled, 2);
+        assert_eq!(stats.counters.recovered, 1);
 
         // A duplicate of a reassembled burst counts.
-        ingest(&mut window, &first, 0, now);
-        assert_eq!(window.stats.counters.duplicates, 1);
+        ingest(&mut lane, &mut stats, &first, 0, now);
+        assert_eq!(stats.counters.duplicates, 1);
 
         // A whole burst behind the newest reopens a window.
         let older = facts_of(400, 100, 6);
-        ingest(&mut window, &older, 0, now);
-        assert_eq!(window.stats.counters.reopened, 1);
+        ingest(&mut lane, &mut stats, &older, 0, now);
+        assert_eq!(stats.counters.reopened, 1);
 
         // A burst too far behind the newest counts as stale.
         let fresh = facts_of(400, 100, 100_000);
-        ingest(&mut window, &fresh, 0, now);
+        ingest(&mut lane, &mut stats, &fresh, 0, now);
         let ancient = facts_of(400, 100, 1_000);
-        ingest(&mut window, &ancient, 0, now);
-        assert_eq!(window.stats.counters.stale, 1);
+        ingest(&mut lane, &mut stats, &ancient, 0, now);
+        assert_eq!(stats.counters.stale, 1);
 
         // The silent windows the grace releases count, two at once.
-        window.prune_expired(now + REASSEMBLY_GRACE + Duration::from_millis(1));
-        assert_eq!(window.stats.counters.grace_expired, 2);
+        lane.prune_expired(
+            now + REASSEMBLY_GRACE + Duration::from_millis(1),
+            &mut stats,
+        );
+        assert_eq!(stats.counters.grace_expired, 2);
     }
 
     #[test]
@@ -2504,35 +2706,35 @@ mod tests {
     #[test]
     fn a_completed_burst_does_not_reopen_for_duplicates() {
         let now = Instant::now();
-        let mut window = BurstWindow::default();
+        let mut lane = BurstLane::default();
+        let mut stats = BurstStats::default();
         let first = facts_of(400, 100, 7);
-        ingest_all(&mut window, &first, now);
-        assert!(window.take_complete(&first).is_some());
-        assert!(window.windows.is_empty());
-        assert_eq!(window.bytes, 0);
+        ingest_all(&mut lane, &mut stats, &first, now);
+        assert!(lane.take_complete(&first, &mut stats).is_some());
+        assert!(lane.windows.is_empty());
+        assert_eq!(lane.bytes, 0);
         for index in 0..first.data_count {
-            ingest(&mut window, &first, index, now);
+            ingest(&mut lane, &mut stats, &first, index, now);
         }
-        assert!(window.windows.is_empty(), "the duplicate reopened nothing");
-        assert_eq!(window.bytes, 0);
+        assert!(lane.windows.is_empty(), "the duplicate reopened nothing");
+        assert_eq!(lane.bytes, 0);
         // The completed memory holds the id while later bursts pass
-        // through it, and a session replacement clears the memory
-        // with the rest.
+        // through it.
         let second = facts_of(400, 100, 8);
-        ingest_all(&mut window, &second, now);
-        assert!(window.take_complete(&second).is_some());
-        ingest(&mut window, &first, 0, now);
+        ingest_all(&mut lane, &mut stats, &second, now);
+        assert!(lane.take_complete(&second, &mut stats).is_some());
+        ingest(&mut lane, &mut stats, &first, 0, now);
         assert!(
-            window.windows.is_empty(),
+            lane.windows.is_empty(),
             "the completed id still reopens nothing"
         );
-        window.clear();
-        ingest(&mut window, &first, 0, now);
-        assert_eq!(
-            open_ids(&window),
-            vec![7],
-            "the cleared window accepts the id"
-        );
+        // The completed memory belongs to the one session that filled
+        // it: a fresh lane starts empty behind a fresh session, and
+        // the id it never saw opens a window of its own.
+        let mut fresh = BurstLane::default();
+        let mut fresh_stats = BurstStats::default();
+        ingest(&mut fresh, &mut fresh_stats, &first, 0, now);
+        assert_eq!(open_ids(&fresh), vec![7], "the fresh lane accepts the id");
     }
 
     #[test]
@@ -2541,31 +2743,15 @@ mod tests {
         // parity at the full chunk length — so a window that stored
         // nothing yet already holds its whole budget.
         let now = Instant::now();
-        let mut window = BurstWindow::default();
+        let mut lane = BurstLane::default();
+        let mut stats = BurstStats::default();
         let first = facts_of(400, 100, 7);
-        ingest(&mut window, &first, 0, now);
-        assert_eq!(window.bytes, window_bytes(&first));
-        ingest_all(&mut window, &first, now);
-        assert_eq!(window.bytes, window_bytes(&first));
-        assert!(window.take_complete(&first).is_some());
-        assert_eq!(window.bytes, 0);
-    }
-
-    #[test]
-    fn a_session_replacement_clears_the_windows() {
-        let now = Instant::now();
-        let mut window = BurstWindow::default();
-        let first = facts_of(400, 100, 7);
-        ingest(&mut window, &first, 0, now);
-        window.clear();
-        assert!(window.windows.is_empty());
-        assert_eq!(window.bytes, 0);
-        assert_eq!(window.newest_id, None);
-        // The cleared ring accepts an older id as the first burst of
-        // a fresh session.
-        let older = facts_of(400, 100, 3);
-        ingest(&mut window, &older, 0, now);
-        assert_eq!(open_ids(&window), vec![3]);
+        ingest(&mut lane, &mut stats, &first, 0, now);
+        assert_eq!(lane.bytes, window_bytes(&first));
+        ingest_all(&mut lane, &mut stats, &first, now);
+        assert_eq!(lane.bytes, window_bytes(&first));
+        assert!(lane.take_complete(&first, &mut stats).is_some());
+        assert_eq!(lane.bytes, 0);
     }
 
     /// The layout laws keep one window far below the byte budget, so
