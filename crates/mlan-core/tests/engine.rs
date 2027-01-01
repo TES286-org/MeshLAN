@@ -207,6 +207,11 @@ impl Pair {
         self.a.on_tap_frame(self.now, frame_bytes, VNET_ZERO);
     }
 
+    /// Inject a frame onto B's TAP device.
+    fn tap_b(&mut self, frame_bytes: &[u8]) {
+        self.b.on_tap_frame(self.now, frame_bytes, VNET_ZERO);
+    }
+
     /// Inject a frame with offload metadata onto A's TAP device.
     fn tap_a_vnet(&mut self, frame_bytes: &[u8], vnet: VnetHeader) {
         self.a.on_tap_frame(self.now, frame_bytes, vnet);
@@ -737,6 +742,49 @@ fn the_replaced_session_retires_at_the_end_of_the_overlap() {
     pair.drain_b();
     assert_eq!(pair.frames_to_b.len(), 2);
     assert_frame_payload(&pair.frames_to_b[1], b"after the rekey completes");
+}
+
+#[test]
+fn the_responder_seals_under_the_replaced_session_until_confirmed() {
+    let mut pair = Pair::build();
+    establish_session(&mut pair);
+    pair.frames_to_a.clear();
+    pair.frames_to_b.clear();
+
+    // The rekey fires at A. B installs the fresh session as the
+    // responder, which nothing confirmed yet, so the frame B sends
+    // right after the switch seals under the replaced session.
+    pair.now += Duration::from_secs(31);
+    pair.a.on_tick(pair.now);
+    pair.drain_a();
+    pair.tap_b(&data_frame(MAC_A, MAC_B, b"before the proof"));
+    let mut packets = pair.drain_b_holding();
+    assert_eq!(packets.len(), 2, "the response and the sealed frame");
+    // The frame arrives ahead of the response, the order a reordering
+    // path delivers them in: it sealed under the session A still
+    // holds as its current one, so it opens; a frame under the fresh
+    // keys would die here.
+    let mut frame_first = packets.remove(1);
+    pair.a
+        .on_udp_packet(pair.now, pair.from_b, &mut frame_first);
+    pair.drain_a();
+    assert_eq!(pair.frames_to_a.len(), 1);
+    assert_frame_payload(&pair.frames_to_a[0], b"before the proof");
+
+    // The response lands: A installs the fresh session and confirms
+    // it with a keepalive, which opens at B and carries no frame.
+    let mut response = packets.remove(0);
+    pair.a.on_udp_packet(pair.now, pair.from_b, &mut response);
+    pair.drain_a();
+    assert_eq!(pair.frames_to_b.len(), 0, "the keepalive carries no frame");
+
+    // The proof landed: B seals under the fresh session now, and the
+    // frame opens at A under it.
+    pair.tap_b(&data_frame(MAC_A, MAC_B, b"after the proof"));
+    pair.drain_b();
+    pair.drain_a();
+    assert_eq!(pair.frames_to_a.len(), 2);
+    assert_frame_payload(&pair.frames_to_a[1], b"after the proof");
 }
 
 #[test]
@@ -1424,6 +1472,10 @@ fn a_changed_mac_is_redeclared_and_traffic_recovers() {
     for mut bytes in responses {
         pair.a.on_udp_packet(pair.now, ADDR_B, &mut bytes);
     }
+    // A confirms the fresh session with a keepalive, which opens at B
+    // and writes no frame.
+    pair.drain_a();
+    assert_eq!(pair.frames_to_b.len(), 0, "the keepalive carries no frame");
     assert_eq!(
         pair.b.neighbor_of(&pair.a.identity()),
         Some((Some(new_mac), vec![IpAddr::V4(V4_A), IpAddr::V6(V6_A)]))

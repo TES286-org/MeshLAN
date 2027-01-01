@@ -705,7 +705,8 @@ impl Engine {
         };
         let packet_len = unicast_packet_len(eth.payload.len(), &vnet);
         if self.fits_wire(to, packet_len) {
-            let Some(session) = self.peers[idx].session.as_mut() else {
+            let previous = self.seals_under_previous(idx);
+            let Some(session) = Self::sealing_session(&mut self.peers, idx, previous) else {
                 return;
             };
             let (sealed, counter) = session.seal_frame(eth.ethertype, eth.payload, Some(vnet));
@@ -714,7 +715,7 @@ impl Engine {
                 to = %to,
                 "data packet sealed for the underlay"
             );
-            self.send_sealed(idx, to, sealed, counter);
+            self.send_sealed(idx, to, sealed, counter, previous);
             return;
         }
         if !vnet.is_gso() {
@@ -733,7 +734,8 @@ impl Engine {
             debug!(to = %to, "drop: GSO frame too large for one sub-frame");
             return;
         }
-        let Some(session) = self.peers[idx].session.as_mut() else {
+        let previous = self.seals_under_previous(idx);
+        let Some(session) = Self::sealing_session(&mut self.peers, idx, previous) else {
             return;
         };
         debug!(
@@ -1009,7 +1011,8 @@ impl Engine {
                 );
                 continue;
             }
-            let Some(session) = self.peers[idx].session.as_mut() else {
+            let previous = self.seals_under_previous(idx);
+            let Some(session) = Self::sealing_session(&mut self.peers, idx, previous) else {
                 continue;
             };
             let (sealed, counter) =
@@ -1019,7 +1022,7 @@ impl Engine {
                 to = %to,
                 "group packet sealed for the underlay"
             );
-            self.send_sealed(idx, to, sealed, counter);
+            self.send_sealed(idx, to, sealed, counter, previous);
         }
         if without_session {
             debug!(
@@ -1061,14 +1064,52 @@ impl Engine {
             .is_some_and(|layout| layout.burst_len <= datagram_budget)
     }
 
-    /// Queue one sealed data packet for `to`, sealed under `counter`:
-    /// a packet within the path budget travels as its own datagram,
-    /// and an oversized one — the giant form — travels as the
-    /// segmented burst the session wraps it into, under the id that
-    /// names `counter`. A packet no lawful burst holds is dropped,
-    /// which the `fits_wire` check upstream makes unreachable for
-    /// anything that reached this path.
-    fn send_sealed(&mut self, idx: usize, to: SocketAddr, sealed: Vec<u8>, counter: u64) {
+    /// Whether the frames of peer `idx` seal under the session the
+    /// current one replaced. The current session takes the traffic
+    /// once the peer proved it holds its keys — the response
+    /// confirmed the install, or a packet the session opened — and
+    /// until then the replaced one keeps it: the peer demonstrably
+    /// holds those keys, and a frame under them crosses the switch
+    /// without waiting for the proof. A peer with no replaced session
+    /// leaves only the current one, whatever it proved.
+    fn seals_under_previous(&self, idx: usize) -> bool {
+        !self.peers[idx]
+            .session
+            .as_ref()
+            .is_some_and(Session::confirmed)
+            && self.peers[idx].previous.is_some()
+    }
+
+    /// The session of peer `idx` that seals outgoing frames: the
+    /// current one, or the replaced one when `previous` names it. The
+    /// caller passes the same choice to `send_sealed`, so the burst
+    /// wrap and the sealed packet belong to one session. An associated
+    /// function over the peer table, so the caller keeps the rest of
+    /// the engine free while the session stays borrowed.
+    fn sealing_session(peers: &mut [Peer], idx: usize, previous: bool) -> Option<&mut Session> {
+        if previous {
+            peers[idx].previous.as_mut().map(|p| &mut p.session)
+        } else {
+            peers[idx].session.as_mut()
+        }
+    }
+
+    /// Queue one sealed data packet for `to`, sealed under `counter`
+    /// by the session `previous` names: a packet within the path
+    /// budget travels as its own datagram, and an oversized one — the
+    /// giant form — travels as the segmented burst the same session
+    /// wraps it into, under the id that names `counter`. A packet no
+    /// lawful burst holds is dropped, which the `fits_wire` check
+    /// upstream makes unreachable for anything that reached this
+    /// path.
+    fn send_sealed(
+        &mut self,
+        idx: usize,
+        to: SocketAddr,
+        sealed: Vec<u8>,
+        counter: u64,
+        previous: bool,
+    ) {
         let headers = match to.ip() {
             IpAddr::V4(_) => 20 + 8,
             IpAddr::V6(_) => 40 + 8,
@@ -1079,7 +1120,7 @@ impl Engine {
             return;
         }
         let stride = u16::try_from(path_budget).expect("the wire budget fits the field");
-        let Some(session) = self.peers[idx].session.as_mut() else {
+        let Some(session) = Self::sealing_session(&mut self.peers, idx, previous) else {
             return;
         };
         let Some(burst_bytes) =
@@ -1210,13 +1251,19 @@ impl Engine {
     /// queue it for the interface. An associated function, so the
     /// closure an open path hands its session borrows the actions
     /// list apart from the session itself; the view borrows the
-    /// plaintext, so the frame copies what it keeps, once.
+    /// plaintext, so the frame copies what it keeps, once. A keepalive
+    /// carries no frame: its open is the delivery, so it writes
+    /// nothing.
     fn deliver_decompressed(
         actions: &mut Vec<Action>,
         peer_mac: Mac,
         our_mac: Mac,
         decompressed: frame::DecompressedView<'_>,
     ) {
+        if frame::is_keepalive(&decompressed) {
+            debug!("keepalive opened; the session is confirmed");
+            return;
+        }
         let dst = decompressed.dst.unwrap_or(our_mac);
         let frame = frame::reconstruct(decompressed.ethertype, decompressed.payload, dst, peer_mac);
         debug!(
@@ -1557,6 +1604,16 @@ impl Engine {
             endpoint = %from,
             "session established as initiator"
         );
+        // The response proved the peer derived the fresh keys; the
+        // keepalive proves the same to it at once, so its sender stops
+        // preferring the session this one replaced without waiting
+        // for data traffic to carry the proof.
+        if let Some(session) = self.peers[idx].session.as_mut() {
+            self.actions.push(Action::SendPacket {
+                to: from,
+                bytes: session.seal_keepalive(),
+            });
+        }
     }
 
     fn initiate(&mut self, idx: usize, now: Instant) {

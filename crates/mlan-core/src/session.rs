@@ -83,10 +83,20 @@ pub struct Session {
     pub token: [u8; crate::sizes::TOKEN],
     /// When the session was installed.
     pub established: Instant,
+    /// Whether the peer proved it holds this session's receive keys:
+    /// the response confirmed an initiator's install, or a packet the
+    /// session opened. The sender prefers the session this one
+    /// replaced until the proof lands, because the peer demonstrably
+    /// holds those keys.
+    confirmed: bool,
 }
 
 impl Session {
-    /// Install a session from derived keys.
+    /// Install a session from derived keys. The role sets the
+    /// confirmation: an initiator's install is confirmed at once,
+    /// because the response it processed carried the confirmation tag
+    /// the fresh keys derive; a responder's install waits for the
+    /// proof, because the response it sent may never arrive.
     pub fn new(
         keys: SessionKeys,
         role: Role,
@@ -100,6 +110,7 @@ impl Session {
             recv: RecvWindow::default(),
             token,
             established: now,
+            confirmed: role == Role::Initiator,
         }
     }
 
@@ -151,10 +162,30 @@ impl Session {
         (packet, counter)
     }
 
+    /// Seal one keepalive: a data packet that carries no frame, only
+    /// the authentication of this session's keys under the next
+    /// counter. The initiator of a handshake sends one when it
+    /// installs the session, which proves to the responder at once
+    /// that the response arrived; see `docs/PROTOCOL.md`.
+    pub fn seal_keepalive(&mut self) -> Vec<u8> {
+        let counter = self.send_counter;
+        self.send_counter += 1;
+        crypto::seal_keepalive(self.role.send_key(&self.keys), counter)
+    }
+
+    /// Whether the peer proved it holds this session's receive keys:
+    /// the response confirmed an initiator's install, or a packet the
+    /// session opened. Until the proof lands, the engine seals
+    /// outgoing frames under the session this one replaced.
+    pub fn confirmed(&self) -> bool {
+        self.confirmed
+    }
+
     /// Decrypt one data packet and hand its decompressed form to
     /// `deliver`. Returns `None` when every candidate in the window
     /// fails the tag, and the value `deliver` returned when one
-    /// accepts.
+    /// accepts. An accepting packet proves the peer holds this
+    /// session's keys, which confirms it.
     ///
     /// The decryption runs in place over the packet's own bytes: the
     /// cipher leaves them untouched while a candidate's tag rejects
@@ -168,8 +199,13 @@ impl Session {
         packet: &mut [u8],
         deliver: impl FnMut(frame::DecompressedView<'_>) -> T,
     ) -> Option<T> {
-        self.recv
-            .try_open(self.role.recv_key(&self.keys), packet, deliver)
+        let opened = self
+            .recv
+            .try_open(self.role.recv_key(&self.keys), packet, deliver);
+        if opened.is_some() {
+            self.confirmed = true;
+        }
+        opened
     }
 
     /// Decrypt one reassembled burst whose segments carried the id `id`
@@ -195,8 +231,13 @@ impl Session {
         deliver: impl FnMut(frame::DecompressedView<'_>) -> T,
     ) -> Option<T> {
         let counter = self.counter_of_burst(id);
-        self.recv
-            .try_open_at(counter, self.role.recv_key(&self.keys), packet, deliver)
+        let opened =
+            self.recv
+                .try_open_at(counter, self.role.recv_key(&self.keys), packet, deliver);
+        if opened.is_some() {
+            self.confirmed = true;
+        }
+        opened
     }
 
     /// The counter of the sealed packet the burst id names. The id
@@ -549,6 +590,47 @@ mod tests {
             });
         }
         assert_eq!(window.highest, Some(7));
+    }
+
+    #[test]
+    fn a_keepalive_round_trips_and_confirms_the_responder() {
+        // An initiator's install is confirmed at once: the response it
+        // processed carried the confirmation tag the fresh keys
+        // derive. A responder's install waits for the proof, and the
+        // keepalive the initiator sends is one: the open succeeds, no
+        // frame comes of it, and the session stands confirmed.
+        let traffic_key = TrafficKey::new(&[0x42u8; 32]);
+        let segment_key = crypto::SegmentKey::new(&[0x42u8; 32]);
+        let keys = SessionKeys {
+            initiate: traffic_key.clone(),
+            respond: traffic_key,
+            initiate_segments: segment_key.clone(),
+            respond_segments: segment_key,
+        };
+        let mut initiator = Session::new(
+            keys.clone(),
+            Role::Initiator,
+            [0u8; crate::sizes::TOKEN],
+            Instant::now(),
+        );
+        assert!(initiator.confirmed(), "the response confirmed the install");
+        let mut responder = Session::new(
+            keys,
+            Role::Responder,
+            [0u8; crate::sizes::TOKEN],
+            Instant::now(),
+        );
+        assert!(
+            !responder.confirmed(),
+            "the response proves nothing to its sender"
+        );
+        let mut keepalive = initiator.seal_keepalive();
+        responder
+            .open_packet(&mut keepalive, |opened| {
+                assert!(frame::is_keepalive(&opened));
+            })
+            .expect("the keepalive opens");
+        assert!(responder.confirmed(), "the open proved the keys");
     }
 
     #[test]

@@ -464,6 +464,14 @@ pub(crate) fn seal_group_data(
     seal(key, counter, compressed)
 }
 
+/// Seal one session keepalive: the bare-marker form of
+/// `frame::compress_keepalive`, encrypted as a data packet. The
+/// packet carries no frame; it carries the authentication of the
+/// session's keys under the counter it names.
+pub(crate) fn seal_keepalive(key: &TrafficKey, counter: u64) -> Vec<u8> {
+    seal(key, counter, frame::compress_keepalive())
+}
+
 /// Seal one compressed form: the keystream applies in place and the
 /// tag lands in the tail, so the packet crosses with no copy beyond
 /// the compression itself when the builder reserved room for the tag.
