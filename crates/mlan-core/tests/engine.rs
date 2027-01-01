@@ -830,6 +830,56 @@ fn a_retried_initiation_gets_the_response_again() {
 }
 
 #[test]
+fn a_retried_initiation_from_a_roamed_source_moves_the_endpoint() {
+    let mut pair = Pair::build();
+    establish_session(&mut pair);
+    pair.frames_to_b.clear();
+
+    // A rekey fires and the path loses the response; the initiator
+    // roams to a new underlay address before its retry timer fires.
+    pair.now += Duration::from_secs(31);
+    pair.a.on_tick(pair.now);
+    pair.drain_a();
+    drop(pair.drain_b_holding());
+
+    // The retry crosses from the roamed address: the stored response
+    // answers it there, and the endpoint follows the retry's source
+    // the way every answered initiation's does.
+    let roamed = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4799);
+    pair.now += Duration::from_secs(6);
+    pair.a.on_tick(pair.now);
+    let mut retry = pair
+        .outbound_a()
+        .into_iter()
+        .find_map(|(_, bytes)| (bytes[0] == 0x01).then_some(bytes))
+        .expect("the retried initiation");
+    pair.b.on_udp_packet(pair.now, roamed, &mut retry);
+    let answered = pair
+        .b
+        .take_actions()
+        .into_iter()
+        .filter_map(|action| match action {
+            Action::SendPacket { bytes, .. } => Some(bytes),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(answered.len(), 1, "the stored response crossed again");
+    assert_eq!(pair.b.endpoint_of(&pair.a.identity()), Some(roamed));
+
+    // The roamed initiator completes the switch, and its traffic from
+    // the new address crosses: the dispatch map follows the endpoint.
+    for mut bytes in answered {
+        pair.a.on_udp_packet(pair.now, pair.from_b, &mut bytes);
+    }
+    pair.from_a = roamed;
+    pair.tap_a(&data_frame(MAC_B, MAC_A, b"after roaming"));
+    pair.drain_a();
+    pair.drain_b();
+    assert_eq!(pair.frames_to_b.len(), 1);
+    assert_frame_payload(&pair.frames_to_b[0], b"after roaming");
+}
+
+#[test]
 fn a_data_packet_with_a_control_first_byte_still_arrives() {
     let mut pair = Pair::build();
     establish_session(&mut pair);

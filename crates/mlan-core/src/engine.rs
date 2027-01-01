@@ -1363,20 +1363,27 @@ impl Engine {
         'runs: while offset < bytes.len() {
             // The current session's key first; the key borrow ends
             // with the attempt, so the replaced session's lane below
-            // borrows nothing it holds.
+            // borrows nothing it holds. Each walk hands the other
+            // session's key along, so a run ends where the other era's
+            // segments begin inside a merged datagram, and the walk
+            // below picks them up.
             {
                 let key = self.peers[idx]
                     .session
                     .as_ref()
                     .expect("the entry check guaranteed a session")
                     .recv_segment_key();
+                let other = self.peers[idx]
+                    .previous
+                    .as_ref()
+                    .map(|previous| previous.session.recv_segment_key());
                 let PeerBursts {
                     current,
                     stats,
                     bounds,
                 } = &mut self.bursts[idx];
                 if let Some((facts, consumed)) =
-                    burst::absorb_run(&bytes[offset..], key, |facts, index, chunk| {
+                    burst::absorb_run(&bytes[offset..], key, other, |facts, index, chunk| {
                         current.ingest(facts, index, chunk, now, stats, bounds);
                     })
                 {
@@ -1399,11 +1406,18 @@ impl Engine {
             // The run rejected the current key: try the replaced
             // session, whose lane keeps the id space and the completed
             // memory of its own era.
-            if let Some(PreviousSession { session, lane, .. }) = self.peers[idx].previous.as_mut() {
+            // The two sessions of the peer sit in different fields of
+            // one record, so both keys borrow at once: the run's own
+            // and the other era's the walk hands along.
+            let Peer {
+                session, previous, ..
+            } = &mut self.peers[idx];
+            let other = session.as_ref().map(Session::recv_segment_key);
+            if let Some(PreviousSession { session, lane, .. }) = previous.as_mut() {
                 let key = session.recv_segment_key();
                 let PeerBursts { stats, bounds, .. } = &mut self.bursts[idx];
                 if let Some((facts, consumed)) =
-                    burst::absorb_run(&bytes[offset..], key, |facts, index, chunk| {
+                    burst::absorb_run(&bytes[offset..], key, other, |facts, index, chunk| {
                         lane.ingest(facts, index, chunk, now, stats, bounds);
                     })
                 {
@@ -1496,12 +1510,26 @@ impl Engine {
         // response answers the retry verbatim, so the switch completes
         // within one retry period instead of the next periodic
         // handshake. The token names a handshake this node verified
-        // and answered in full.
+        // and answered in full, and the retry carries the same
+        // signature: the check re-verifies it, so a forged variant of
+        // a captured initiation answers nothing, and the endpoint
+        // follows the retry's source the way every answered
+        // initiation's does — the initiator may have roamed between
+        // the attempt and the retry.
         if self.peers[idx]
             .session
             .as_ref()
             .is_some_and(|s| s.role == Role::Responder && s.token == initiation.token)
         {
+            let our_id = self.secrets.identity();
+            let transcript = initiation.transcript(&our_id);
+            if crypto::verify_transcript(&initiation.initiator, &transcript, &initiation.signature)
+                .is_err()
+            {
+                debug!("drop: retried initiation signature rejected");
+                return;
+            }
+            self.set_endpoint(idx, from);
             if let Some(bytes) = self.retranslatable_response(idx, now) {
                 info!(
                     peer = hex::encode(self.peers[idx].keys.id),
@@ -2053,10 +2081,11 @@ struct PeerBursts {
 /// eviction doubles the bound that fired, and a grace expiry doubles
 /// the grace, both up to their limits. Growth is sticky and costs
 /// nothing while the lanes sit idle, because the bounds only release
-/// memory while windows exist. The limits hold the memory a
-/// whitelisted peer — the only sender whose segments pass a lane's
-/// tag — can pin, which is the ceiling a broken or hostile peer pays
-/// for.
+/// memory while windows exist. The limits hold the memory one lane of
+/// a whitelisted peer — the only sender whose segments pass a lane's
+/// tag — can pin, doubled for the duration of a receive overlap while
+/// the replaced session's lane lives: the ceiling a broken or hostile
+/// peer pays for.
 #[derive(Debug, Clone, Copy)]
 struct BurstBounds {
     /// How many unfinished bursts the lanes hold at once.
