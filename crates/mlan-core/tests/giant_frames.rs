@@ -1028,8 +1028,10 @@ fn bursts_in_flight_survive_the_rekey_that_supersedes_them() {
 
 #[test]
 fn one_datagram_holds_runs_of_both_sessions_of_a_rekey() {
+    // The no-parity profile: nothing rebuilds a silently dropped
+    // chunk, so the run disambiguation alone carries both frames.
     let now = Instant::now();
-    let (mut a, mut b) = warm_pair(now);
+    let (mut a, mut b) = warm_pair_under(now, 1500, mlan_core::burst::ParityProfile::None);
     let old_burst = seal_giant(&mut a, now, 0x5b);
     let later = now + Duration::from_secs(3601);
     a.on_tick(later);
@@ -1038,8 +1040,8 @@ fn one_datagram_holds_runs_of_both_sessions_of_a_rekey() {
 
     // A datagram the receive offload merges across the switch: the
     // tail run of the replaced session's burst and the head run of
-    // the fresh one, concatenated. The walk stores each run under the
-    // key that verified it, and neither run completes a burst yet.
+    // the fresh one, concatenated. Each run stores under the key that
+    // verified it, and neither run completes a burst yet.
     let old_segments = segments_of(&old_burst);
     let fresh_segments = segments_of(&fresh_burst);
     let mut merged = old_segments[old_segments.len() - 1].to_vec();

@@ -1239,12 +1239,17 @@ fn rebuild_two(
 /// fails its tag or fields costs the wire position it sits at alone:
 /// the walk advances by the expected wire length and continues, so the
 /// chunks around a corrupted segment still reassemble and the parities
-/// cover the hole. A short trailing segment holds the tail — the last
-/// data chunk — and nothing else; the walk accepts it as such and no
-/// further.
+/// cover the hole — unless `other`, the segment key of the other
+/// session of a rekey, verifies the header, which names a segment of
+/// that session: the run ends before it, and the caller walks what
+/// follows under that key, so a merged datagram that spans the switch
+/// holds runs of both sessions. A short trailing segment holds the
+/// tail — the last data chunk — and nothing else; the walk accepts it
+/// as such and no further.
 pub fn absorb_run(
     bytes: &[u8],
     key: &crate::crypto::SegmentKey,
+    other: Option<&crate::crypto::SegmentKey>,
     mut absorb: impl FnMut(&BurstFacts, u8, &[u8]),
 ) -> Option<(BurstFacts, usize)> {
     let (scheme, stride, index, count, sealed_len, id) = take_header(bytes, key)?;
@@ -1316,7 +1321,14 @@ pub fn absorb_run(
                 }
             }
             // A header that fails its tag or fields costs the segment
-            // at this wire position alone; the walk advances past it.
+            // at this wire position alone — unless the other key the
+            // caller names verifies one, which names a segment of the
+            // other session of a rekey: the run ends here, and the
+            // caller walks what follows under that key. The walk
+            // advances past a header both keys reject.
+            None if other.is_some_and(|other| take_header_at(bytes, offset, other).is_some()) => {
+                return Some((facts, offset));
+            }
             None => (
                 wire_len(expected),
                 facts.successor(expected).unwrap_or(expected),
@@ -1624,8 +1636,8 @@ mod tests {
         let burst = build(&key, &sealed, STRIDE, 0x0dd0_bee5, ParityProfile::None)
             .expect("the burst builds");
         let mut indices = Vec::new();
-        let (facts, consumed) =
-            absorb_run(&burst, &key, |_, index, _| indices.push(index)).expect("the run parses");
+        let (facts, consumed) = absorb_run(&burst, &key, None, |_, index, _| indices.push(index))
+            .expect("the run parses");
         assert_eq!(facts, facts_of(layout, sealed.len(), 0x0dd0_bee5));
         assert_eq!(consumed, burst.len());
         assert_eq!(indices.len(), layout.data_count);
@@ -1698,7 +1710,8 @@ mod tests {
             (ParityProfile::Resilient, SCHEME_STRIPED_EVENODD),
         ] {
             let burst = build(&key, &sealed, stride, 7, profile).expect("the burst builds");
-            let (facts, consumed) = absorb_run(&burst, &key, |_, _, _| {}).expect("the run parses");
+            let (facts, consumed) =
+                absorb_run(&burst, &key, None, |_, _, _| {}).expect("the run parses");
             assert_eq!(facts.scheme, scheme, "profile {profile:?}");
             assert_eq!(consumed, burst.len());
         }
@@ -1709,7 +1722,7 @@ mod tests {
         let longest_burst =
             build(&key, &longest, stride, 7, ParityProfile::None).expect("the longest burst");
         assert_eq!(
-            absorb_run(&longest_burst, &key, |_, _, _| {})
+            absorb_run(&longest_burst, &key, None, |_, _, _| {})
                 .expect("the run parses")
                 .0
                 .data_count,
@@ -1741,7 +1754,7 @@ mod tests {
             let tag = key.header_tag(&fields);
             burst[FIELDS_LEN..HEADER_LEN].copy_from_slice(&tag);
             assert!(
-                absorb_run(&burst, &key, |_, _, _| {}).is_none(),
+                absorb_run(&burst, &key, None, |_, _, _| {}).is_none(),
                 "{note} parses nothing"
             );
         }
@@ -1828,7 +1841,7 @@ mod tests {
         // The whole burst as one datagram — the merge the receive
         // offload builds — hands over every chunk in wire order.
         let mut absorbed: Vec<(u8, Vec<u8>)> = Vec::new();
-        let (facts, consumed) = absorb_run(&burst, &key, |_, index, chunk| {
+        let (facts, consumed) = absorb_run(&burst, &key, None, |_, index, chunk| {
             absorbed.push((index, chunk.to_vec()));
         })
         .expect("the run parses");
@@ -1862,8 +1875,8 @@ mod tests {
         assert_eq!(layout.scheme, SCHEME_STRIPED_EVENODD);
         let burst = build(&key(), &sealed, stride, 9, ParityProfile::Adaptive).expect("the burst");
         let mut indices = Vec::new();
-        let (facts, consumed) =
-            absorb_run(&burst, &key(), |_, index, _| indices.push(index)).expect("the run parses");
+        let (facts, consumed) = absorb_run(&burst, &key(), None, |_, index, _| indices.push(index))
+            .expect("the run parses");
         assert_eq!(facts, facts_of(layout, sealed.len(), 9));
         assert_eq!(consumed, burst.len());
         let count = u8::try_from(layout.data_count).expect("the count fits a byte");
@@ -2225,7 +2238,7 @@ mod tests {
         let burst = build(&key(), &sealed, STRIDE, 7, ParityProfile::Adaptive).expect("the burst");
         let key = key();
         let mut absorbed = Vec::new();
-        let (_, consumed) = absorb_run(&burst, &key, |_, index, chunk| {
+        let (_, consumed) = absorb_run(&burst, &key, None, |_, index, chunk| {
             absorbed.push((index, chunk.to_vec()));
         })
         .expect("the run parses");
@@ -2314,7 +2327,7 @@ mod tests {
         let parities = layout.parity_count();
         let start = (parities + 2) * usize::from(STRIDE);
         let mut absorbed = Vec::new();
-        let (facts, consumed) = absorb_run(&burst[start..], &key, |_, index, chunk| {
+        let (facts, consumed) = absorb_run(&burst[start..], &key, None, |_, index, chunk| {
             absorbed.push((index, chunk.to_vec()));
         })
         .expect("the run parses");
@@ -2354,7 +2367,7 @@ mod tests {
         datagram.extend_from_slice(&second_burst);
 
         let mut chunks = Vec::new();
-        let (facts, consumed) = absorb_run(&datagram, &key, |_, index, chunk| {
+        let (facts, consumed) = absorb_run(&datagram, &key, None, |_, index, chunk| {
             chunks.push((index, chunk.to_vec()));
         })
         .expect("the first run parses");
@@ -2372,8 +2385,10 @@ mod tests {
 
         let mut second_chunks = 0;
         let (second_facts, second_consumed) =
-            absorb_run(&datagram[consumed..], &key, |_, _, _| second_chunks += 1)
-                .expect("the second run parses");
+            absorb_run(&datagram[consumed..], &key, None, |_, _, _| {
+                second_chunks += 1;
+            })
+            .expect("the second run parses");
         assert_eq!(second_facts, facts_of(second_layout, second.len(), 12));
         assert_eq!(second_consumed, second_burst.len());
         assert_eq!(consumed + second_consumed, datagram.len());
@@ -2403,7 +2418,7 @@ mod tests {
             merged.extend_from_slice(pieces[position]);
         }
         let mut indices = Vec::new();
-        let (facts, consumed) = absorb_run(&merged, &key, |_, index, chunk| {
+        let (facts, consumed) = absorb_run(&merged, &key, None, |_, index, chunk| {
             indices.push((index, chunk.len()));
         })
         .expect("the reordered run parses");
@@ -2446,7 +2461,7 @@ mod tests {
             let mut datagram = prefix.clone();
             datagram.extend_from_slice(&next_burst);
             let mut indices = Vec::new();
-            let (facts, consumed) = absorb_run(&datagram, &key, |_, index, _| {
+            let (facts, consumed) = absorb_run(&datagram, &key, None, |_, index, _| {
                 indices.push(index);
             })
             .expect("the first run parses");
@@ -2454,7 +2469,8 @@ mod tests {
             assert_eq!(consumed, prefix.len());
             assert_eq!(indices.len(), kept);
             let (next_facts, next_consumed) =
-                absorb_run(&datagram[consumed..], &key, |_, _, _| {}).expect("the next run parses");
+                absorb_run(&datagram[consumed..], &key, None, |_, _, _| {})
+                    .expect("the next run parses");
             assert_eq!(next_facts, facts_of(next_layout, next.len(), 8));
             assert_eq!(next_consumed, next_burst.len());
         }
@@ -2465,7 +2481,53 @@ mod tests {
         let key = key();
         let sealed = sealed();
         let burst = build(&key, &sealed, STRIDE, 7, ParityProfile::Adaptive).expect("the burst");
-        assert!(absorb_run(&burst, &other_key(), |_, _, _| {}).is_none());
+        assert!(absorb_run(&burst, &other_key(), None, |_, _, _| {}).is_none());
+    }
+
+    #[test]
+    fn a_run_ends_where_the_other_keys_segment_begins() {
+        // One datagram the receive offload merged across a rekey: the
+        // whole of a burst under one session's key, then the whole of
+        // a burst under the other's. The walk under the first key ends
+        // at the other's segment — the caller walks it under its own
+        // key — instead of skipping it the way a corrupted segment is
+        // skipped, which is what the walk does when no other key is
+        // named.
+        let key = key();
+        let other = other_key();
+        let sealed = sealed();
+        let ours = build(&key, &sealed, STRIDE, 7, ParityProfile::Adaptive).expect("the burst");
+        let theirs = build(&other, &sealed, STRIDE, 8, ParityProfile::Adaptive).expect("the burst");
+        let mut merged = ours.clone();
+        merged.extend_from_slice(&theirs);
+
+        let mut indices = Vec::new();
+        let (_facts, consumed) = absorb_run(&merged, &key, Some(&other), |_, index, _| {
+            indices.push(index);
+        })
+        .expect("the run of the first key parses");
+        assert_eq!(
+            consumed,
+            ours.len(),
+            "the run ends where the other key's segment begins"
+        );
+        assert!(!indices.is_empty(), "the run absorbed its own segments");
+
+        let (_their_facts, their_consumed) =
+            absorb_run(&merged[consumed..], &other, Some(&key), |_, _, _| {})
+                .expect("the other key walks its own run");
+        assert_eq!(their_consumed, theirs.len());
+
+        // Without the other key named, the walk cannot tell the
+        // foreign segment from a corrupted one of its own burst, and
+        // skips it: the run then spans the whole datagram.
+        let (_facts, consumed_alone) =
+            absorb_run(&merged, &key, None, |_, _, _| {}).expect("the run parses");
+        assert_eq!(
+            consumed_alone,
+            merged.len(),
+            "the walk without the other key steps over the foreign segments"
+        );
     }
 
     #[test]
@@ -2481,7 +2543,7 @@ mod tests {
         // whose index the wire order still names.
         burst[2 * usize::from(STRIDE) + 4] ^= 1;
         let mut absorbed = Vec::new();
-        let run = absorb_run(&burst, &key, |_, index, chunk| {
+        let run = absorb_run(&burst, &key, None, |_, index, chunk| {
             absorbed.push((index, chunk.to_vec()));
         });
         let (_, consumed) = run.expect("a tampered header skips its own segment");
@@ -2503,7 +2565,7 @@ mod tests {
         let mut burst =
             build(&key, &sealed, STRIDE, 7, ParityProfile::Adaptive).expect("the burst");
         burst[4] ^= 1;
-        assert!(absorb_run(&burst, &key, |_, _, _| {}).is_none());
+        assert!(absorb_run(&burst, &key, None, |_, _, _| {}).is_none());
     }
 
     #[test]
@@ -2558,7 +2620,7 @@ mod tests {
         fields.copy_from_slice(&burst[..FIELDS_LEN]);
         let tag = key.header_tag(&fields);
         burst[FIELDS_LEN..HEADER_LEN].copy_from_slice(&tag);
-        assert!(absorb_run(&burst, &key, |_, _, _| {}).is_none());
+        assert!(absorb_run(&burst, &key, None, |_, _, _| {}).is_none());
 
         // A lawful burst with the scheme byte rewritten fails the
         // same way once its tag is rebuilt: the scheme must be the
@@ -2570,7 +2632,7 @@ mod tests {
         fields.copy_from_slice(&burst[..FIELDS_LEN]);
         let tag = key.header_tag(&fields);
         burst[FIELDS_LEN..HEADER_LEN].copy_from_slice(&tag);
-        assert!(absorb_run(&burst, &key, |_, _, _| {}).is_none());
+        assert!(absorb_run(&burst, &key, None, |_, _, _| {}).is_none());
 
         // A scheme byte no scheme uses fails too.
         let mut burst =
@@ -2580,7 +2642,7 @@ mod tests {
         fields.copy_from_slice(&burst[..FIELDS_LEN]);
         let tag = key.header_tag(&fields);
         burst[FIELDS_LEN..HEADER_LEN].copy_from_slice(&tag);
-        assert!(absorb_run(&burst, &key, |_, _, _| {}).is_none());
+        assert!(absorb_run(&burst, &key, None, |_, _, _| {}).is_none());
 
         // An index outside the data and parity range names no segment.
         let mut burst =
@@ -2590,6 +2652,6 @@ mod tests {
         fields.copy_from_slice(&burst[..FIELDS_LEN]);
         let tag = key.header_tag(&fields);
         burst[FIELDS_LEN..HEADER_LEN].copy_from_slice(&tag);
-        assert!(absorb_run(&burst, &key, |_, _, _| {}).is_none());
+        assert!(absorb_run(&burst, &key, None, |_, _, _| {}).is_none());
     }
 }
