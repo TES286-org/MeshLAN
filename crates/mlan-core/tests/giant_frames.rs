@@ -21,7 +21,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use mlan_core::crypto::NodeSecrets;
-use mlan_core::engine::{MAX_OPEN_BURSTS, REASSEMBLY_GRACE};
+use mlan_core::engine::{MAX_OPEN_BURSTS_LIMIT, REASSEMBLY_GRACE};
 use mlan_core::frame::{self, VnetHeader, ETHERTYPE_IPV4};
 use mlan_core::{
     Action, Engine, InterfaceConfig, IpNet, Mac, NodeConfig, PeerConfig, SessionConfig,
@@ -740,10 +740,12 @@ fn a_burst_whose_segments_trickle_past_the_grace_still_completes() {
 fn the_window_count_bound_evicts_the_oldest_burst() {
     let now = Instant::now();
     let (mut a, mut b) = warm_pair(now);
-    // One partial burst more than the ring holds: opening the newest
-    // evicts the oldest window, and the bound — not memory — decides
-    // which stragglers still complete.
-    let count = MAX_OPEN_BURSTS + 1;
+    // One partial burst more than the ceiling the window count grows
+    // to: the bound doubles under the pressure of the first extra
+    // windows and sits at its limit when the last one opens, so the
+    // opening evicts the oldest window, and the bound — not memory —
+    // decides which stragglers still complete.
+    let count = MAX_OPEN_BURSTS_LIMIT + 1;
     let mut prefixes = Vec::new();
     let mut suffixes = Vec::new();
     for index in 0..count {

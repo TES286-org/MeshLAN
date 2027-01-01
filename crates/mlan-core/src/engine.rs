@@ -103,6 +103,23 @@ pub const REASSEMBLY_GRACE: Duration = Duration::from_millis(20);
 /// real path shows between the segments of one burst.
 pub const REASSEMBLY_SPAN: Duration = Duration::from_secs(1);
 
+/// The ceiling the adaptive window count grows to. A gigabit path that
+/// delays a burst thirty milliseconds behind its successors holds about
+/// sixty of them in flight; beyond that, the reordering belongs to a
+/// path too broken for the giant form to hide.
+pub const MAX_OPEN_BURSTS_LIMIT: usize = 64;
+
+/// The ceiling the adaptive byte budget grows to. The count bound binds
+/// first for real traffic — a lawful burst holds far below the default
+/// budget — so the bytes grow for the wide shapes only, and the ceiling
+/// holds what one lane of one peer may pin at once.
+pub const WINDOW_BYTE_BUDGET_LIMIT: usize = 8 * 1024 * 1024;
+
+/// The ceiling the adaptive grace grows to. A path whose queues spread
+/// one burst's arrivals further than this reorders more than the giant
+/// form promises to hide; the span still bounds every window.
+pub const REASSEMBLY_GRACE_LIMIT: Duration = Duration::from_millis(160);
+
 /// How far behind the newest burst id a segment may still open a
 /// window. A burst whose every segment arrives behind a newer burst —
 /// reordering that delays a whole burst past its successors —
@@ -846,14 +863,29 @@ impl Engine {
 
     /// Release the burst decode windows whose reassembly grace or span
     /// elapsed, in the current lane of peer `idx` and in the lane of
-    /// its replaced session.
+    /// its replaced session. A grace expiry grows the grace bound: the
+    /// path spread a burst's arrivals wider than the bound holds.
     fn prune_bursts(&mut self, idx: usize, now: Instant) {
-        let PeerBursts { current, stats, .. } = &mut self.bursts[idx];
-        current.prune_expired(now, stats);
+        {
+            let PeerBursts {
+                current,
+                stats,
+                bounds,
+            } = &mut self.bursts[idx];
+            let (grace_expired, _) = current.prune_expired(now, bounds.grace, stats);
+            if grace_expired > 0 {
+                bounds.grow_grace();
+            }
+        }
         if let Some(previous) = self.peers[idx].previous.as_mut() {
-            previous
-                .lane
-                .prune_expired(now, &mut self.bursts[idx].stats);
+            let grace = self.bursts[idx].bounds.grace;
+            let (grace_expired, _) =
+                previous
+                    .lane
+                    .prune_expired(now, grace, &mut self.bursts[idx].stats);
+            if grace_expired > 0 {
+                self.bursts[idx].bounds.grow_grace();
+            }
         }
     }
 
@@ -1338,10 +1370,14 @@ impl Engine {
                     .as_ref()
                     .expect("the entry check guaranteed a session")
                     .recv_segment_key();
-                let PeerBursts { current, stats, .. } = &mut self.bursts[idx];
+                let PeerBursts {
+                    current,
+                    stats,
+                    bounds,
+                } = &mut self.bursts[idx];
                 if let Some((facts, consumed)) =
                     burst::absorb_run(&bytes[offset..], key, |facts, index, chunk| {
-                        current.ingest(facts, index, chunk, now, stats);
+                        current.ingest(facts, index, chunk, now, stats, bounds);
                     })
                 {
                     parsed = true;
@@ -1365,10 +1401,10 @@ impl Engine {
             // memory of its own era.
             if let Some(PreviousSession { session, lane, .. }) = self.peers[idx].previous.as_mut() {
                 let key = session.recv_segment_key();
-                let stats = &mut self.bursts[idx].stats;
+                let PeerBursts { stats, bounds, .. } = &mut self.bursts[idx];
                 if let Some((facts, consumed)) =
                     burst::absorb_run(&bytes[offset..], key, |facts, index, chunk| {
-                        lane.ingest(facts, index, chunk, now, stats);
+                        lane.ingest(facts, index, chunk, now, stats, bounds);
                     })
                 {
                     parsed = true;
@@ -1990,11 +2026,13 @@ enum BurstOutcome {
     NotABurst,
 }
 
-/// One peer's burst state: the decode lane of the current session and
-/// the reassembly counters of the peer's whole history, kept across
-/// every session replacement. The lane of a replaced session travels
-/// with that session — `PreviousSession` — so the two eras reassemble
-/// apart, each behind its own newest id and completed memory.
+/// One peer's burst state: the decode lane of the current session,
+/// the reassembly counters of the peer's whole history, and the bounds
+/// both lanes of the peer run under. The lane of a replaced session
+/// travels with that session — `PreviousSession` — so the two eras
+/// reassemble apart, each behind its own newest id and completed
+/// memory; the counters and the bounds stay, because a path's loss and
+/// reordering outlive any one session.
 #[derive(Default)]
 struct PeerBursts {
     /// The lane of the current session.
@@ -2003,6 +2041,85 @@ struct PeerBursts {
     /// replacement: the lanes clear with their sessions, the
     /// diagnosis stays.
     stats: BurstStats,
+    /// The bounds the peer's lanes run under, grown by the peer's own
+    /// reordering and loss.
+    bounds: BurstBounds,
+}
+
+/// The reassembly bounds one peer's lanes run under, and how they
+/// grow. They start at the fixed defaults — the window count, the byte
+/// budget, and the reassembly grace the constants name — and each
+/// grows when the peer's own traffic says the default is short: an
+/// eviction doubles the bound that fired, and a grace expiry doubles
+/// the grace, both up to their limits. Growth is sticky and costs
+/// nothing while the lanes sit idle, because the bounds only release
+/// memory while windows exist. The limits hold the memory a
+/// whitelisted peer — the only sender whose segments pass a lane's
+/// tag — can pin, which is the ceiling a broken or hostile peer pays
+/// for.
+#[derive(Debug, Clone, Copy)]
+struct BurstBounds {
+    /// How many unfinished bursts the lanes hold at once.
+    max_open: usize,
+    /// The bytes the open windows hold, each at its worst case.
+    byte_budget: usize,
+    /// How long one window tolerates silence from its last arriving
+    /// segment.
+    grace: Duration,
+}
+
+impl Default for BurstBounds {
+    fn default() -> Self {
+        BurstBounds {
+            max_open: MAX_OPEN_BURSTS,
+            byte_budget: WINDOW_BYTE_BUDGET,
+            grace: REASSEMBLY_GRACE,
+        }
+    }
+}
+
+impl BurstBounds {
+    /// Double the window count bound, when an eviction found it
+    /// binding, up to the limit. Returns whether the bound moved.
+    fn grow_open(&mut self) -> bool {
+        let grown = self.max_open < MAX_OPEN_BURSTS_LIMIT;
+        if grown {
+            self.max_open = (self.max_open * 2).min(MAX_OPEN_BURSTS_LIMIT);
+            info!(
+                bound = self.max_open,
+                "reassembly bound grew: the path holds more bursts in flight"
+            );
+        }
+        grown
+    }
+
+    /// Double the byte budget bound, when an eviction found it
+    /// binding, up to the limit. Returns whether the bound moved.
+    fn grow_bytes(&mut self) -> bool {
+        let grown = self.byte_budget < WINDOW_BYTE_BUDGET_LIMIT;
+        if grown {
+            self.byte_budget = (self.byte_budget * 2).min(WINDOW_BYTE_BUDGET_LIMIT);
+            info!(
+                bound = self.byte_budget,
+                "reassembly bound grew: the path holds more window bytes in flight"
+            );
+        }
+        grown
+    }
+
+    /// Double the grace bound, when a grace expiry found it binding,
+    /// up to the limit. Returns whether the bound moved.
+    fn grow_grace(&mut self) -> bool {
+        let grown = self.grace < REASSEMBLY_GRACE_LIMIT;
+        if grown {
+            self.grace = (self.grace * 2).min(REASSEMBLY_GRACE_LIMIT);
+            info!(
+                grace = ?self.grace,
+                "reassembly grace grew: the path spreads a burst wider"
+            );
+        }
+        grown
+    }
 }
 
 /// The decode windows of one session's bursts: the assemblies of the
@@ -2079,18 +2196,27 @@ fn window_bytes(facts: &burst::BurstFacts) -> usize {
 }
 
 impl BurstLane {
-    /// Release the windows the grace or the span retired. The grace
-    /// runs from each window's last arriving segment, so a window the
-    /// path still feeds stays open however long the stragglers spread;
-    /// the span bounds every window from its opening however chatty
-    /// its stragglers are. A released window leaves its bytes behind,
-    /// and the burst's later segments answer to the open policy above.
-    fn prune_expired(&mut self, now: Instant, stats: &mut BurstStats) {
+    /// Release the windows the grace or the span retired, and count
+    /// each cause. The grace runs from each window's last arriving
+    /// segment, so a window the path still feeds stays open however
+    /// long the stragglers spread; the span bounds every window from
+    /// its opening however chatty its stragglers are. A released
+    /// window leaves its bytes behind, and the burst's later segments
+    /// answer to the open policy above. The counts feed the grace
+    /// growth of the bounds.
+    fn prune_expired(
+        &mut self,
+        now: Instant,
+        grace: Duration,
+        stats: &mut BurstStats,
+    ) -> (usize, usize) {
+        let mut grace_expired = 0;
+        let mut span_expired = 0;
         let mut index = 0;
         while index < self.windows.len() {
             let expired = {
                 let window = &self.windows[index];
-                now.duration_since(window.last_arrival) > REASSEMBLY_GRACE
+                now.duration_since(window.last_arrival) > grace
                     || now.duration_since(window.opened) > REASSEMBLY_SPAN
             };
             if !expired {
@@ -2100,12 +2226,14 @@ impl BurstLane {
             let gone = self.windows.remove(index).expect("the window was checked");
             self.bytes -= window_bytes(&gone.assembly.facts);
             if now.duration_since(gone.opened) > REASSEMBLY_SPAN {
+                span_expired += 1;
                 stats.counters.span_expired += 1;
                 debug!(
                     id = gone.assembly.facts.id,
                     "drop: reassembly span elapsed on an incomplete burst"
                 );
             } else {
+                grace_expired += 1;
                 stats.counters.grace_expired += 1;
                 debug!(
                     id = gone.assembly.facts.id,
@@ -2113,17 +2241,37 @@ impl BurstLane {
                 );
             }
         }
+        (grace_expired, span_expired)
     }
 
-    /// Open the window of `facts`, evicting the oldest windows until
-    /// the ring holds the count and byte bounds. One window always
-    /// fits — the layout laws keep a single window far below the byte
+    /// Open the window of `facts`, growing the bound that binds up to
+    /// its limit before evicting anything, and evicting the oldest
+    /// windows only once a bound sits there. One window always fits —
+    /// the layout laws keep a single window far below the byte
     /// budget — so opening never fails.
-    fn open(&mut self, facts: &burst::BurstFacts, now: Instant, stats: &mut BurstStats) {
+    fn open(
+        &mut self,
+        facts: &burst::BurstFacts,
+        now: Instant,
+        stats: &mut BurstStats,
+        bounds: &mut BurstBounds,
+    ) {
         let budget = window_bytes(facts);
-        while !self.windows.is_empty()
-            && (self.windows.len() >= MAX_OPEN_BURSTS || self.bytes + budget > WINDOW_BYTE_BUDGET)
-        {
+        loop {
+            let count_binds = !self.windows.is_empty() && self.windows.len() >= bounds.max_open;
+            let bytes_bind = !self.windows.is_empty() && self.bytes + budget > bounds.byte_budget;
+            if !count_binds && !bytes_bind {
+                break;
+            }
+            // The bound that binds grows first: the growth makes the
+            // room this burst needs, and only a bound at its limit
+            // evicts.
+            if count_binds && bounds.grow_open() {
+                continue;
+            }
+            if bytes_bind && bounds.grow_bytes() {
+                continue;
+            }
             let evicted = self.windows.pop_front().expect("the ring holds a window");
             self.bytes -= window_bytes(&evicted.assembly.facts);
             stats.counters.evicted += 1;
@@ -2155,6 +2303,7 @@ impl BurstLane {
         chunk: &[u8],
         now: Instant,
         stats: &mut BurstStats,
+        bounds: &mut BurstBounds,
     ) {
         let window = if let Some(window) = self
             .windows
@@ -2168,7 +2317,7 @@ impl BurstLane {
             .is_none_or(|newest| burst_id_is_newer(facts.id, newest))
         {
             self.newest_id = Some(facts.id);
-            self.open(facts, now, stats);
+            self.open(facts, now, stats, bounds);
             self.windows.back_mut().expect("the window just opened")
         } else if self
             .newest_id
@@ -2188,7 +2337,7 @@ impl BurstLane {
                 return;
             }
             stats.counters.reopened += 1;
-            self.open(facts, now, stats);
+            self.open(facts, now, stats, bounds);
             self.windows.back_mut().expect("the window just opened")
         } else {
             stats.counters.stale += 1;
@@ -2365,9 +2514,10 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        burst_id_is_newer, reassembly_summary_due, window_bytes, BurstLane, BurstStats,
-        COMPLETED_SLOTS, MAX_OPEN_BURSTS, REASSEMBLY_GRACE, REASSEMBLY_SPAN,
-        REASSEMBLY_SUMMARY_PERIOD, STALE_REOPEN_DISTANCE, WINDOW_BYTE_BUDGET,
+        burst_id_is_newer, reassembly_summary_due, window_bytes, BurstBounds, BurstLane,
+        BurstStats, COMPLETED_SLOTS, MAX_OPEN_BURSTS, MAX_OPEN_BURSTS_LIMIT, REASSEMBLY_GRACE,
+        REASSEMBLY_GRACE_LIMIT, REASSEMBLY_SPAN, REASSEMBLY_SUMMARY_PERIOD, STALE_REOPEN_DISTANCE,
+        WINDOW_BYTE_BUDGET, WINDOW_BYTE_BUDGET_LIMIT,
     };
     use crate::burst::{self, BurstFacts};
 
@@ -2419,18 +2569,25 @@ mod tests {
     fn ingest(
         lane: &mut BurstLane,
         stats: &mut BurstStats,
+        bounds: &mut BurstBounds,
         facts: &BurstFacts,
         index: u8,
         now: Instant,
     ) {
         let chunk = vec![0xa5u8; chunk_len_of(facts, index)];
-        lane.ingest(facts, index, &chunk, now, stats);
+        lane.ingest(facts, index, &chunk, now, stats, bounds);
     }
 
     /// Ingest every chunk of `facts` into the lane at `now`.
-    fn ingest_all(lane: &mut BurstLane, stats: &mut BurstStats, facts: &BurstFacts, now: Instant) {
+    fn ingest_all(
+        lane: &mut BurstLane,
+        stats: &mut BurstStats,
+        bounds: &mut BurstBounds,
+        facts: &BurstFacts,
+        now: Instant,
+    ) {
         for index in 0..facts.data_count {
-            ingest(lane, stats, facts, index, now);
+            ingest(lane, stats, bounds, facts, index, now);
         }
     }
 
@@ -2449,15 +2606,16 @@ mod tests {
         let now = Instant::now();
         let mut lane = BurstLane::default();
         let mut stats = BurstStats::default();
+        let mut bounds = BurstBounds::default();
         let first = facts_of(400, 100, 7);
         let second = facts_of(400, 100, 8);
         let third = facts_of(400, 100, 9);
-        ingest(&mut lane, &mut stats, &first, 0, now);
-        ingest(&mut lane, &mut stats, &second, 0, now);
-        ingest(&mut lane, &mut stats, &third, 0, now);
+        ingest(&mut lane, &mut stats, &mut bounds, &first, 0, now);
+        ingest(&mut lane, &mut stats, &mut bounds, &second, 0, now);
+        ingest(&mut lane, &mut stats, &mut bounds, &third, 0, now);
         assert_eq!(open_ids(&lane), vec![7, 8, 9]);
         for index in 1..first.data_count {
-            ingest(&mut lane, &mut stats, &first, index, now);
+            ingest(&mut lane, &mut stats, &mut bounds, &first, index, now);
         }
         let completed = lane
             .take_complete(&first, &mut stats)
@@ -2467,20 +2625,35 @@ mod tests {
     }
 
     #[test]
-    fn the_count_bound_evicts_the_oldest_window() {
-        // One window more than the bound opens; the oldest burst
-        // leaves. Its re-delivered segments reopen a window within
-        // the stale distance, but the eviction released the first
-        // copies, so only what re-arrives reassembles — a straggler
-        // tail alone never completes the burst.
+    fn the_count_bound_grows_before_it_evicts() {
+        // One window more than the default bound opens: the bound
+        // doubles to hold it, nothing leaves, and the path that needs
+        // the extra window keeps every burst.
         let now = Instant::now();
         let mut lane = BurstLane::default();
         let mut stats = BurstStats::default();
+        let mut bounds = BurstBounds::default();
         for id in 1..=u32::try_from(MAX_OPEN_BURSTS).expect("the bound fits an id") + 1 {
             let facts = facts_of(400, 100, id);
-            ingest(&mut lane, &mut stats, &facts, 0, now);
+            ingest(&mut lane, &mut stats, &mut bounds, &facts, 0, now);
         }
-        assert_eq!(lane.windows.len(), MAX_OPEN_BURSTS);
+        assert_eq!(lane.windows.len(), MAX_OPEN_BURSTS + 1);
+        assert_eq!(bounds.max_open, 2 * MAX_OPEN_BURSTS);
+        assert_eq!(stats.counters.evicted, 0);
+        assert_eq!(open_ids(&lane).first(), Some(&1));
+
+        // A path deeper than the limit holds no more than the limit:
+        // past the ceiling the oldest burst leaves, and its
+        // re-delivered segments reopen a window within the stale
+        // distance, but the eviction released the first copies, so
+        // only what re-arrives reassembles — a straggler tail alone
+        // never completes the burst.
+        bounds.max_open = MAX_OPEN_BURSTS_LIMIT;
+        for id in 1..=u32::try_from(MAX_OPEN_BURSTS_LIMIT).expect("the limit fits an id") + 1 {
+            let facts = facts_of(400, 100, id);
+            ingest(&mut lane, &mut stats, &mut bounds, &facts, 0, now);
+        }
+        assert_eq!(lane.windows.len(), MAX_OPEN_BURSTS_LIMIT);
         assert_eq!(
             open_ids(&lane).first(),
             Some(&2),
@@ -2488,45 +2661,97 @@ mod tests {
         );
         assert_eq!(stats.counters.evicted, 1);
         let evicted = facts_of(400, 100, 1);
-        ingest(&mut lane, &mut stats, &evicted, 1, now);
+        ingest(&mut lane, &mut stats, &mut bounds, &evicted, 1, now);
         assert!(lane.take_complete(&evicted, &mut stats).is_none());
-        assert_eq!(lane.windows.len(), MAX_OPEN_BURSTS);
+        assert_eq!(lane.windows.len(), MAX_OPEN_BURSTS_LIMIT);
         // A whole re-delivered burst reopens and reassembles from the
         // re-arrived segments alone.
-        ingest_all(&mut lane, &mut stats, &evicted, now);
+        ingest_all(&mut lane, &mut stats, &mut bounds, &evicted, now);
         assert!(lane.take_complete(&evicted, &mut stats).is_some());
         // The newest window still completes from its stragglers.
         let newest = facts_of(
             400,
             100,
-            u32::try_from(MAX_OPEN_BURSTS).expect("the bound fits") + 1,
+            u32::try_from(MAX_OPEN_BURSTS_LIMIT).expect("the limit fits") + 1,
         );
-        ingest_all(&mut lane, &mut stats, &newest, now);
+        ingest_all(&mut lane, &mut stats, &mut bounds, &newest, now);
         assert!(lane.take_complete(&newest, &mut stats).is_some());
     }
 
     #[test]
-    fn the_byte_bound_evicts_before_the_count_bound() {
+    fn the_byte_bound_grows_before_it_evicts() {
         // A stride near the header field's top makes one window hold
-        // about 192 KB — the budget holds ten of those, far below the
-        // count bound — so the bytes evict the oldest window first.
+        // about 192 KB — the default budget holds ten of those, far
+        // below the count bound — so the bytes bind first, and the
+        // budget doubles to hold the eleventh.
         let now = Instant::now();
         let mut lane = BurstLane::default();
         let mut stats = BurstStats::default();
+        let mut bounds = BurstBounds::default();
         let stride = u16::MAX;
         let sealed_len = usize::from(stride) - burst::HEADER_LEN + 1;
         for id in 1..=11 {
             let facts = facts_of(sealed_len, stride, id);
-            ingest(&mut lane, &mut stats, &facts, 0, now);
+            ingest(&mut lane, &mut stats, &mut bounds, &facts, 0, now);
         }
-        assert_eq!(lane.windows.len(), 10, "the byte budget bound the ring");
-        assert_eq!(open_ids(&lane).first(), Some(&2));
-        // The evicted burst's straggler tail reopens one window and
-        // stores in it; the tail alone reassembles nothing.
-        let evicted = facts_of(sealed_len, stride, 1);
-        ingest(&mut lane, &mut stats, &evicted, 1, now);
-        assert!(lane.take_complete(&evicted, &mut stats).is_none());
-        assert_eq!(lane.windows.len(), 10);
+        assert_eq!(lane.windows.len(), 11, "the grown budget held the ring");
+        assert_eq!(bounds.byte_budget, 2 * WINDOW_BYTE_BUDGET);
+        assert_eq!(stats.counters.evicted, 0);
+
+        // Past the byte ceiling the bound no longer makes room: the
+        // oldest windows leave instead, and the bytes the ring holds
+        // stay under the ceiling.
+        bounds.byte_budget = WINDOW_BYTE_BUDGET_LIMIT;
+        for id in 12..=43 {
+            let facts = facts_of(sealed_len, stride, id);
+            ingest(&mut lane, &mut stats, &mut bounds, &facts, 0, now);
+        }
+        assert!(
+            stats.counters.evicted >= 1,
+            "the ceiling evicted the oldest windows"
+        );
+        assert!(lane.bytes <= bounds.byte_budget);
+    }
+
+    #[test]
+    fn the_grace_grows_when_a_window_expires_by_it() {
+        // A path that spreads one burst's arrivals wider than the
+        // grace loses the window to the expiry, and the grace doubles:
+        // the spread that follows lands inside the grown bound and the
+        // burst completes.
+        let now = Instant::now();
+        let mut lane = BurstLane::default();
+        let mut stats = BurstStats::default();
+        let mut bounds = BurstBounds::default();
+        let first = facts_of(400, 100, 7);
+        ingest(&mut lane, &mut stats, &mut bounds, &first, 0, now);
+        let (grace_expired, _) = lane.prune_expired(
+            now + REASSEMBLY_GRACE + Duration::from_millis(1),
+            bounds.grace,
+            &mut stats,
+        );
+        assert_eq!(grace_expired, 1);
+        assert!(bounds.grow_grace());
+        assert_eq!(bounds.grace, 2 * REASSEMBLY_GRACE);
+        // The reopened window survives a spread one step short of the
+        // grown grace between arrivals and completes: the release
+        // dropped the first copy's chunks, so the re-delivery carries
+        // every chunk again.
+        let mut arrival = now + REASSEMBLY_GRACE + Duration::from_millis(1);
+        for index in 0..first.data_count {
+            arrival += bounds
+                .grace
+                .checked_sub(Duration::from_millis(1))
+                .expect("the grown grace holds more than a millisecond");
+            lane.prune_expired(arrival, bounds.grace, &mut stats);
+            ingest(&mut lane, &mut stats, &mut bounds, &first, index, arrival);
+        }
+        assert!(lane.take_complete(&first, &mut stats).is_some());
+        // The grace grows no further while no window expires by it,
+        // and never past its limit.
+        assert_eq!(bounds.grace, 2 * REASSEMBLY_GRACE);
+        bounds.grace = REASSEMBLY_GRACE_LIMIT;
+        assert!(!bounds.grow_grace());
     }
 
     #[test]
@@ -2534,18 +2759,20 @@ mod tests {
         let now = Instant::now();
         let mut lane = BurstLane::default();
         let mut stats = BurstStats::default();
+        let mut bounds = BurstBounds::default();
         let first = facts_of(400, 100, 7);
         let second = facts_of(400, 100, 8);
-        ingest(&mut lane, &mut stats, &first, 0, now);
-        ingest(&mut lane, &mut stats, &second, 0, now);
+        ingest(&mut lane, &mut stats, &mut bounds, &first, 0, now);
+        ingest(&mut lane, &mut stats, &mut bounds, &second, 0, now);
         let held = lane.bytes;
         assert!(held > 0);
         // At the grace edge the windows stay; one moment past it,
         // every idle window releases.
-        lane.prune_expired(now + REASSEMBLY_GRACE, &mut stats);
+        lane.prune_expired(now + REASSEMBLY_GRACE, bounds.grace, &mut stats);
         assert_eq!(lane.windows.len(), 2);
         lane.prune_expired(
             now + REASSEMBLY_GRACE + Duration::from_millis(1),
+            bounds.grace,
             &mut stats,
         );
         assert!(lane.windows.is_empty());
@@ -2556,11 +2783,12 @@ mod tests {
         // reopened window idles out by the grace like any other. The
         // newest id stays untouched by the reopen.
         let later = now + REASSEMBLY_GRACE + Duration::from_millis(1);
-        ingest(&mut lane, &mut stats, &first, 1, later);
+        ingest(&mut lane, &mut stats, &mut bounds, &first, 1, later);
         assert_eq!(open_ids(&lane), vec![7]);
         assert_eq!(lane.newest_id, Some(8));
         lane.prune_expired(
             later + REASSEMBLY_GRACE + Duration::from_millis(1),
+            bounds.grace,
             &mut stats,
         );
         assert!(lane.windows.is_empty());
@@ -2576,10 +2804,11 @@ mod tests {
         let now = Instant::now();
         let mut lane = BurstLane::default();
         let mut stats = BurstStats::default();
+        let mut bounds = BurstBounds::default();
         let first = facts_of(400, 100, 7);
         let second = facts_of(400, 100, 8);
-        ingest(&mut lane, &mut stats, &first, 0, now);
-        ingest(&mut lane, &mut stats, &second, 0, now);
+        ingest(&mut lane, &mut stats, &mut bounds, &first, 0, now);
+        ingest(&mut lane, &mut stats, &mut bounds, &second, 0, now);
         // Six arrivals one step short of the grace apart keep the
         // windows alive six graces past their opening; a duplicate
         // segment renews the window as well as a fresh one, while the
@@ -2587,15 +2816,15 @@ mod tests {
         let mut arrival = now;
         for _ in 0..6 {
             arrival += grace_step();
-            lane.prune_expired(arrival, &mut stats);
-            ingest(&mut lane, &mut stats, &first, 0, arrival);
-            ingest(&mut lane, &mut stats, &second, 0, arrival);
+            lane.prune_expired(arrival, bounds.grace, &mut stats);
+            ingest(&mut lane, &mut stats, &mut bounds, &first, 0, arrival);
+            ingest(&mut lane, &mut stats, &mut bounds, &second, 0, arrival);
         }
         assert_eq!(open_ids(&lane), vec![7, 8]);
         // The spread burst completes from its later chunks long past
         // the grace its window opened under.
         for index in 1..first.data_count {
-            ingest(&mut lane, &mut stats, &first, index, arrival);
+            ingest(&mut lane, &mut stats, &mut bounds, &first, index, arrival);
         }
         assert!(lane.take_complete(&first, &mut stats).is_some());
         assert_eq!(lane.newest_id, Some(8));
@@ -2610,8 +2839,9 @@ mod tests {
         let now = Instant::now();
         let mut lane = BurstLane::default();
         let mut stats = BurstStats::default();
+        let mut bounds = BurstBounds::default();
         let first = facts_of(400, 100, 7);
-        ingest(&mut lane, &mut stats, &first, 0, now);
+        ingest(&mut lane, &mut stats, &mut bounds, &first, 0, now);
         // Renewals one step short of the grace apart: the loop stops
         // before the span, and the last renewal lands inside the grace
         // of the span edge, so only the span can release the window
@@ -2619,11 +2849,15 @@ mod tests {
         let mut arrival = now;
         while arrival + grace_step() < now + REASSEMBLY_SPAN {
             arrival += grace_step();
-            lane.prune_expired(arrival, &mut stats);
-            ingest(&mut lane, &mut stats, &first, 0, arrival);
+            lane.prune_expired(arrival, bounds.grace, &mut stats);
+            ingest(&mut lane, &mut stats, &mut bounds, &first, 0, arrival);
         }
         assert_eq!(open_ids(&lane), vec![7]);
-        lane.prune_expired(now + REASSEMBLY_SPAN + Duration::from_millis(1), &mut stats);
+        lane.prune_expired(
+            now + REASSEMBLY_SPAN + Duration::from_millis(1),
+            bounds.grace,
+            &mut stats,
+        );
         assert!(lane.windows.is_empty(), "the span released the window");
         assert_eq!(lane.bytes, 0);
         assert_eq!(stats.counters.span_expired, 1);
@@ -2640,21 +2874,22 @@ mod tests {
         let now = Instant::now();
         let mut lane = BurstLane::default();
         let mut stats = BurstStats::default();
+        let mut bounds = BurstBounds::default();
         let older = facts_of(400, 100, 7);
         let newer = facts_of(400, 100, 8);
-        ingest_all(&mut lane, &mut stats, &newer, now);
+        ingest_all(&mut lane, &mut stats, &mut bounds, &newer, now);
         assert_eq!(lane.newest_id, Some(8));
         // The whole older burst arrives behind the newer one and
         // reassembles through a reopened window; the newest id
         // stands.
-        ingest_all(&mut lane, &mut stats, &older, now);
+        ingest_all(&mut lane, &mut stats, &mut bounds, &older, now);
         assert_eq!(open_ids(&lane), vec![8, 7]);
         assert_eq!(lane.newest_id, Some(8));
         assert!(lane.take_complete(&older, &mut stats).is_some());
         assert_eq!(open_ids(&lane), vec![8]);
         // The reassembled id is remembered: a duplicate stores
         // nothing.
-        ingest(&mut lane, &mut stats, &older, 0, now);
+        ingest(&mut lane, &mut stats, &mut bounds, &older, 0, now);
         assert_eq!(open_ids(&lane), vec![8]);
     }
 
@@ -2663,18 +2898,19 @@ mod tests {
         let now = Instant::now();
         let mut lane = BurstLane::default();
         let mut stats = BurstStats::default();
+        let mut bounds = BurstBounds::default();
         let fresh = facts_of(400, 100, 1_000_000);
-        ingest(&mut lane, &mut stats, &fresh, 0, now);
+        ingest(&mut lane, &mut stats, &mut bounds, &fresh, 0, now);
         // One id inside the stale distance reopens a window; one past
         // it names traffic too old for its stragglers to matter.
         let edge = facts_of(400, 100, 1_000_000 - STALE_REOPEN_DISTANCE);
-        ingest(&mut lane, &mut stats, &edge, 0, now);
+        ingest(&mut lane, &mut stats, &mut bounds, &edge, 0, now);
         assert_eq!(
             open_ids(&lane),
             vec![1_000_000, 1_000_000 - STALE_REOPEN_DISTANCE]
         );
         let ancient = facts_of(400, 100, 1_000_000 - STALE_REOPEN_DISTANCE - 1);
-        ingest_all(&mut lane, &mut stats, &ancient, now);
+        ingest_all(&mut lane, &mut stats, &mut bounds, &ancient, now);
         assert_eq!(
             open_ids(&lane),
             vec![1_000_000, 1_000_000 - STALE_REOPEN_DISTANCE],
@@ -2702,6 +2938,7 @@ mod tests {
         let now = Instant::now();
         let mut lane = BurstLane::default();
         let mut stats = BurstStats::default();
+        let mut bounds = BurstBounds::default();
         let newest = 5000u32;
         for id in 1..=newest {
             if id == 3 {
@@ -2709,19 +2946,19 @@ mod tests {
                 continue;
             }
             let facts = facts_of(400, 100, id);
-            ingest_all(&mut lane, &mut stats, &facts, now);
+            ingest_all(&mut lane, &mut stats, &mut bounds, &facts, now);
             assert!(lane.take_complete(&facts, &mut stats).is_some());
         }
         assert_eq!(lane.newest_id, Some(newest));
         // The oldest completed burst still sits within the stale
         // distance: its duplicate finds its slot and stores nothing.
         let oldest = facts_of(400, 100, 1);
-        ingest_all(&mut lane, &mut stats, &oldest, now);
+        ingest_all(&mut lane, &mut stats, &mut bounds, &oldest, now);
         assert!(lane.windows.is_empty(), "the duplicate reopened nothing");
         // The delayed burst, older than every completion since, opens
         // its own window and reassembles.
         let delayed = facts_of(400, 100, 3);
-        ingest_all(&mut lane, &mut stats, &delayed, now);
+        ingest_all(&mut lane, &mut stats, &mut bounds, &delayed, now);
         assert!(lane.take_complete(&delayed, &mut stats).is_some());
         assert_eq!(
             lane.newest_id,
@@ -2735,10 +2972,11 @@ mod tests {
         let now = Instant::now();
         let mut lane = BurstLane::default();
         let mut stats = BurstStats::default();
+        let mut bounds = BurstBounds::default();
         let first = facts_of(400, 100, 7);
 
         // An ordinary reassembly counts alone.
-        ingest_all(&mut lane, &mut stats, &first, now);
+        ingest_all(&mut lane, &mut stats, &mut bounds, &first, now);
         assert!(lane.take_complete(&first, &mut stats).is_some());
         assert_eq!(stats.counters.reassembled, 1);
         assert_eq!(stats.counters.recovered, 0);
@@ -2747,35 +2985,43 @@ mod tests {
         let parity = facts_of(400, 100, 8);
         for index in 0..parity.data_count {
             if index != 2 {
-                ingest(&mut lane, &mut stats, &parity, index, now);
+                ingest(&mut lane, &mut stats, &mut bounds, &parity, index, now);
             }
         }
         let chunk_len = usize::from(parity.stride) - burst::HEADER_LEN;
         let parity_chunk = vec![0xa5; chunk_len];
-        lane.ingest(&parity, parity.data_count, &parity_chunk, now, &mut stats);
+        lane.ingest(
+            &parity,
+            parity.data_count,
+            &parity_chunk,
+            now,
+            &mut stats,
+            &mut bounds,
+        );
         assert!(lane.take_complete(&parity, &mut stats).is_some());
         assert_eq!(stats.counters.reassembled, 2);
         assert_eq!(stats.counters.recovered, 1);
 
         // A duplicate of a reassembled burst counts.
-        ingest(&mut lane, &mut stats, &first, 0, now);
+        ingest(&mut lane, &mut stats, &mut bounds, &first, 0, now);
         assert_eq!(stats.counters.duplicates, 1);
 
         // A whole burst behind the newest reopens a window.
         let older = facts_of(400, 100, 6);
-        ingest(&mut lane, &mut stats, &older, 0, now);
+        ingest(&mut lane, &mut stats, &mut bounds, &older, 0, now);
         assert_eq!(stats.counters.reopened, 1);
 
         // A burst too far behind the newest counts as stale.
         let fresh = facts_of(400, 100, 100_000);
-        ingest(&mut lane, &mut stats, &fresh, 0, now);
+        ingest(&mut lane, &mut stats, &mut bounds, &fresh, 0, now);
         let ancient = facts_of(400, 100, 1_000);
-        ingest(&mut lane, &mut stats, &ancient, 0, now);
+        ingest(&mut lane, &mut stats, &mut bounds, &ancient, 0, now);
         assert_eq!(stats.counters.stale, 1);
 
         // The silent windows the grace releases count, two at once.
         lane.prune_expired(
             now + REASSEMBLY_GRACE + Duration::from_millis(1),
+            bounds.grace,
             &mut stats,
         );
         assert_eq!(stats.counters.grace_expired, 2);
@@ -2820,22 +3066,23 @@ mod tests {
         let now = Instant::now();
         let mut lane = BurstLane::default();
         let mut stats = BurstStats::default();
+        let mut bounds = BurstBounds::default();
         let first = facts_of(400, 100, 7);
-        ingest_all(&mut lane, &mut stats, &first, now);
+        ingest_all(&mut lane, &mut stats, &mut bounds, &first, now);
         assert!(lane.take_complete(&first, &mut stats).is_some());
         assert!(lane.windows.is_empty());
         assert_eq!(lane.bytes, 0);
         for index in 0..first.data_count {
-            ingest(&mut lane, &mut stats, &first, index, now);
+            ingest(&mut lane, &mut stats, &mut bounds, &first, index, now);
         }
         assert!(lane.windows.is_empty(), "the duplicate reopened nothing");
         assert_eq!(lane.bytes, 0);
         // The completed memory holds the id while later bursts pass
         // through it.
         let second = facts_of(400, 100, 8);
-        ingest_all(&mut lane, &mut stats, &second, now);
+        ingest_all(&mut lane, &mut stats, &mut bounds, &second, now);
         assert!(lane.take_complete(&second, &mut stats).is_some());
-        ingest(&mut lane, &mut stats, &first, 0, now);
+        ingest(&mut lane, &mut stats, &mut bounds, &first, 0, now);
         assert!(
             lane.windows.is_empty(),
             "the completed id still reopens nothing"
@@ -2845,7 +3092,15 @@ mod tests {
         // the id it never saw opens a window of its own.
         let mut fresh = BurstLane::default();
         let mut fresh_stats = BurstStats::default();
-        ingest(&mut fresh, &mut fresh_stats, &first, 0, now);
+        let mut fresh_bounds = BurstBounds::default();
+        ingest(
+            &mut fresh,
+            &mut fresh_stats,
+            &mut fresh_bounds,
+            &first,
+            0,
+            now,
+        );
         assert_eq!(open_ids(&fresh), vec![7], "the fresh lane accepts the id");
     }
 
@@ -2857,10 +3112,11 @@ mod tests {
         let now = Instant::now();
         let mut lane = BurstLane::default();
         let mut stats = BurstStats::default();
+        let mut bounds = BurstBounds::default();
         let first = facts_of(400, 100, 7);
-        ingest(&mut lane, &mut stats, &first, 0, now);
+        ingest(&mut lane, &mut stats, &mut bounds, &first, 0, now);
         assert_eq!(lane.bytes, window_bytes(&first));
-        ingest_all(&mut lane, &mut stats, &first, now);
+        ingest_all(&mut lane, &mut stats, &mut bounds, &first, now);
         assert_eq!(lane.bytes, window_bytes(&first));
         assert!(lane.take_complete(&first, &mut stats).is_some());
         assert_eq!(lane.bytes, 0);
