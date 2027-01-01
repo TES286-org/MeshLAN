@@ -59,13 +59,17 @@ plans.
   receive offload — including adjacent bursts in one datagram or
   segments in arrival order — or one datagram each, so the delivery
   no longer depends on the merge. Each peer keeps a bounded ring of
-  decode windows — at most sixteen unfinished bursts within a
-  two-megabyte budget, released after twenty milliseconds of
+  decode windows — sixteen unfinished bursts within a two-megabyte
+  budget at the default, released after twenty milliseconds of
   silence that each arriving segment renews — so a straggler of an
   older burst completes its own window instead of dying at a newer
   burst's boundary, and a whole burst the reordering delayed behind
   its successors reopens a window of its own; the duplicate of a
-  reassembled burst stays ignored. A GSO
+  reassembled burst stays ignored. The bounds grow under the peer's
+  own pressure — an eviction doubles the window count or the byte
+  budget that fired, a grace expiry doubles the grace, each up to a
+  hard limit — and outlive the session replacements, with the lane
+  of a replaced session sharing them. A GSO
   super-frame splits into budget-sized sub-frames on a node without
   the giant path. With the interface offloads on, a TSO super-frame
   takes the giant path whenever the probe records the merge, even
@@ -118,6 +122,15 @@ plans.
   kernel's GSO segmentation, RFC 793, and RFC 8200 section 8.1.
 - Periodic re-handshake, crossed-initiation tie-break, duplicate
   initiation suppression.
+- A rekey that hands the session over without dropping in-flight
+  frames: the replaced session stays valid for receive until an
+  overlap elapses that covers the peer's full retry budget plus the
+  span to its next periodic handshake, its burst lane travelling with
+  it so the two eras reassemble apart; the responder seals under the
+  replaced session until the fresh one is confirmed — the initiator's
+  keepalive confirms it at once, and any packet the fresh keys open
+  confirms it too — and a retried initiation gets the stored response
+  sent again.
 - Return routability for initiations: every initiation ends with an
   address tag the responder checks for one HMAC, a source that
   presents no cookie spends a per-address allowance and a global

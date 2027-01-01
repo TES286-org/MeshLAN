@@ -77,11 +77,14 @@ properties:
   reassembly pays a single AES-GCM attempt, not the window's walk.
   A header that passes the segment
   tag can open one of the peer's own decode windows — a bounded ring
-  of sixteen windows within a two-megabyte budget — so a malicious
-  peer can hold only that much reassembly memory and can evict only
-  its own incomplete bursts by opening newer ids, never another
-  peer's; a verified stale or duplicate segment is ignored without
-  counting a failure.
+  of sixteen windows within a two-megabyte budget at the default,
+  which grows under the peer's own eviction pressure up to sixty-four
+  windows within eight megabytes, with a grace that grows from twenty
+  milliseconds to one hundred sixty — so a malicious peer can hold
+  only that much reassembly memory and can evict only its own
+  incomplete bursts by opening newer ids, never another peer's; a
+  verified stale or duplicate segment is ignored without counting a
+  failure.
 - An initiation from a source that names no valid cookie costs the
   responder one HMAC (the address tag), and past the source's
   allowance buys a cookie reply instead of a signature check, an
@@ -90,7 +93,11 @@ properties:
 - A replayed initiation older than the token cache reinstalls a
   session whose keys the attacker does not hold. Traffic between the
   pair drops until the next periodic handshake re-establishes keys
-  both sides know. Availability is lost, not confidentiality.
+  both sides know. Availability is lost, not confidentiality. A
+  replay of the initiation that produced the session the responder
+  holds gets the stored response sent again — bytes the path already
+  carried — and reinstalls nothing; the answer re-spends no allowance
+  and does no cryptographic work.
 - A handshake response replayed during the same pending handshake is
   caught by the token match; after the session is installed, the
   pending token is gone, so the response is dropped.

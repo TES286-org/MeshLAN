@@ -78,6 +78,32 @@ opens a window of its own, so a whole delayed burst reassembles. The
 reassembly counters of the engine state how often a path exercises
 each answer.
 
+The bounds the ring runs under are not fixed. They start at the
+defaults — sixteen windows, two megabytes, a twenty-millisecond grace
+— and grow when the peer's own traffic says a default is short: an
+eviction doubles the window count or the byte budget that fired, and
+a grace expiry doubles the grace, each up to a hard limit of
+sixty-four windows, eight megabytes, and one hundred sixty
+milliseconds. The growth happens before the eviction, so the burst
+that exposed the pressure keeps its window, and the limits hold the
+memory a whitelisted peer — the only sender whose segments pass a
+lane's tag — can pin, the ceiling `docs/SECURITY.md` states. A
+gigabit path that delays a burst thirty milliseconds behind its
+successors holds about sixty in flight, which is what the window
+limit covers; a rekey keeps the bounds with the peer, because a
+path's reordering outlives any one session, and the lane of the
+replaced session shares them while the receive overlap holds it.
+
+The counters state the segment-level receive path too. The wire order
+of a burst puts its parity segments ahead of its data chunks, and a
+path that merges nothing hands the engine one datagram per segment,
+so a burst completes as soon as its parities plus its leading data
+chunks rebuild the tail: the `recovered` counter names those
+completions, and the data chunks that arrive after one count as
+`duplicates`. A path that merges — the receive offload of the giant
+form — hands the whole burst over at once, so a clean burst counts
+neither.
+
 ### Bursty loss
 
 Real paths lose packets in runs, not at independent flips: a wireless
