@@ -49,6 +49,13 @@ versioning.
 
 ### Added
 
+- A metrics endpoint: a top-level `[metrics]` section names an address,
+  and the daemon serves the reassembly counters of every network on it
+  in the Prometheus text format — the counters the one-minute summary
+  states, labeled by interface and peer, plus the open windows as a
+  gauge. The engine loop publishes a snapshot on every tick that moved
+  one; a scrape answers with the latest. A missing section serves
+  nothing, and the endpoint serves GET requests only.
 - The session keepalive: a data packet of the bare marker form — no
   group destination, no offload header, a zero EtherType, no payload,
   a form no frame takes — that carries nothing but the authentication

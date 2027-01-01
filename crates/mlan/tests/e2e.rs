@@ -1100,3 +1100,117 @@ async fn a_frame_stream_crosses_rekeys_without_loss() {
     stop(&a);
     stop(&b);
 }
+
+/// The metrics endpoint serves the reassembly counters of the daemon's
+/// networks in the Prometheus text format: a scrape answers with the
+/// metric lines of every configured peer, labeled by network and peer,
+/// and the keepalives and plain frames the traffic carries move no
+/// reassembly counter.
+#[tokio::test]
+async fn the_metrics_endpoint_serves_the_counters() {
+    use mlan::metrics::{self, NetworkMetrics};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let secrets_a = NodeSecrets::generate();
+    let secrets_b = NodeSecrets::generate();
+    let peer_of_b = PeerConfig {
+        id: secrets_b.identity(),
+        kem: secrets_b.kem_public().to_vec(),
+        endpoint: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 24_821)),
+    };
+    let peer_of_a = PeerConfig {
+        id: secrets_a.identity(),
+        kem: secrets_a.kem_public().to_vec(),
+        endpoint: None,
+    };
+
+    let v4 = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    let config = node_config(v4.to_vec(), 24_820, V4_A, peer_of_b);
+    let (io, kernel) = mock_interface(MAC_A);
+    // The metrics label names the interface the daemon drives, which
+    // the platform layer reports.
+    let interface = io.name.clone();
+    let sockets = SocketSet::bind(&v4, 24_820, 1500).expect("bind the underlay sockets");
+    let (metrics_tx, metrics_rx) = tokio::sync::watch::channel(NetworkMetrics::empty(&interface));
+    let a = Node {
+        kernel_tx: kernel.frames_tx,
+        kernel_rx: kernel.written,
+        written: VecDeque::new(),
+        neighbors: kernel.neighbors_rx,
+        mac_tx: kernel.mac_tx,
+        handle: tokio::spawn(daemon::drive_with_metrics(
+            config,
+            secrets_a,
+            io,
+            sockets,
+            Some(metrics_tx),
+        )),
+    };
+    let mut b = start_node(&v4, 24_821, V4_B, MAC_B, secrets_b, peer_of_a);
+
+    // The endpoint listens on an ephemeral loopback port.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the metrics endpoint");
+    let endpoint = listener.local_addr().expect("the ephemeral address");
+    let server = tokio::spawn(metrics::serve(listener, vec![metrics_rx]));
+
+    // Bring the session up and cross a frame.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        a.feed(
+            frame::build(MAC_B, MAC_A, ETHERTYPE_IPV4, b"warm"),
+            VNET_ZERO,
+        )
+        .await;
+        if let Ok(Some((frame, _))) =
+            tokio::time::timeout(Duration::from_millis(50), b.recv_written()).await
+        {
+            assert_frame_payload(&frame, b"warm");
+            break;
+        }
+    }
+    // One tick publishes the counters; the session traffic crosses
+    // none of them.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Scrape.
+    let mut stream = tokio::net::TcpStream::connect(endpoint)
+        .await
+        .expect("connect to the endpoint");
+    stream
+        .write_all(b"GET /metrics HTTP/1.1\r\nHost: scraper\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("send the scrape");
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .await
+        .expect("read the answer");
+    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(response.contains("text/plain; version=0.0.4"));
+    let label = format!("mlan_burst_reassembled_total{{network=\"{interface}\",peer=\"");
+    assert!(response.contains(&label));
+    assert!(response.contains(&format!(
+        "mlan_burst_open_windows{{network=\"{interface}\",peer=\""
+    )));
+
+    // A path the endpoint does not serve answers its error.
+    let mut missing = tokio::net::TcpStream::connect(endpoint)
+        .await
+        .expect("connect to the endpoint");
+    missing
+        .write_all(b"GET /nope HTTP/1.1\r\nHost: scraper\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("send the scrape");
+    let mut answer = String::new();
+    missing
+        .read_to_string(&mut answer)
+        .await
+        .expect("read the answer");
+    assert!(answer.starts_with("HTTP/1.1 404 Not Found\r\n"));
+
+    a.handle.abort();
+    b.handle.abort();
+    server.abort();
+}

@@ -122,6 +122,11 @@ plans.
   kernel's GSO segmentation, RFC 793, and RFC 8200 section 8.1.
 - Periodic re-handshake, crossed-initiation tie-break, duplicate
   initiation suppression.
+- A metrics endpoint from a `[metrics]` section: the daemon serves the
+  reassembly counters of every network on a configured address, in the
+  Prometheus text format, labeled by interface and peer. The engine
+  loop publishes a snapshot on every tick that moved one, and the
+  endpoint answers scrapes with the latest.
 - A rekey that hands the session over without dropping in-flight
   frames: the replaced session stays valid for receive until an
   overlap elapses that covers the peer's full retry budget plus the

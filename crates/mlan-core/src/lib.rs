@@ -35,7 +35,7 @@ pub mod wire;
 
 pub use config::{InterfaceConfig, IpNet, NodeConfig, PeerConfig, SessionConfig, UnderlayConfig};
 pub use crypto::{NodeSecrets, PeerKeys};
-pub use engine::{Action, Engine};
+pub use engine::{Action, Engine, ReassemblyCounters};
 pub use error::Error;
 
 use std::net::IpAddr;

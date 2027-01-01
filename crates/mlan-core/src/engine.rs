@@ -204,6 +204,35 @@ struct BurstStats {
     stated_at: Option<Instant>,
 }
 
+/// The reassembly state of one peer as an operator reads it: the
+/// counters the summary states, plus the windows the peer's lanes hold
+/// open at the moment of the read. The semantics the counters carry —
+/// including what a path that merges nothing counts as recovered and
+/// duplicate — are the ones `docs/PERFORMANCE.md` states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReassemblyCounters {
+    /// The bursts a window completed and the sealed packet opened.
+    pub reassembled: u64,
+    /// The completed bursts that needed parity to rebuild a chunk.
+    pub recovered: u64,
+    /// The windows an id within the stale distance opened behind the
+    /// newest.
+    pub reopened: u64,
+    /// The windows the grace released, silent since their last
+    /// arriving segment.
+    pub grace_expired: u64,
+    /// The windows the span released, however chatty their stragglers.
+    pub span_expired: u64,
+    /// The windows the count or byte bound evicted.
+    pub evicted: u64,
+    /// The segments of a burst too far behind the newest to open.
+    pub stale: u64,
+    /// The segments of a reassembled burst that arrived again.
+    pub duplicates: u64,
+    /// The windows both lanes of the peer hold open.
+    pub open: usize,
+}
+
 /// Whether the reassembly summary of one peer is due at `now`: the
 /// period elapsed since the last statement and the counters moved
 /// since it. The first tick arms the clock; a peer whose counters
@@ -564,6 +593,40 @@ impl Engine {
             Some(facts) => (facts.mac, facts.addresses.clone()),
             None => (None, Vec::new()),
         })
+    }
+
+    /// The reassembly counters of every configured peer, in
+    /// configuration order, with the peer's identity. The counters
+    /// outlive session replacements; the open windows count both lanes
+    /// of a peer mid-rekey.
+    pub fn reassembly_counters(&self) -> Vec<(PeerId, ReassemblyCounters)> {
+        self.peers
+            .iter()
+            .enumerate()
+            .map(|(idx, peer)| {
+                let stats = &self.bursts[idx].stats;
+                let counters = stats.counters;
+                let open = self.bursts[idx].current.windows.len()
+                    + peer
+                        .previous
+                        .as_ref()
+                        .map_or(0, |previous| previous.lane.windows.len());
+                (
+                    peer.keys.id,
+                    ReassemblyCounters {
+                        reassembled: counters.reassembled,
+                        recovered: counters.recovered,
+                        reopened: counters.reopened,
+                        grace_expired: counters.grace_expired,
+                        span_expired: counters.span_expired,
+                        evicted: counters.evicted,
+                        stale: counters.stale,
+                        duplicates: counters.duplicates,
+                        open,
+                    },
+                )
+            })
+            .collect()
     }
 
     fn peer(&self, peer: &PeerId) -> Option<&Peer> {

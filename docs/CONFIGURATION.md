@@ -104,6 +104,9 @@ retry_max = 4
 id = "ed25519 public key in hex"
 kem = "ml-kem-768 encapsulation key in hex"
 endpoint = "198.51.100.7:4700"
+
+[metrics]
+bind = "127.0.0.1:9130"
 ```
 
 ### `[interface]`
@@ -220,6 +223,18 @@ endpoint = "198.51.100.7:4700"
 
 Every peer in the list must be reachable at least one way: either this
 node knows its `endpoint`, or the peer knows this node's.
+
+### `[metrics]`
+
+A top-level section beside the network or the network array, serving
+every network the daemon runs. A missing section serves nothing.
+
+- `bind` — the address to listen on, as `ip:port`. The endpoint answers
+  `GET /metrics` with the reassembly counters of every network in the
+  Prometheus text format — the counters `docs/PERFORMANCE.md` states,
+  labeled by the interface name and the peer's public key. The counters
+  name the peers, so an operator binds a loopback address unless the
+  scrapers sit on another host.
 
 ## The Windows devices
 

@@ -8,7 +8,7 @@ description = "MeshLAN daemon: layer-2 overlay network over a single UDP port"
 
 [dependencies]
 mlan-core = { path = "../mlan-core" }
-tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros", "signal", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros", "signal", "sync", "io-util"] }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"

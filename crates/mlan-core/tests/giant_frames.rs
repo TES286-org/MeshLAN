@@ -1061,3 +1061,26 @@ fn one_datagram_holds_runs_of_both_sessions_of_a_rekey() {
     }
     assert_eq!(deliver(&mut b, later, &fresh_rest), 1);
 }
+
+#[test]
+fn the_metrics_snapshot_states_the_reassembly_counters() {
+    let now = Instant::now();
+    let (mut a, mut b) = warm_pair(now);
+    // One burst whole, one the parity rebuilds, and one segment of
+    // the completed burst again: the snapshot states each cause.
+    let whole = seal_giant(&mut a, now, 0x5a);
+    assert_eq!(deliver(&mut b, now, &whole), 1);
+    let recovered = seal_giant(&mut a, now, 0x5b);
+    assert_eq!(deliver_dropping(&mut b, now, &recovered, &[2]), 1);
+    let duplicate = segments_of(&whole)[0].to_vec();
+    assert_eq!(deliver(&mut b, now, &duplicate), 0);
+
+    let metrics = b.reassembly_counters();
+    assert_eq!(metrics.len(), 1, "one configured peer");
+    assert_eq!(metrics[0].0, a.identity());
+    let counters = metrics[0].1;
+    assert_eq!(counters.reassembled, 2);
+    assert_eq!(counters.recovered, 1);
+    assert_eq!(counters.duplicates, 1);
+    assert_eq!(counters.open, 0, "both windows completed");
+}
