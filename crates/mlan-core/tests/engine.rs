@@ -553,7 +553,7 @@ fn a_replayed_initiation_is_suppressed() {
     let mut pair = Pair::build();
     establish_session(&mut pair);
 
-    // Capture an initiation by starting a rekey.
+    // Capture the initiation of a first rekey.
     pair.now += Duration::from_secs(31);
     pair.a.on_tick(pair.now);
     let mut initiation = pair
@@ -564,16 +564,22 @@ fn a_replayed_initiation_is_suppressed() {
 
     // Deliver it, and let the handshake finish.
     pair.b.on_udp_packet(pair.now, ADDR_A, &mut initiation);
-    let mut responses = 0;
     for action in pair.b.take_actions() {
         if let Action::SendPacket { mut bytes, .. } = action {
-            responses += 1;
             pair.a.on_udp_packet(pair.now, ADDR_B, &mut bytes);
         }
     }
-    assert_eq!(responses, 1);
+    // The keepalive of the fresh session crosses and consumes.
+    pair.drain_a();
 
-    // Replay the same initiation: the token cache drops it.
+    // A second rekey supersedes the first: the token cache holds both
+    // tokens, and the current session answers to the second one only.
+    pair.now += Duration::from_secs(31);
+    pair.a.on_tick(pair.now);
+    pair.pump();
+
+    // The replay of the first initiation names a session neither side
+    // holds. The token cache drops it, and nothing crosses.
     pair.b.on_udp_packet(pair.now, ADDR_A, &mut initiation);
     assert!(pair.b.take_actions().is_empty());
 }
@@ -785,6 +791,42 @@ fn the_responder_seals_under_the_replaced_session_until_confirmed() {
     pair.drain_a();
     assert_eq!(pair.frames_to_a.len(), 2);
     assert_frame_payload(&pair.frames_to_a[1], b"after the proof");
+}
+
+#[test]
+fn a_retried_initiation_gets_the_response_again() {
+    let mut pair = Pair::build();
+    establish_session(&mut pair);
+    pair.frames_to_b.clear();
+
+    // A rekey fires, and the path loses the response: B installed the
+    // fresh session, A still holds the replaced one and the pending
+    // initiation.
+    pair.now += Duration::from_secs(31);
+    pair.a.on_tick(pair.now);
+    pair.drain_a();
+    drop(pair.drain_b_holding());
+
+    // A's retry timer fires the same initiation again — the same token
+    // — and B answers with the stored response instead of dropping
+    // the retry, so the switch completes without waiting for the next
+    // periodic handshake.
+    pair.now += Duration::from_secs(6);
+    pair.a.on_tick(pair.now);
+    pair.drain_a();
+    pair.drain_b();
+    assert!(
+        pair.a.session_established(&pair.b.identity()),
+        "the retried handshake completed"
+    );
+
+    // Traffic crosses under the fresh session, and the keepalive that
+    // confirmed it wrote no frame.
+    pair.tap_a(&data_frame(MAC_B, MAC_A, b"after the retry"));
+    pair.drain_a();
+    pair.drain_b();
+    assert_eq!(pair.frames_to_b.len(), 1);
+    assert_frame_payload(&pair.frames_to_b[0], b"after the retry");
 }
 
 #[test]

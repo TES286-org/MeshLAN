@@ -320,7 +320,21 @@ struct Peer {
     data_failures: u32,
     /// While set, data attempts from the endpoint are skipped.
     penalty_until: Option<Instant>,
+    /// The response this node sent for the handshake that produced
+    /// the current session, kept until the next install: a retry of
+    /// that initiation gets the same bytes again, so a response a
+    /// lossy path lost costs one retry period, not the next periodic
+    /// handshake.
+    last_response: Option<CachedResponse>,
     rekey_at: Instant,
+}
+
+/// The stored response of one handshake: the token of the initiation
+/// it answered, the bytes as they crossed, and when they crossed.
+struct CachedResponse {
+    token: Token,
+    bytes: Vec<u8>,
+    sent_at: Instant,
 }
 
 /// The replaced session of one peer: the session itself, the burst
@@ -481,6 +495,7 @@ impl Engine {
                 cookie: None,
                 data_failures: 0,
                 penalty_until: None,
+                last_response: None,
                 rekey_at: Instant::now(),
             });
         }
@@ -1440,6 +1455,27 @@ impl Engine {
             debug!("drop: initiator is not in the whitelist");
             return;
         };
+        // A retry of the initiation that produced the current session:
+        // the response it asked for crossed a lossy path. The stored
+        // response answers the retry verbatim, so the switch completes
+        // within one retry period instead of the next periodic
+        // handshake. The token names a handshake this node verified
+        // and answered in full.
+        if self.peers[idx]
+            .session
+            .as_ref()
+            .is_some_and(|s| s.role == Role::Responder && s.token == initiation.token)
+        {
+            if let Some(bytes) = self.retranslatable_response(idx, now) {
+                info!(
+                    peer = hex::encode(self.peers[idx].keys.id),
+                    endpoint = %from,
+                    "retry of an answered initiation; the stored response crosses again"
+                );
+                self.actions.push(Action::SendPacket { to: from, bytes });
+            }
+            return;
+        }
         if self.token_cache.contains(&initiation.token) {
             trace!("drop: duplicate initiation token");
             return;
@@ -1530,10 +1566,26 @@ impl Engine {
             endpoint = %from,
             "session established as responder"
         );
-        self.actions.push(Action::SendPacket {
-            to: from,
-            bytes: response.encode(),
+        let bytes = response.encode();
+        self.peers[idx].last_response = Some(CachedResponse {
+            token: initiation.token,
+            sent_at: now,
+            bytes: bytes.clone(),
         });
+        self.actions.push(Action::SendPacket { to: from, bytes });
+    }
+
+    /// The stored response of the handshake that produced the current
+    /// session, when the token matches that session and the receive
+    /// overlap still covers the retries of the initiation it answered.
+    fn retranslatable_response(&self, idx: usize, now: Instant) -> Option<Vec<u8>> {
+        let cached = self.peers[idx].last_response.as_ref()?;
+        let session = self.peers[idx].session.as_ref()?;
+        if cached.token != session.token {
+            return None;
+        }
+        let overlap = self.config.session.receive_overlap();
+        (now.duration_since(cached.sent_at) < overlap).then(|| cached.bytes.clone())
     }
 
     fn on_response(&mut self, now: Instant, from: SocketAddr, bytes: &[u8]) {
@@ -1691,6 +1743,9 @@ impl Engine {
                 Role::Initiator => self.config.session.handshake_period,
                 Role::Responder => self.config.session.responder_period(),
             };
+        // The stored response of the replaced session belongs to it;
+        // the fresh session has answered nothing yet.
+        self.peers[idx].last_response = None;
         // The fresh lane starts empty behind the fresh counters and
         // the fresh segment key; whatever the endpoint failed under
         // either session before belongs to them.
