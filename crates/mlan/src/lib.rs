@@ -7,6 +7,7 @@ pub mod config;
 pub mod daemon;
 pub mod keys;
 pub mod logging;
+pub mod metrics;
 pub mod platform;
 mod pool;
 pub mod transport;

@@ -8,13 +8,15 @@
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use tokio::sync::mpsc;
+use anyhow::Context;
+use tokio::sync::{mpsc, watch};
 use tracing::{info, warn, Instrument};
 
 use mlan_core::crypto::NodeSecrets;
 use mlan_core::{Mac, NodeConfig};
 
 use crate::config::Network;
+use crate::metrics::NetworkMetrics;
 use crate::platform::{self, FrameBatch, InterfaceIo, NeighborCommand};
 use crate::transport::{datagram_pool, ReceiveBatch, SocketSet};
 
@@ -38,14 +40,15 @@ enum Event {
 /// How often the timer drives `Engine::on_tick`.
 const TICK_PERIOD: Duration = Duration::from_millis(250);
 
-/// Run every network of the configuration.
+/// Run every network of the configuration, and the metrics endpoint
+/// when the configuration names one.
 ///
 /// Each network gets its own interface, its own socket set, and its own
 /// engine; the daemon opens all of them before any traffic flows, so a
 /// network that fails to start fails the whole start instead of
 /// leaving part of the set running. The daemon stays up while the
 /// network tasks run and ends with the first one that fails.
-pub async fn run(networks: Vec<Network>) -> anyhow::Result<()> {
+pub async fn run(networks: Vec<Network>, metrics: Option<SocketAddr>) -> anyhow::Result<()> {
     // One network, wired and ready for its drive loop.
     struct Instance {
         network: Network,
@@ -131,21 +134,48 @@ pub async fn run(networks: Vec<Network>) -> anyhow::Result<()> {
         });
     }
 
+    // One metrics watch per network, feeding the endpoint the latest
+    // counters of each engine loop, and the endpoint itself when the
+    // configuration names an address.
+    let mut senders = Vec::new();
+    let mut metrics_task = None;
+    if let Some(bind) = metrics {
+        let listener = tokio::net::TcpListener::bind(bind)
+            .await
+            .with_context(|| format!("binding the metrics endpoint on {bind}"))?;
+        info!(bind = %bind, "metrics endpoint listening");
+        let receivers = instances
+            .iter()
+            .map(|instance| {
+                let (sender, receiver) = watch::channel(NetworkMetrics::empty(&instance.io.name));
+                senders.push(sender);
+                receiver
+            })
+            .collect::<Vec<_>>();
+        metrics_task = Some(crate::metrics::serve(listener, receivers));
+    }
+
     // One drive task per network, each tagged with its interface so
     // the log lines of parallel networks stay distinguishable.
     let mut tasks = tokio::task::JoinSet::new();
+    let mut senders = senders.into_iter();
     for instance in instances {
         let span = tracing::info_span!("network", interface = %instance.io.name);
+        let metrics = senders.next();
         tasks.spawn(async move {
-            drive(
+            drive_with_metrics(
                 instance.network.config,
                 instance.network.secrets,
                 instance.io,
                 instance.sockets,
+                metrics,
             )
             .instrument(span)
             .await
         });
+    }
+    if let Some(task) = metrics_task {
+        tasks.spawn(task);
     }
 
     // The daemon ends with the first failed task; the others are
@@ -170,8 +200,22 @@ pub async fn drive(
     io: InterfaceIo,
     sockets: SocketSet,
 ) -> anyhow::Result<()> {
+    drive_with_metrics(config, secrets, io, sockets, None).await
+}
+
+/// Drive the engine as `drive` does, publishing the network's metrics
+/// to `metrics` on every tick that moved them. `None` publishes
+/// nothing.
+pub async fn drive_with_metrics(
+    config: NodeConfig,
+    secrets: NodeSecrets,
+    io: InterfaceIo,
+    sockets: SocketSet,
+    metrics: Option<watch::Sender<NetworkMetrics>>,
+) -> anyhow::Result<()> {
     let mut sockets = sockets;
     let mac = io.mac;
+    let interface = std::sync::Arc::from(io.name.as_str());
     let mut engine = mlan_core::Engine::new(config, secrets, mac)?;
 
     let (events_tx, mut events_rx) = mpsc::channel::<Event>(1024);
@@ -233,6 +277,12 @@ pub async fn drive(
     let neighbors = io.neighbors;
     let mut packets = Vec::new();
     let mut outbound = FrameBatch::new();
+    // The metrics of the network as of the last statement, so the
+    // watch speaks only when a counter moved.
+    let mut stated = NetworkMetrics::empty(&interface);
+    if let Some(sender) = &metrics {
+        publish_metrics(&engine, &mut stated, sender);
+    }
     loop {
         let event = tokio::select! {
             Some(event) = events_rx.recv() => event,
@@ -263,7 +313,12 @@ pub async fn drive(
                 }
             }
             Event::Mac(mac) => engine.on_mac_change(now, mac),
-            Event::Tick(tick) => engine.on_tick(tick),
+            Event::Tick(tick) => {
+                engine.on_tick(tick);
+                if let Some(sender) = &metrics {
+                    publish_metrics(&engine, &mut stated, sender);
+                }
+            }
         }
         for action in engine.drain_actions() {
             match action {
@@ -298,6 +353,22 @@ async fn flush_writes(writer: &mpsc::Sender<FrameBatch>, outbound: &mut FrameBat
         return;
     }
     platform::write_frames(writer, std::mem::take(outbound)).await;
+}
+
+/// State the network's metrics on the watch when a counter or an open
+/// window moved since the last statement. The snapshot a scrape reads
+/// lags the engine by at most one tick.
+fn publish_metrics(
+    engine: &mlan_core::Engine,
+    stated: &mut NetworkMetrics,
+    sender: &watch::Sender<NetworkMetrics>,
+) {
+    let peers = engine.reassembly_counters();
+    if stated.peers == peers {
+        return;
+    }
+    stated.peers = peers;
+    let _ = sender.send(stated.clone());
 }
 
 /// Whether the engine takes the giant path: the underlay must merge

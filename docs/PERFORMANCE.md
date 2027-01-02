@@ -78,6 +78,36 @@ opens a window of its own, so a whole delayed burst reassembles. The
 reassembly counters of the engine state how often a path exercises
 each answer.
 
+The bounds the ring runs under are not fixed. They start at the
+defaults — sixteen windows, two megabytes, a twenty-millisecond grace
+— and grow when the peer's own traffic says a default is short: an
+eviction doubles the window count or the byte budget that fired, and
+a grace expiry doubles the grace, each up to a hard limit of
+sixty-four windows, eight megabytes, and one hundred sixty
+milliseconds. The growth happens before the eviction, so the burst
+that exposed the pressure keeps its window, and the limits hold the
+memory a whitelisted peer — the only sender whose segments pass a
+lane's tag — can pin, the ceiling `docs/SECURITY.md` states. A
+gigabit path that delays a burst thirty milliseconds behind its
+successors holds about sixty in flight, which is what the window
+limit covers; a rekey keeps the bounds with the peer, because a
+path's reordering outlives any one session, and the lane of the
+replaced session shares them while the receive overlap holds it —
+doubling the ceiling for the overlap's duration, which is the price
+the security document states.
+
+The counters state the segment-level receive path too. The wire order
+of a burst puts its parity segments ahead of its data chunks, and a
+path that merges nothing hands the engine one datagram per segment,
+so a burst completes as soon as its parities plus its leading data
+chunks rebuild the tail: the `recovered` counter names those
+completions, and the data chunks that arrive after one count as
+`duplicates`. A path that merges — the receive offload of the giant
+form — hands the whole burst over at once, so a clean burst counts
+neither. The `[metrics]` endpoint of `docs/CONFIGURATION.md` serves
+these counters to a scraper, labeled by interface and peer, so a path
+reads without a log or a benchmark rig.
+
 ### Bursty loss
 
 Real paths lose packets in runs, not at independent flips: a wireless
@@ -137,6 +167,17 @@ session's periodic handshake refreshes the binding while traffic
 flows; the roadmap carries the idle keepalive for the spoke that only
 receives.
 
+A NAT may also rewrite a live mapping's public port — a table
+rotation, or a failover between NAT instances. The overlay pins a
+peer's endpoint from handshakes alone, so the rewrite costs both
+directions until the next one: the peer's data arrives from an
+address the dispatch map holds no session for, and this node's own
+traffic leaves toward the address the mapping abandoned. The periodic
+handshake bounds the outage at one interval, and the peer's next
+initiation moves the endpoint onto whatever address it roamed onto;
+an operator who cannot afford the interval shortens
+`session.handshake_period_secs`.
+
 ### Rate steps and shallow queues
 
 A wide-area path serialises a gigabit burst over the uplink that
@@ -148,6 +189,14 @@ parity can least afford. The roadmap carries the pacing item — spacing
 a burst's segments across their own serialisation time — as the
 accepted answer; the measurement to run is the loss benchmark behind
 a shaped bottleneck.
+
+The overlay adds no congestion control of its own, which is what
+RFC 8085 section 3.1.11 tells a UDP tunnel to do while the flows
+inside it bring theirs: a TCP flow adapts across the tunnel as it
+would without it. A flow that brings none — a UDP stream inside the
+overlay — floods as freely as one outside it, and the giant path's
+back-to-back segments concentrate it further, which the pacing item
+answers.
 
 ## The optimization avenues
 
@@ -165,10 +214,15 @@ giant datagram is the one worth serving: a whole burst is tens of
 kilobytes the daemon seals into one buffer and copies into the
 socket, and the interface side keeps its copy either way — the
 kernel document notes that a datagram looped to a local device, a
-TAP among them, still takes one. The measurement is the
-daemon-throughput benchmark against a host that pages succeed on —
-the copy is a memory pass the micro benchmarks already price, so the
-benchmark reads the saving without new machinery.
+TAP among them, still takes one. The completion plumbing is the
+design work: the kernel reports every handed-over buffer on the
+socket's error queue, and the daemon must drain the queue to learn
+when a buffer is free to reuse — an undrained queue grows without
+bound — so the drain rides the readiness loop the receive tasks
+already multiplex. The measurement is the daemon-throughput
+benchmark against a host that pages succeed on — the copy is a memory
+pass the micro benchmarks already price, so the benchmark reads the
+saving without new machinery.
 
 **A parity profile the path picks.** The profiles are static
 configuration; the path's loss rate is observable. The reassembly
@@ -176,10 +230,18 @@ counters of the engine already state the frames the parity recovered
 and the windows the bounds retired, so the sender can measure the
 loss a path shows a burst and pick the profile that covers it: a path
 at a fraction of a percent wants none, a lossy one resilient. The
-measurement is the loss benchmark under each profile; the design
-question is where the choice lives, because the receiver accepts every
-profile's schemes already — the sender decides, per path, without a
-handshake word.
+measurement is the loss benchmark under each profile. The design
+question the avenue turns on is the feedback: the counters that
+observe the loss live at the receiver, and the sender that picks the
+profile has no channel that carries them back — the data path carries
+no acknowledgements, by design. A counter block the receiver rides on
+its own data toward the peer — compact, and authenticated by the
+session that carries it — closes the loop without a new message form;
+a direction with no traffic to ride stays on its configured profile.
+The choice itself lives with the sender and reacts with hysteresis,
+so a loss burst moves it once, not once per burst. The receiver
+accepts every profile's schemes already — the sender decides, per
+path, without a handshake word.
 
 **Parity across bursts.** The burst form protects one burst on its
 own; a loss run longer than the parity count eats it, and the

@@ -6,6 +6,20 @@ versioning.
 
 ## Unreleased
 
+### Fixed
+
+- A rekey no longer drops the traffic around it. The responder of a
+  rekey installs the fresh session while the initiator keeps sealing
+  under the replaced keys, and those packets used to fail every
+  counter candidate, spend the endpoint's failure allowance within
+  milliseconds at line rate, and engage the one-second penalty that
+  drops everything — a full second of traffic lost per rekey. The
+  replaced session now stays valid for receive until an overlap
+  elapses that covers the peer's full retry budget plus the span to
+  its next periodic handshake, and its burst lane travels with it, so
+  the frames and giant bursts in flight under the old keys deliver
+  through the session that sealed them.
+
 ### Changed
 
 - A reassembled burst opens at the counter its burst id names. The id
@@ -21,9 +35,47 @@ versioning.
   the walk; the burst path no longer bounds how far behind a
   straggled burst may complete, so the ring's count and byte bounds
   size reassembly memory alone.
+- The reassembly bounds grow under the peer's own pressure. They
+  start at the fixed defaults — sixteen windows, two megabytes, a
+  twenty-millisecond grace — and an eviction doubles the window count
+  or the byte budget that fired, a grace expiry doubles the grace,
+  each up to a hard limit of sixty-four windows, eight megabytes, and
+  one hundred sixty milliseconds. The growth happens before the
+  eviction, so the burst that exposed the pressure keeps its window,
+  and the limits hold the memory a whitelisted peer can pin. The
+  bounds live with the peer's reassembly counters and outlive its
+  session replacements; the lane of a replaced session shares them
+  through the receive overlap.
 
 ### Added
 
+- A metrics endpoint: a top-level `[metrics]` section names an address,
+  and the daemon serves the reassembly counters of every network on it
+  in the Prometheus text format — the counters the one-minute summary
+  states, labeled by interface and peer, plus the open windows as a
+  gauge. The engine loop publishes a snapshot on every tick that moved
+  one; a scrape answers with the latest. A missing section serves
+  nothing, and the endpoint serves GET requests only.
+- The session keepalive: a data packet of the bare marker form — no
+  group destination, no offload header, a zero EtherType, no payload,
+  a form no frame takes — that carries nothing but the authentication
+  of the session's keys. The initiator of a handshake sends one when
+  it installs the session, which proves to the responder at once that
+  the response arrived; until the proof lands, the responder keeps
+  sealing under the session the fresh one replaced, whose keys the
+  peer demonstrably holds.
+- The stored response: a retry of the initiation that produced the
+  session a responder holds gets the same response bytes again, so a
+  response a lossy path lost costs one retry period, not the next
+  periodic handshake. The retry names a handshake the responder
+  verified and answered in full, so the answer re-spends no allowance
+  and does no cryptographic work.
+- Rekey regressions on the daemon path: a numbered stream of six
+  hundred frames crosses three rekeys of a two-second period over the
+  real sockets and arrives whole and in order, and a stream of giant
+  frames crosses a one-second rekey period under a reordering netem
+  loopback and loses nothing — the netem test needs the rights `tc`
+  needs and returns without them, like the reorder test before it.
 - A performance document: where the data path spends its cost — the
   cipher, the burst form, the syscalls, the scheduler — what a real
   underlay does to the overlay, with the RFC, ITU, and kernel

@@ -183,6 +183,19 @@ pub struct PeerSection {
     pub endpoint: Option<String>,
 }
 
+/// `[metrics]`, at the top level of the file beside the network or
+/// the network array: the address the daemon serves the counters of
+/// every network on, in the Prometheus text format. A missing section
+/// serves nothing.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetricsSection {
+    /// The address to bind, `ip:port`. The counters name the peers by
+    /// their public keys, so an operator binds a loopback address
+    /// unless the scrapers sit on another host.
+    pub bind: String,
+}
+
 /// The parsed configuration together with the loaded key material of
 /// every network.
 #[derive(Debug)]
@@ -190,6 +203,9 @@ pub struct Loaded {
     /// The networks, in file order. Each one is a separate overlay with
     /// its own interface, port, peers, and key material.
     pub networks: Vec<Network>,
+    /// The address the daemon serves the metrics of every network on,
+    /// from a top-level `[metrics]` section. `None` serves nothing.
+    pub metrics: Option<SocketAddr>,
 }
 
 /// One network the daemon runs.
@@ -205,10 +221,25 @@ pub struct Network {
 /// its networks.
 ///
 /// The file names one network at the top level or a `network` array of
-/// them; both shapes carry the same sections.
+/// them; both shapes carry the same sections. A top-level `[metrics]`
+/// section belongs to neither shape and serves every network.
 pub fn load(path: &Path) -> anyhow::Result<Loaded> {
     let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    let value: toml::Value = toml::from_str(&text).context("parsing the configuration")?;
+    let mut value: toml::Value = toml::from_str(&text).context("parsing the configuration")?;
+    let metrics = match value
+        .as_table_mut()
+        .and_then(|table| table.remove("metrics"))
+    {
+        None => None,
+        Some(section) => {
+            let bind: MetricsSection = section
+                .try_into()
+                .context("parsing the [metrics] section")?;
+            Some(bind.bind.parse::<SocketAddr>().map_err(|error| {
+                anyhow::anyhow!("metrics.bind {} is not ip:port: {error}", bind.bind)
+            })?)
+        }
+    };
     let files: Vec<FileConfig> = match value.get("network") {
         Some(list) => {
             // A file that mixes the top-level sections with a network
@@ -235,7 +266,7 @@ pub fn load(path: &Path) -> anyhow::Result<Loaded> {
         networks.push(Network { config, secrets });
     }
     validate(&networks)?;
-    Ok(Loaded { networks })
+    Ok(Loaded { networks, metrics })
 }
 
 /// Check the network set as a whole: interface names and bound
@@ -730,6 +761,61 @@ mod tests {
         std::fs::write(&config_path, text).unwrap();
         let error = load(&config_path).unwrap_err();
         assert!(error.to_string().contains("must not be zero"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn no_metrics_section_serves_nothing() {
+        let dir = std::env::temp_dir().join(format!("mlan-metrics-off-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (config_path, _) = write_files(&dir);
+        let loaded = load(&config_path).unwrap();
+        assert_eq!(loaded.metrics, None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_metrics_section_names_the_endpoint_address() {
+        let dir = std::env::temp_dir().join(format!("mlan-metrics-on-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (config_path, _) = write_files(&dir);
+        let text = std::fs::read_to_string(&config_path).unwrap()
+            + "[metrics]\nbind = \"127.0.0.1:9130\"\n";
+        std::fs::write(&config_path, text).unwrap();
+        let loaded = load(&config_path).unwrap();
+        assert_eq!(
+            loaded.metrics,
+            Some("127.0.0.1:9130".parse::<SocketAddr>().unwrap())
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_metrics_bind_that_is_no_address_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("mlan-metrics-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (config_path, _) = write_files(&dir);
+        let text = std::fs::read_to_string(&config_path).unwrap() + "[metrics]\nbind = \"here\"\n";
+        std::fs::write(&config_path, text).unwrap();
+        let error = load(&config_path).unwrap_err();
+        assert!(error.to_string().contains("metrics.bind"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_metrics_section_sits_beside_a_network_array() {
+        let dir = std::env::temp_dir().join(format!("mlan-metrics-two-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = write_two_networks(&dir);
+        let text = std::fs::read_to_string(&config_path).unwrap()
+            + "[metrics]\nbind = \"127.0.0.1:9130\"\n";
+        std::fs::write(&config_path, text).unwrap();
+        let loaded = load(&config_path).unwrap();
+        assert_eq!(loaded.networks.len(), 2);
+        assert_eq!(
+            loaded.metrics,
+            Some("127.0.0.1:9130".parse::<SocketAddr>().unwrap())
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

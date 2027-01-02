@@ -169,6 +169,17 @@ impl SessionConfig {
     pub fn responder_period(&self) -> Duration {
         self.handshake_period.saturating_mul(2)
     }
+
+    /// How long a session stays valid for receive after the handshake
+    /// that replaced it: the peer's full retry budget plus the span to
+    /// its next periodic handshake, so a rekey whose responses all
+    /// crossed a lossy path keeps the replaced keys delivering until a
+    /// later handshake lands. The engine retires the replaced session
+    /// and its burst lane when the overlap elapses.
+    pub fn receive_overlap(&self) -> Duration {
+        self.handshake_period
+            .saturating_add(self.retry_period.saturating_mul(self.retry_max))
+    }
 }
 
 /// One whitelisted peer.

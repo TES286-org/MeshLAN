@@ -79,6 +79,16 @@ pub fn compress(ethertype: u16, payload: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Compress a session keepalive to the on-wire form: the bare marker
+/// — no group destination, no offload header — and a zero
+/// `EtherType`. No frame takes this form: the transmit path drops
+/// `EtherType`s below the Ethernet minimum, and every group or
+/// offload form sets a marker bit, so the form names the keepalive
+/// and nothing else.
+pub fn compress_keepalive() -> Vec<u8> {
+    vec![0, 0, 0]
+}
+
 /// Compress a group frame to the on-wire form: the group marker, the
 /// destination MAC, the `EtherType`, and the payload. The receiver
 /// cannot reconstruct the destination of a group frame from
@@ -545,6 +555,17 @@ pub struct DecompressedView<'a> {
     pub payload: &'a [u8],
     /// The virtio net header, when the sender carried one.
     pub vnet: Option<VnetHeader>,
+}
+
+/// Whether a decompressed packet is a session keepalive: the bare
+/// marker form that `compress_keepalive` builds — no destination, no
+/// offload header, a zero `EtherType`, no payload. No frame takes the
+/// form, so the packet names the keepalive and nothing else.
+pub fn is_keepalive(decompressed: &DecompressedView<'_>) -> bool {
+    decompressed.dst.is_none()
+        && decompressed.vnet.is_none()
+        && decompressed.ethertype == 0
+        && decompressed.payload.is_empty()
 }
 
 /// Split a compressed packet back into the fields the receiver

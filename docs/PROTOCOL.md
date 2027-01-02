@@ -303,7 +303,9 @@ The packet on the wire is `ciphertext`, which ends in the 128-bit
 authentication tag appended by AES-GCM. There is no other header: no
 session identifier, no counter, no flags. The receiver identifies the
 sender by the UDP source address, looks up the session for that address,
-and uses the session's receive key.
+and uses the session's receive key. One data packet carries no frame:
+the session keepalive, whose plaintext is the bare marker form — see
+"Session lifecycle" — writes nothing to the interface.
 
 ### Frame compression
 
@@ -857,10 +859,23 @@ A session lives through these events:
   them.
 - **Replacement.** The initiator installs the new session when its
   response is confirmed; the responder installs one when the
-  initiation verifies. Frames in flight under the old keys at that
-  moment are lost, which upper-layer retransmissions cover; the keys
-  never mix, and each session's counters start at zero under fresh
-  keys.
+  initiation verifies. The replaced session stays valid for receive
+  until an overlap elapses — the peer's full retry budget plus the
+  span to its next periodic handshake — so the frames a peer sealed
+  under the old keys before it noticed the switch still open. The
+  responder keeps sending under the replaced session until the fresh
+  one is confirmed to it: the initiator's keepalive confirms it at
+  once, and any packet that opens under the fresh keys confirms it
+  too. The keys never mix; each session's counters start at zero
+  under fresh keys, and its burst ids live in its own handshake
+  token, so the two eras reassemble apart.
+- **Keepalive.** A keepalive is a data packet of the bare marker form:
+  no group destination, no offload header, a zero EtherType, no
+  payload — a form no frame takes, because the transmit path drops
+  EtherTypes below the Ethernet minimum. It carries no frame; it
+  carries the authentication of the session's keys, which is the
+  proof a responder needs before it seals under them. The initiator
+  of a handshake sends one when it installs the session.
 - **Periodic re-handshake.** Every `handshake_period_secs` while a
   session exists, the node that initiated the session initiates a new
   one; the responder initiates after twice that period, covering an
@@ -871,18 +886,22 @@ A session lives through these events:
   compared as a big-endian integer — and ignore the higher one. The
   node with the higher token abandons its own and responds to the
   other. Both sides converge on one session.
-- **Duplicate initiations.** A receiver drops an initiation whose token
-  matches the token of the session it installed, and drops tokens it
-  saw recently via a bounded cache. Replaying an initiation after that
-  cache forgets it reinstalls a session the attacker cannot use, which
-  interrupts traffic until the next periodic handshake; this is an
-  availability risk recorded in `docs/SECURITY.md`, not a
-  confidentiality break. The cookie round trips nothing for a replay
-  that arrives while the receiver is flooded: the replay spends the
-  allowance or answers a cookie reply the spoofed source never sees.
+- **Duplicate initiations.** A retry of the initiation that produced
+  the session a responder holds gets the stored response sent again,
+  so a response a lossy path lost costs one retry period, not the
+  next periodic handshake. Other duplicate tokens drop: tokens the
+  bounded cache saw recently, and the token of a session the receiver
+  itself initiated. Replaying an initiation after the cache forgets
+  it reinstalls a session the attacker cannot use, which interrupts
+  traffic until the next periodic handshake; this is an availability
+  risk recorded in `docs/SECURITY.md`, not a confidentiality break.
+  The cookie round trips nothing for a replay that arrives while the
+  receiver is flooded: the replay spends the allowance or answers a
+  cookie reply the spoofed source never sees.
 - **Teardown.** Sessions have no idle timeout in this version, so a
   session survives until the daemon stops or a new handshake replaces
-  it.
+  it. A session the engine replaced retires with its receive overlap,
+  and nothing opens its packets after that.
 
 ## Sizes and the overlay MTU
 
